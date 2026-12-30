@@ -208,6 +208,20 @@ start_strict_windows 'fixture'
                 self.assertIn("-Preflight", calls[-1])
                 self.assertNotIn("stage", calls)
 
+    def test_registered_principal_must_match_the_enrolled_sid(self):
+        ps = SCRIPT.decode()
+        task = ps[ps.index("function Get-TrialTask"):ps.index("function Invoke-Trial")]
+        self.assertIn("!(Test-TrialPrincipal $task.Principal.UserId)", task)
+        principal = task[task.index("function Test-TrialPrincipal"):]
+        self.assertIn("if ($Id -ceq $sid) { return $true }", principal)
+        self.assertEqual(principal.count("return $true"), 1)
+        self.assertIn("$Id -ine $identity.Name -and $Id -ine $env:USERNAME", principal)
+        self.assertIn("[Security.Principal.NTAccount]::new($Id)", principal)
+        self.assertIn(
+            "return ($account.Translate([Security.Principal.SecurityIdentifier]).Value -ceq $sid)",
+            principal,
+        )
+
     def test_task_authority_and_receipt_precede_dispatch_and_cleanup(self):
         ps = SCRIPT.decode()
         self.assertNotRegex(ps, r"(?i)Invoke-Expression|(?:Get|Stop)-Process|netsh| -Force\b")

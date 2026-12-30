@@ -2230,6 +2230,111 @@ class _TelegramChatScreenState extends State<_ChatSession>
     );
   }
 
+  bool _reactable(TgChat chat, TgMessage message) =>
+      message.id > 0 &&
+      !message.scheduled &&
+      !message.selfDestruct &&
+      message.content.kind != TgContentKind.deleted &&
+      message.sendState == TgSendState.sent &&
+      (chat.canReact || message.myReactions.isNotEmpty);
+
+  Future<void> _chooseReaction(
+    TelegramClient client,
+    TgChat chat,
+    TgMessage message, {
+    String? quick,
+    bool fromCounts = false,
+  }) async {
+    bool source() =>
+        _current() &&
+        identical(_client, client) &&
+        identical(chat, client.chats[widget.chatId]) &&
+        _reactable(chat, message) &&
+        client.hasCurrentTarget(message) &&
+        (!fromCounts ||
+            widget.canaryFeatures &&
+                identical(widget.controller.telegram, _service) &&
+                _service.ownsClient(client) &&
+                identical(
+                  client.visibleMessage(chat.id, message.id)?.reactions,
+                  message.reactions,
+                ));
+    bool current() => source() && _visible;
+    if (_busy || !current()) return;
+    final l10n = l10nOf(context);
+    await _run(() async {
+      TelegramReactionMenu? menu;
+      final String? emoji;
+      if (quick == null) {
+        final choices = await client.reactionsFor(
+          message,
+          stillCurrent: current,
+        );
+        if (!mounted || !current() || !choices.current) return;
+        if (choices.options.isEmpty) {
+          throw StateError(l10n.uiUnavailable2C9C1F);
+        }
+        menu = choices;
+        emoji = await showModalBottomSheet<String>(
+          context: context,
+          builder: (context) => SafeArea(
+            child: ListenableBuilder(
+              listenable: _service,
+              builder: (context, _) {
+                if (!source() || !choices.current) {
+                  return ListTile(title: Text(l10n.telegramStaleTarget));
+                }
+                return GridView.builder(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.all(12),
+                  itemCount: choices.options.length,
+                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                    maxCrossAxisExtent: 68,
+                    mainAxisExtent: 58,
+                  ),
+                  itemBuilder: (context, index) {
+                    final option = choices.options[index];
+                    return IconButton(
+                      key: ValueKey('telegram-option-$option'),
+                      isSelected: message.myReactions.contains(option),
+                      style: message.myReactions.contains(option)
+                          ? IconButton.styleFrom(
+                              backgroundColor: Theme.of(
+                                context,
+                              ).colorScheme.secondaryContainer,
+                            )
+                          : null,
+                      icon: Text(option, style: const TextStyle(fontSize: 24)),
+                      onPressed: () {
+                        if (context.mounted &&
+                            source() &&
+                            choices.current &&
+                            allContainingRoutesCurrent(context)) {
+                          Navigator.pop(context, option);
+                        }
+                      },
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        );
+      } else {
+        emoji = quick;
+      }
+      if (emoji == null || !current()) return;
+      await client.react(
+        widget.chatId,
+        message.id,
+        emoji,
+        expected: message,
+        menu: menu,
+        stillCurrent: current,
+      );
+    }, stillCurrent: current);
+  }
+
   Future<void> _menu(TgMessage message) async {
     final client = _client;
     if (client == null || !mounted || !_visible) return;
@@ -2237,13 +2342,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
     final text = message.content.text;
     final forward = TelegramForward.prepare(client, message);
     final chat = client.chats[widget.chatId];
-    final reactable =
-        chat != null &&
-        message.id > 0 &&
-        !message.scheduled &&
-        !message.selfDestruct &&
-        message.sendState == TgSendState.sent &&
-        (chat.canReact || message.myReactions.isNotEmpty);
+    final reactable = chat != null && _reactable(chat, message);
     final reactions = chat?.canReact == true
         ? _quickReactions
         : _quickReactions.where(message.myReactions.contains);
@@ -2365,81 +2464,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
       return;
     }
     if (action.startsWith('react:') || action == 'more-reactions') {
-      if (_busy || !reactable) return;
-      bool current() =>
-          _current() &&
-          identical(_client, client) &&
-          _visible &&
-          identical(chat, client.chats[widget.chatId]) &&
-          client.hasCurrentTarget(message);
-      await _run(() async {
-        TelegramReactionMenu? menu;
-        final String? emoji;
-        if (action == 'more-reactions') {
-          final choices = await client.reactionsFor(
-            message,
-            stillCurrent: current,
-          );
-          if (!mounted || !current() || !choices.current) return;
-          if (choices.options.isEmpty) {
-            throw StateError(l10n.uiUnavailable2C9C1F);
-          }
-          menu = choices;
-          emoji = await showModalBottomSheet<String>(
-            context: context,
-            builder: (context) => SafeArea(
-              child: ListenableBuilder(
-                listenable: _service,
-                builder: (context, _) {
-                  if (!_current() || !choices.current) {
-                    return ListTile(title: Text(l10n.telegramStaleTarget));
-                  }
-                  return GridView.builder(
-                    shrinkWrap: true,
-                    padding: const EdgeInsets.all(12),
-                    itemCount: choices.options.length,
-                    gridDelegate:
-                        const SliverGridDelegateWithMaxCrossAxisExtent(
-                          maxCrossAxisExtent: 68,
-                          mainAxisExtent: 58,
-                        ),
-                    itemBuilder: (context, index) {
-                      final option = choices.options[index];
-                      return IconButton(
-                        key: ValueKey('telegram-option-$option'),
-                        isSelected: message.myReactions.contains(option),
-                        style: message.myReactions.contains(option)
-                            ? IconButton.styleFrom(
-                                backgroundColor: Theme.of(
-                                  context,
-                                ).colorScheme.secondaryContainer,
-                              )
-                            : null,
-                        icon: Text(
-                          option,
-                          style: const TextStyle(fontSize: 24),
-                        ),
-                        onPressed: () => Navigator.pop(context, option),
-                      );
-                    },
-                  );
-                },
-              ),
-            ),
-          );
-        } else {
-          emoji = action.substring(6);
-        }
-        if (emoji == null || !current()) return;
-        await client.react(
-          widget.chatId,
-          message.id,
-          emoji,
-          expected: message,
-          menu: menu,
-          stillCurrent: current,
-        );
-      }, stillCurrent: current);
+      if (!reactable) return;
+      await _chooseReaction(
+        client,
+        chat,
+        message,
+        quick: action == 'more-reactions' ? null : action.substring(6),
+      );
       return;
     }
     switch (action) {
@@ -3076,6 +3107,35 @@ class _TelegramChatScreenState extends State<_ChatSession>
     final access = file == null
         ? null
         : chat.access(message, videoViewer: videoViewer, audioViewer: music);
+    final player =
+        file != null &&
+            file.path != null &&
+            access?.fetch == true &&
+            (music || content.kind == TgContentKind.voice)
+        ? TelegramVoicePlayButton(
+            root: client.filesDirectory,
+            durationSeconds: widget.canaryFeatures ? file.durationSeconds : 0,
+            music: music,
+            opened: () => music
+                ? client.audioListened(message)
+                : client.voiceListened(message),
+            key: ValueKey('telegram-play-${message.id}'),
+            path: file.path!,
+            service: () => widget.controller.voiceMessageService,
+            current: () =>
+                _current() &&
+                _visible &&
+                identical(chat, client.chats[widget.chatId]) &&
+                client.hasCurrentTarget(message) &&
+                client
+                        .visibleMessage(chat.id, message.id)
+                        ?.content
+                        .file
+                        ?.path ==
+                    file.path,
+          )
+        : null;
+    final timed = player != null && player.durationSeconds > 0;
     final transfer =
         widget.canaryFeatures &&
             file != null &&
@@ -3127,30 +3187,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
                     playVideo: true,
                   ),
                 ),
-              if (file.path != null &&
-                  access?.fetch == true &&
-                  (music || content.kind == TgContentKind.voice))
-                TelegramVoicePlayButton(
-                  root: client.filesDirectory,
-                  music: music,
-                  opened: () => music
-                      ? client.audioListened(message)
-                      : client.voiceListened(message),
-                  key: ValueKey('telegram-play-${message.id}'),
-                  path: file.path!,
-                  service: () => widget.controller.voiceMessageService,
-                  current: () =>
-                      _current() &&
-                      _visible &&
-                      identical(chat, client.chats[widget.chatId]) &&
-                      client.hasCurrentTarget(message) &&
-                      client
-                              .visibleMessage(chat.id, message.id)
-                              ?.content
-                              .file
-                              ?.path ==
-                          file.path,
-                ),
+              if (!timed && player != null) player,
               if (access?.fetch != true)
                 const Icon(Icons.lock_outline, size: 16)
               else if (file.downloaded &&
@@ -3193,6 +3230,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
         else if (content.kind != TgContentKind.text &&
             content.kind != TgContentKind.sticker)
           Text(content.typeName.isEmpty ? '…' : content.typeName),
+        if (timed) player,
         if (transfer != null && transfer.downloading && !transfer.downloaded)
           ListenableBuilder(
             listenable: client.downloadStops,
@@ -3328,10 +3366,48 @@ class _TelegramChatScreenState extends State<_ChatSession>
           (!widget.canaryFeatures ||
               quoted == null ||
               TelegramMessageContext.available(chat, quoted));
-      final wrapReactions =
-          widget.canaryFeatures && message.reactions.isNotEmpty;
-      // Keep each reaction and count together while wrapping between pairs.
-      final separator = wrapReactions ? '\u00a0' : ' ';
+      Widget reactionCounts() {
+        // Keep each pair together and make the whole summary one tap target,
+        // even in large groups with many different emoji.
+        final separator = widget.canaryFeatures ? '\u00a0' : ' ';
+        final text = Text(
+          message.reactions.entries
+              .map((e) => '${e.key}$separator${e.value}')
+              .join('  '),
+        );
+        if (!widget.canaryFeatures || !_reactable(chat, message)) return text;
+        return Builder(
+          builder: (context) {
+            final style = DefaultTextStyle.of(context).style;
+            return Semantics(
+              label: l10n.deltaReact,
+              child: TextButton(
+                key: ValueKey('telegram-reactions-${message.id}'),
+                style: TextButton.styleFrom(
+                  textStyle: style,
+                  foregroundColor: style.color,
+                  backgroundColor: style.color?.withValues(alpha: .1),
+                  minimumSize: const Size(48, 36),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                ),
+                onPressed: _busy
+                    ? null
+                    : () => _chooseReaction(
+                        client,
+                        chat,
+                        message,
+                        fromCounts: true,
+                      ),
+                child: text,
+              ),
+            );
+          },
+        );
+      }
+
       final receipt = mine ? chat.receipt(message) : TelegramReceipt.hidden;
       final metadata = <Widget>[
         if (widget.canaryFeatures &&
@@ -3343,12 +3419,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
             semanticLabel: l10n.uiPinnedValue834309(l10n.telegramSaved),
             size: 15,
           ),
-        if (message.reactions.isNotEmpty)
-          Text(
-            message.reactions.entries
-                .map((e) => '${e.key}$separator${e.value}')
-                .join('  '),
-          ),
+        if (message.reactions.isNotEmpty) reactionCounts(),
         if (message.editedAt != null)
           Padding(
             padding: const EdgeInsets.only(left: 6),

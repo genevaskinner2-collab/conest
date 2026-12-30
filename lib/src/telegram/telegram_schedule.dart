@@ -5,13 +5,14 @@ import 'package:ffi/ffi.dart';
 import 'telegram_client.dart';
 import 'telegram_models.dart';
 import 'telegram_native.dart';
+import 'telegram_schedule_policy.dart';
+
+export 'telegram_schedule_policy.dart' show TelegramScheduleAction;
 
 typedef _Native = Int32 Function(Pointer<Int64>, Size, Int64, Pointer<Uint32>);
 typedef _Schedule = int Function(Pointer<Int64>, int, int, Pointer<Uint32>);
 
 enum TelegramScheduleResult { accepted, unavailable, unconfirmed }
-
-enum TelegramScheduleAction { reschedule, sendNow, cancelSending }
 
 final class TelegramScheduledMessage {
   TelegramScheduledMessage._(
@@ -31,17 +32,8 @@ final class TelegramScheduledMessage {
   bool get canSendNow => editable && _plain;
   bool _consumed = false;
 
-  bool _same(TelegramScheduledMessage fresh) =>
-      fresh.editable &&
-      fresh._seconds == _seconds &&
-      fresh._flags == _flags &&
-      fresh.message.id == message.id &&
-      fresh.message.chatId == message.chatId &&
-      fresh.message.senderId == message.senderId &&
-      fresh.message.date == message.date &&
-      fresh.message.editedAt == message.editedAt &&
-      fresh.message.replyToId == message.replyToId &&
-      fresh.message.content.sameText(message.content);
+  TelegramScheduleRow get _snapshot =>
+      (message: message, seconds: _seconds, flags: _flags, plain: _plain);
 }
 
 /// TDLib remains authoritative. No local send timer, message copies in the
@@ -71,6 +63,7 @@ final class TelegramSchedule {
   static const _limit = 256;
   static final _native = _load();
   static bool get native => _native != null;
+  static bool get nativeActions => TelegramSchedulePolicy.native;
 
   static _Schedule? _load() {
     const symbol = 'conest_telegram_schedule_v1';
@@ -280,31 +273,36 @@ final class TelegramSchedule {
     bool Function() stillCurrent,
   ) async {
     final cancel = action == TelegramScheduleAction.cancelSending;
-    bool eligible(TelegramScheduledMessage row, int now) => switch (action) {
-      TelegramScheduleAction.cancelSending => canCancelSending(row),
-      TelegramScheduleAction.sendNow => row.canSendNow,
-      TelegramScheduleAction.reschedule =>
-        seconds != null &&
-            seconds > now &&
-            seconds <= 0x7fffffff &&
-            seconds <= now + 365 * 86400 &&
-            seconds != row._seconds,
-    };
-    bool valid() {
-      final now = _now;
-      return current &&
-          chat.canPost &&
-          stillCurrent() &&
-          selected._seconds > now &&
-          eligible(selected, now) &&
-          !client.mods.hidden(selected.message);
+    TelegramScheduleStep step({
+      Map<String, dynamic>? properties,
+      TelegramScheduledMessage? fresh,
+    }) {
+      if (!current ||
+          !chat.canPost ||
+          !stillCurrent() ||
+          client.mods.hidden(selected.message)) {
+        return TelegramScheduleStep.reject;
+      }
+      return TelegramSchedulePolicy.next(
+        action,
+        selected._snapshot,
+        actor: _actor,
+        now: _now,
+        target: seconds,
+        outsideHistory:
+            cancel &&
+            chat.kind != TgChatKind.channel &&
+            client.separateFromHistory(chat, selected.message.id),
+        properties: properties,
+        fresh: fresh?._snapshot,
+      );
     }
 
     if (_busy ||
         selected._consumed ||
         !selected.editable ||
         !_shown.contains(selected) ||
-        !valid()) {
+        step() != TelegramScheduleStep.properties) {
       return TelegramScheduleResult.unavailable;
     }
     _busy = true;
@@ -316,17 +314,14 @@ final class TelegramSchedule {
         'chat_id': chat.id,
         'message_id': id,
       });
-      if (!valid() ||
-          properties['@type'] != 'messageProperties' ||
-          (cancel
-              ? properties['can_be_deleted_only_for_self'] != true ||
-                    properties['can_be_deleted_for_all_users'] != false
-              : properties['can_edit_scheduling_state'] != true)) {
+      if (step(properties: properties) != TelegramScheduleStep.reload) {
         return TelegramScheduleResult.unavailable;
       }
-      final fresh = await _fetch();
-      if (!valid() ||
-          !fresh.any((row) => selected._same(row) && eligible(row, _now))) {
+      final rows = await _fetch();
+      final fresh = rows.where((row) => row.message.id == id).firstOrNull;
+      if (fresh == null ||
+          step(properties: properties, fresh: fresh) !=
+              TelegramScheduleStep.apply) {
         return TelegramScheduleResult.unavailable;
       }
       try {

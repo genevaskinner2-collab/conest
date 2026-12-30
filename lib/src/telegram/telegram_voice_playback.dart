@@ -20,15 +20,63 @@ final class TelegramVoicePlayback {
   bool _busy = false;
   bool _playing = false;
   bool _reported = false;
+  bool _seeking = false;
+  int _duration = 0;
+  int _elapsed = 0;
 
   bool get busy => _busy;
   bool get playing => _playing;
+  int get elapsedSeconds => _player?.playingItemId == _key ? _elapsed : 0;
+
+  /// Seeking produces position events. Only enable it once this same item
+  /// has already played audibly, so a drag alone can never acknowledge it.
+  Object? get seekToken {
+    final player = _player;
+    return _duration > 0 &&
+            !_busy &&
+            !_seeking &&
+            _reported &&
+            player != null &&
+            player.playingItemId == _key &&
+            !player.isRecording &&
+            player.playbackError == null &&
+            player.playbackVolume > 0
+        ? _turn
+        : null;
+  }
+
+  Future<void> seek(
+    Object token,
+    int seconds, {
+    required bool Function() current,
+  }) async {
+    if (!current() ||
+        !identical(token, seekToken) ||
+        seconds < 0 ||
+        seconds > _duration) {
+      return;
+    }
+    _seeking = true;
+    try {
+      final pending = _player!.seekPlayback(Duration(seconds: seconds));
+      _changed();
+      await pending;
+    } finally {
+      if (identical(token, _turn)) {
+        _seeking = false;
+        _changed();
+      }
+    }
+  }
 
   void stop() {
     _turn = null;
     _busy = false;
     _playing = false;
     _reported = false;
+    _seeking = false;
+    _elapsed = 0;
+    _duration = 0;
     unawaited(_progress?.cancel());
     _progress = null;
     final service = _player;
@@ -45,10 +93,13 @@ final class TelegramVoicePlayback {
     required bool Function() current,
     required Future<void> Function() opened,
     bool music = false,
+    int durationSeconds = 0,
   }) async {
     if (_busy || !current()) return;
     final turn = _turn = Object();
     final pausing = _playing;
+    _seeking = false;
+    _duration = durationSeconds;
     _busy = true;
     _changed();
     try {
@@ -83,8 +134,10 @@ final class TelegramVoicePlayback {
           _changed();
           return;
         }
-        final own = player.playingItemId == _key && player.isPlaying;
+        final owned = player.playingItemId == _key;
+        final own = owned && player.isPlaying;
         final progressed = own && position > Duration.zero && !pausing;
+        final wasReported = _reported;
         if (progressed &&
             !_reported &&
             player.playbackVolume > 0 &&
@@ -92,7 +145,16 @@ final class TelegramVoicePlayback {
           _reported = true;
           unawaited(opened());
         }
-        if (_playing != own || (_busy && progressed)) {
+        // Use the existing stream. Only redraw this control on a whole
+        // second change, a playback transition or the first audible frame.
+        final elapsed = owned && _duration > 0
+            ? position.inSeconds.clamp(0, _duration)
+            : 0;
+        if (_playing != own ||
+            (_busy && progressed) ||
+            _elapsed != elapsed ||
+            (_duration > 0 && wasReported != _reported)) {
+          _elapsed = elapsed;
           _playing = own;
           if (progressed) _busy = false;
           _changed();

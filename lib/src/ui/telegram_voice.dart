@@ -121,9 +121,6 @@ class _TelegramVoiceDialogState extends State<TelegramVoiceDialog>
     }
   }
 
-  String _duration(int seconds) =>
-      '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
-
   @override
   Widget build(BuildContext context) {
     final labels = l10nOf(context);
@@ -234,12 +231,16 @@ class _TelegramVoiceDialogState extends State<TelegramVoiceDialog>
   }
 }
 
+String _duration(int seconds) =>
+    '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
+
 class TelegramVoicePlayButton extends StatefulWidget {
   const TelegramVoicePlayButton({
     super.key,
     required this.path,
     required this.root,
     this.music = false,
+    this.durationSeconds = 0,
     required this.opened,
     required this.service,
     required this.current,
@@ -247,6 +248,7 @@ class TelegramVoicePlayButton extends StatefulWidget {
   final String path;
   final String root;
   final bool music;
+  final int durationSeconds;
   final Future<void> Function() opened;
   final VoiceMessageService Function() service;
   final bool Function() current;
@@ -258,6 +260,8 @@ class TelegramVoicePlayButton extends StatefulWidget {
 
 class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
     with WidgetsBindingObserver {
+  Object? _drag;
+  double? _preview;
   late final _playback = TelegramVoicePlayback(() {
     if (mounted) setState(() {});
   });
@@ -273,7 +277,10 @@ class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.path != widget.path ||
         oldWidget.root != widget.root ||
+        oldWidget.durationSeconds != widget.durationSeconds ||
         oldWidget.music != widget.music) {
+      _drag = null;
+      _preview = null;
       _playback.stop();
     }
   }
@@ -281,6 +288,8 @@ class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) {
+      _drag = null;
+      _preview = null;
       _playback.stop();
       if (mounted) setState(() {});
     }
@@ -293,21 +302,54 @@ class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
     super.dispose();
   }
 
+  bool _current(TelegramVoicePlayButton request) =>
+      mounted &&
+      request.path == widget.path &&
+      request.root == widget.root &&
+      request.durationSeconds == widget.durationSeconds &&
+      request.music == widget.music &&
+      request.current() &&
+      widget.current();
+
+  Future<void> _seek(
+    TelegramVoicePlayButton request,
+    Object token,
+    double seconds,
+  ) async {
+    if (!mounted || !identical(token, _drag)) return;
+    setState(() {
+      _drag = null;
+      _preview = null;
+    });
+    try {
+      await _playback.seek(
+        token,
+        seconds.round(),
+        current: () => _current(request),
+      );
+    } catch (_) {
+      if (!mounted || !_current(request)) return;
+      final labels = l10nOf(context);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            labels.uiPlaybackFailedValue1C0E1A(labels.uiUnavailable2C9C1F),
+          ),
+        ),
+      );
+    }
+  }
+
   Future<void> _toggle() async {
     final request = widget;
-    bool current() =>
-        mounted &&
-        request.path == widget.path &&
-        request.root == widget.root &&
-        request.music == widget.music &&
-        request.current() &&
-        widget.current();
+    bool current() => _current(request);
     try {
       await _playback.toggle(
         root: request.root,
         path: request.path,
         service: request.service,
         music: request.music,
+        durationSeconds: request.durationSeconds,
         current: current,
         opened: request.opened,
       );
@@ -331,7 +373,7 @@ class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
   @override
   Widget build(BuildContext context) {
     final labels = l10nOf(context);
-    return IconButton(
+    final button = IconButton(
       tooltip: widget.music
           ? (_playback.playing
                 ? labels.uiPause781961
@@ -347,6 +389,52 @@ class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
         size: 20,
       ),
       onPressed: _playback.busy ? null : _toggle,
+    );
+    final request = widget;
+    final duration = request.durationSeconds;
+    if (duration <= 0) return button;
+    final token = _playback.seekToken;
+    final position =
+        token != null && identical(token, _drag) && _preview != null
+        ? _preview!
+        : _playback.elapsedSeconds.toDouble();
+    String label(double seconds) =>
+        '${_duration(seconds.round())} / ${_duration(duration)}';
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 300),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              button,
+              Expanded(
+                child: Slider(
+                  value: position,
+                  max: duration.toDouble(),
+                  semanticFormatterCallback: label,
+                  onChanged: token == null
+                      ? null
+                      : (value) {
+                          if (!_current(request) ||
+                              !identical(token, _playback.seekToken)) {
+                            return;
+                          }
+                          setState(() {
+                            _drag = token;
+                            _preview = value;
+                          });
+                        },
+                  onChangeEnd: token == null
+                      ? null
+                      : (value) => _seek(request, token, value),
+                ),
+              ),
+            ],
+          ),
+          Text(label(position), style: Theme.of(context).textTheme.labelSmall),
+        ],
+      ),
     );
   }
 }

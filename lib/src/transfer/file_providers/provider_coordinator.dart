@@ -438,6 +438,28 @@ abstract final class ProviderCoordinator {
     };
   }
 
+  /// Carry one observed clock from the first review through the last read.
+  /// A later wall-clock correction cannot revive an earlier decision.
+  static bool Function(int) reviewDeadline({
+    required int openedMs,
+    required int expiresAtMs,
+  }) {
+    int? observed = openedMs;
+    return (nowMs) {
+      final previous = observed;
+      if (previous == null) return false;
+      final next = advanceRead(
+        ProviderReadPhase.reading,
+        ProviderReadEvent.check,
+        observedMs: previous,
+        nowMs: nowMs,
+        deadlineMs: expiresAtMs,
+      );
+      observed = next == ProviderReadPhase.reading ? nowMs : null;
+      return observed != null;
+    };
+  }
+
   static const xmppLifetimeMs = 15 * 60 * 1000;
 
   /// Complete object size under the selected service's advertised limit.

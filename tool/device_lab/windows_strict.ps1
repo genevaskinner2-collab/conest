@@ -82,12 +82,21 @@ function Get-TrialTask {
     if ($task.TaskName -cne $name -or $task.TaskPath -ne '\' -or
         $task.Description -cne $description -or $task.Actions.Count -ne 1 -or
         $task.Actions[0].Execute -cne $exe -or $task.Actions[0].Arguments -cne $launch -or
-        $task.Principal.UserId -notin @($sid, $identity.Name) -or
+        !(Test-TrialPrincipal $task.Principal.UserId) -or
         $task.Principal.LogonType -ne 'Interactive' -or $task.Principal.RunLevel -ne 'Limited' -or
         $task.Triggers) {
         throw 'Unexpected task'
     }
     return $task
+}
+
+# Task Scheduler can return a local account name instead of the SID.
+# Resolve either spelling and bind the result to the enrolled identity.
+function Test-TrialPrincipal([string]$Id) {
+    if ($Id -ceq $sid) { return $true }
+    if (!$Id -or ($Id -ine $identity.Name -and $Id -ine $env:USERNAME)) { return $false }
+    $account = [Security.Principal.NTAccount]::new($Id)
+    return ($account.Translate([Security.Principal.SecurityIdentifier]).Value -ceq $sid)
 }
 
 function Invoke-Trial {

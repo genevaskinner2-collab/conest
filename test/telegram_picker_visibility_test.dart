@@ -24,6 +24,7 @@ class _Engine extends FakeTdEngine {
   }
 
   final upload = Completer<void>();
+  Completer<void>? reactionGate;
   int sends = 0;
 
   List<int> get reads => [
@@ -55,6 +56,9 @@ class _Engine extends FakeTdEngine {
       sends++;
       await upload.future;
     }
+    if (request['@type'] == 'getMessageAvailableReactions') {
+      await reactionGate?.future;
+    }
     return super.send(request, timeout: timeout);
   }
 }
@@ -67,6 +71,9 @@ class _Service extends Fake implements TelegramService {
   final bridge = TelegramBridgeSettings();
   @override
   bool get bridgeAvailable => false;
+  @override
+  bool ownsClient(TelegramClient value) =>
+      identical(value, client) && client.bridgeLogin != null;
   @override
   void addListener(VoidCallback listener) => client.addListener(listener);
   @override
@@ -108,7 +115,7 @@ void main() {
   late Completer<Object?> result;
   late List<String> launches;
 
-  Future<void> startChat(WidgetTester tester) async {
+  Future<void> startChat(WidgetTester tester, {bool canary = false}) async {
     engine = _Engine();
     client = TelegramClient(
       engine: engine,
@@ -129,7 +136,11 @@ void main() {
     await client.start();
     await tester.pump();
     owner = _Owner(client);
-    final screen = TelegramChatScreen(controller: owner, chatId: 10);
+    final screen = TelegramChatScreen(
+      controller: owner,
+      chatId: 10,
+      canaryFeatures: canary,
+    );
     await tester.pumpWidget(
       MaterialApp(
         localizationsDelegates: AppLocalizations.localizationsDelegates,
@@ -143,6 +154,144 @@ void main() {
     await tester.pumpAndSettle();
     expect(engine.reads, [1]);
     labels = AppLocalizations.of(tester.element(field));
+  }
+
+  final counts = find.byKey(const ValueKey('telegram-reactions-1'));
+  final fire = find.byKey(const ValueKey('telegram-option-🔥'));
+
+  void updateReactions({bool mine = false}) {
+    engine.emit({
+      '@type': 'updateMessageInteractionInfo',
+      'chat_id': 10,
+      'message_id': 1,
+      'interaction_info': {
+        'reactions': {
+          'reactions': [
+            {
+              'type': {'@type': 'reactionTypeEmoji', 'emoji': '🔥'},
+              'total_count': 2,
+              'is_chosen': mine,
+            },
+          ],
+        },
+      },
+    });
+  }
+
+  Iterable<Map<String, Object?>> changes() => engine.requests.where(
+    (r) => const {
+      'addMessageReaction',
+      'removeMessageReaction',
+    }.contains(r['@type']),
+  );
+
+  for (final mine in [false, true]) {
+    testWidgets('M30 reaction count waits for a choice (mine=$mine)', (
+      tester,
+    ) async {
+      await startChat(tester, canary: true);
+      await tester.enterText(field, 'My draft');
+      updateReactions(mine: mine);
+      await tester.pumpAndSettle();
+      expect(counts, findsOneWidget);
+      expect(
+        engine.requests.where(
+          (r) => r['@type'] == 'getMessageAvailableReactions',
+        ),
+        isEmpty,
+      );
+      await tester.tap(counts);
+      await tester.pumpAndSettle();
+      expect(changes(), isEmpty);
+      expect(tester.widget<IconButton>(fire).isSelected, mine);
+      await tester.tap(fire);
+      await tester.pumpAndSettle();
+      expect(
+        changes().single['@type'],
+        mine ? 'removeMessageReaction' : 'addMessageReaction',
+      );
+      expect(changes().single['chat_id'], 10);
+      expect(changes().single['message_id'], 1);
+      expect(tester.widget<TextField>(field).controller!.text, 'My draft');
+      expect(engine.reads, [1]);
+      expect(engine.sends, 0);
+    });
+  }
+
+  testWidgets('M30 reaction count remains text on the regular chat', (
+    tester,
+  ) async {
+    await startChat(tester);
+    updateReactions();
+    await tester.pumpAndSettle();
+    expect(counts, findsNothing);
+    expect(find.text('🔥 2'), findsOneWidget);
+    expect(changes(), isEmpty);
+  });
+
+  testWidgets('M30 reaction count retains its long-press message menu', (
+    tester,
+  ) async {
+    await startChat(tester, canary: true);
+    updateReactions();
+    await tester.pumpAndSettle();
+    expect(counts, findsOneWidget);
+    await tester.longPress(counts);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('telegram-reply')), findsOneWidget);
+    expect(fire, findsNothing);
+    expect(changes(), isEmpty);
+  });
+
+  testWidgets('M30 reaction count retires the picker after a changed choice', (
+    tester,
+  ) async {
+    await startChat(tester, canary: true);
+    updateReactions();
+    await tester.pumpAndSettle();
+    expect(counts, findsOneWidget);
+    await tester.tap(counts);
+    await tester.pumpAndSettle();
+    final stale = tester.widget<IconButton>(fire).onPressed!;
+    updateReactions(mine: true);
+    await tester.pumpAndSettle();
+    expect(fire, findsNothing);
+    stale();
+    await tester.pumpAndSettle();
+    expect(changes(), isEmpty);
+    expect(engine.reads, [1]);
+  });
+
+  for (final logout in [false, true]) {
+    testWidgets('M30 reaction count drops a late response (logout=$logout)', (
+      tester,
+    ) async {
+      await startChat(tester, canary: true);
+      updateReactions();
+      await tester.pumpAndSettle();
+      final gate = engine.reactionGate = Completer<void>();
+      final callback = tester.widget<TextButton>(counts).onPressed!;
+      callback();
+      callback();
+      await tester.pump();
+      if (logout) {
+        client.retireSession();
+      } else {
+        updateReactions(mine: true);
+      }
+      await tester.pump();
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(
+        engine.requests.where(
+          (r) => r['@type'] == 'getMessageAvailableReactions',
+        ),
+        hasLength(1),
+      );
+      expect(fire, findsNothing);
+      expect(changes(), isEmpty);
+      expect(engine.reads, [1]);
+    });
   }
 
   testWidgets(

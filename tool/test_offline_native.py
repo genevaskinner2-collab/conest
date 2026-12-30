@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -35,7 +36,9 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(full['ordinary'], ['other'])
         self.assertCountEqual(full['native'], paths[1:])
         self.assertEqual(native.phase_environment('native', full['native']),
-                         {**dict.fromkeys(native.BACKENDS.values(), '1'),
+                         {**dict.fromkeys([
+                             flag for required in native.BACKENDS.values()
+                             for flag in ((required,) if isinstance(required, str) else required)], '1'),
                           'CONEST_CONTACT_LINK_NATIVE': '1',
                           'CONEST_CONTACT_HELD_NATIVE': '1',
                           'CONEST_CONTACT_SPACE_NATIVE': '1',
@@ -63,6 +66,29 @@ class ProvenanceTests(unittest.TestCase):
             self.assertEqual(native.partition(paths, mode, 'iroh'), {mode: [native.HISTORY]})
         with self.assertRaises(ValueError):
             native.partition(paths[2:], 'full', 'iroh')
+
+    def test_multiple_backend_requirements_preserve_single_flags_and_selection(self):
+        backends = {
+            'single': 'CONEST_SINGLE_NATIVE',
+            'multiple': ('CONEST_FIRST_NATIVE', 'CONEST_SECOND_NATIVE'),
+            'unselected': ('CONEST_UNUSED_NATIVE',),
+        }
+        with patch.object(native, 'BACKENDS', backends):
+            self.assertEqual(native.phase_environment('native', ['single', 'multiple', 'unknown']),
+                             {'CONEST_SINGLE_NATIVE': '1', 'CONEST_FIRST_NATIVE': '1',
+                              'CONEST_SECOND_NATIVE': '1'})
+            self.assertEqual(native.phase_environment('native', ['multiple']),
+                             {'CONEST_FIRST_NATIVE': '1', 'CONEST_SECOND_NATIVE': '1'})
+            for phase in ('legacy', 'fallback', 'ordinary'):
+                self.assertEqual(native.phase_environment(phase, list(backends)), {})
+
+    def test_provider_native_phase_requires_every_requested_backend(self):
+        path = 'test/transfer/file_providers/provider_coordinator_test.dart'
+        source = (Path(__file__).resolve().parent.parent / path).read_text()
+        requested = set(re.findall(r"Platform\.environment\['(CONEST_PROVIDER_[A-Z_]+)'\]", source))
+        self.assertTrue({'CONEST_PROVIDER_NATIVE', 'CONEST_PROVIDER_XMPP_NATIVE'} <= requested)
+        self.assertEqual(native.phase_environment('native', [path]),
+                         dict.fromkeys(requested, '1'))
 
     def test_missing_skipped_or_failed_proof(self):
         start = dict(type='testStart', test=dict(name=native.PROBE, id=1))

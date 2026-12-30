@@ -280,7 +280,7 @@ check_windows_pin() {
   [[ "$windows_trial" =~ ^[a-f0-9]{64}$ &&
      ( "$expected" = "$windows_trial" || ( -z "$expected" && "${CONEST_LAB_GATE:-0}" = 0 ) ) ]] || return 1
   [[ "$WINDOWS" =~ ^([[:alnum:]_.-]+@)?[[:alnum:]][[:alnum:]_.-]*$ && "$WINDOWS" != -* ]] || return 1
-  script_sha=f9bde2133de36b31762ff6e960a560bd9cacb86c380be3a5ddb46eb94770f059
+  script_sha=81b24c219e5644ae1422ebf8cb99a487910d3d01198c5afa590644f7882b3971
   local actual
   actual=$(sha256sum <"$(dirname "$0")/windows_strict.ps1") || return 1
   [[ "${actual%% *}" = "$script_sha" ]] || return 1

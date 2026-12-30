@@ -682,6 +682,20 @@ pub unsafe extern "C" fn conest_telegram_schedule_v1(
     }
 }
 
+/// Next step for a selected schedule and its fresh TDLib counterpart.
+///
+/// # Safety
+/// Caller provides 21 aligned, initialized, readable i64 words for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_schedule_action_v1(input: *const i64, words: usize) -> u8 {
+    if words != 21 || input.is_null() || !input.is_aligned() {
+        return 0;
+    }
+    // SAFETY: count and alignment checked, initialized storage supplied by caller.
+    let row = unsafe { &*input.cast::<[i64; 21]>() };
+    conest_core::telegram::schedule_action(row)
+}
+
 /// Current group identity and settings for a reviewed Telegram post.
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_telegram_reviewed_group_v1(
@@ -1391,6 +1405,25 @@ mod tests {
                 conest_telegram_deletions_v1(std::ptr::null_mut(), 3, 2, 9, 0, out),
                 -1
             );
+        }
+    }
+
+    #[test]
+    fn schedule_action_requires_two_complete_rows_and_context() {
+        let row = [-4, 7, 42, 52, 0, 0, 100, 135];
+        let mut input = [0; 21];
+        input[..8].copy_from_slice(&row);
+        input[8..16].copy_from_slice(&row);
+        input[16..].copy_from_slice(&[42, 80, 3, 0, 123]);
+        let check = conest_telegram_schedule_action_v1;
+        let words = input.as_ptr();
+        // SAFETY: initialized input or rejected before dereferencing.
+        unsafe {
+            assert_eq!(check(words, 21), 3);
+            assert_eq!(check(words, 20), 0);
+            assert_eq!(check(words, 22), 0);
+            assert_eq!(check(std::ptr::null(), 21), 0);
+            assert_eq!(check(words.byte_add(1), 21), 0);
         }
     }
 

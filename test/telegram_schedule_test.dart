@@ -127,6 +127,9 @@ void main() {
   Future<void> start() async {
     final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
     if (mode != null) expect(TelegramSchedule.native, mode == '1');
+    final actions =
+        Platform.environment['CONEST_TELEGRAM_SCHEDULE_ACTION_NATIVE'];
+    if (actions != null) expect(TelegramSchedule.nativeActions, actions == '1');
     engine = _Engine();
     client = TelegramClient(
       engine: engine,
@@ -220,6 +223,54 @@ void main() {
         );
       },
     );
+
+    for (final change in ['created', 'edited', 'sender', 'date range']) {
+      test('M30 schedule policy rechecks full $change identity', () async {
+        final id = (1 << 43) + 7;
+        engine.scheduled = [_row(id)];
+        if (change == 'date range') engine.scheduled.single['date'] = 1 << 32;
+        final selected = (await schedule.load()).single;
+        final before = engine.requests.length;
+        switch (change) {
+          case 'created':
+            engine.scheduled.single['date'] = 1790000001;
+          case 'edited':
+            engine.scheduled.single['edit_date'] = 1790000001;
+          case 'sender':
+            engine.scheduled.single['sender_id'] = {
+              '@type': 'messageSenderUser',
+              'user_id': (1 << 36) + 1,
+            };
+        }
+        expect(
+          await schedule.sendNow(selected, stillCurrent: current),
+          TelegramScheduleResult.unavailable,
+        );
+        expect(
+          engine.requests.skip(before).map((r) => r['@type']),
+          change == 'date range'
+              ? <String>[]
+              : ['getMessageProperties', 'getChatScheduledMessages'],
+        );
+        expect(engine.edits, isEmpty);
+      });
+    }
+
+    test('M30 schedule policy preserves formatted rescheduling', () async {
+      final row = _row((1 << 43) + 7);
+      (row['content'] as Map)['link_preview'] = {
+        'url': 'https://example.invalid',
+      };
+      engine.scheduled = [row];
+      final selected = (await schedule.load()).single;
+      expect(selected.canSendNow, isFalse);
+      expect(schedule.canCancelSending(selected), isFalse);
+      expect(
+        await schedule.reschedule(selected, later, stillCurrent: current),
+        isTrue,
+      );
+      expect(engine.edits.single['message_id'], (1 << 43) + 7);
+    });
 
     test(
       'Send now excludes messages with content outside the review',

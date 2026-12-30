@@ -313,6 +313,10 @@ extension RetainedPersonalEmail on MessengerController {
           _messageById(peerId, message)?.state.awaitsRecipientAck == true;
     }
 
+    final inTime = ProviderCoordinator.reviewDeadline(
+      openedMs: start,
+      expiresAtMs: deadline,
+    );
     return request = _MailCopyRequest(
       inbound: inbound,
       outbound: outbound,
@@ -334,6 +338,7 @@ extension RetainedPersonalEmail on MessengerController {
       window: () {
         if (!authorized()) return null;
         final now = _now().millisecondsSinceEpoch;
+        if (!inTime(now)) return null;
         return _mailWindow(
           inbound: inbound,
           outbound: outbound,
@@ -718,7 +723,11 @@ extension RetainedPersonalEmail on MessengerController {
       return false;
     }
     copy.withdraw = revoke;
-    await acceptIncomingAttachment(copy.file.id);
+    await _approveIncomingFile(
+      copy.file.id,
+      ignoreStorageReserve: false,
+      reviewCurrent: current,
+    );
     if (!state.accepted ||
         state.awaitingAcceptance ||
         review._stop.isCompleted) {

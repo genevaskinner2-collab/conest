@@ -195,6 +195,7 @@ import 'package:conest/src/conest_theme.dart';
 import 'package:conest/src/ui/seal_avatar.dart';
 import 'package:conest/src/matrix_media.dart';
 import 'package:conest/src/attachment_block_worker.dart';
+import 'package:conest/src/verified_cache_file.dart';
 import 'package:conest/src/transfer/attachment_block_header.dart';
 import 'package:conest/src/transfer/file_providers/email_cleanup.dart';
 import 'package:conest/src/transfer/file_providers/email_object_io.dart'

@@ -10,6 +10,7 @@ HISTORY = 'test/messenger_controller_shard_10.dart'
 ATTACHMENTS = 'test/native_attachment_crypto_test.dart'
 # Full qualification must select native-only assertions on the same image
 # as the controller probe. Compatibility probes use their own explicit runs.
+# A test may require one flag or a tuple of flags for independent backends.
 BACKENDS = {
     'test/attachment_block_protocol_test.dart': 'CONEST_REQUIRE_ATTACHMENT_BLOCK_V2',
     'test/ratchet_test.dart': 'CONEST_REQUIRE_NATIVE_RATCHET',
@@ -63,7 +64,23 @@ BACKENDS = {
     'test/group_signed_accounts_test.dart': 'CONEST_SIGNED_ACCOUNTS_NATIVE',
     'test/forwarding_core_test.dart': 'CONEST_FORWARD_NATIVE',
     'test/holder_plan_test.dart': 'CONEST_HOLDER_NATIVE',
-    'test/transfer/file_providers/provider_coordinator_test.dart': 'CONEST_PROVIDER_NATIVE',
+    'test/transfer/file_providers/provider_coordinator_test.dart': (
+        'CONEST_PROVIDER_NATIVE',
+        'CONEST_PROVIDER_XMPP_NATIVE',
+        'CONEST_PROVIDER_ATTEMPT_NATIVE',
+        'CONEST_PROVIDER_MAIL_NATIVE',
+        'CONEST_PROVIDER_READ_NATIVE',
+        'CONEST_PROVIDER_REGISTRATION_NATIVE',
+        'CONEST_PROVIDER_RECOVERY_NATIVE',
+        'CONEST_PROVIDER_DISPATCH_NATIVE',
+        'CONEST_PROVIDER_DISPATCH_AFTER_NATIVE',
+        'CONEST_PROVIDER_CLAIM_NATIVE',
+        'CONEST_PROVIDER_PAIR_NATIVE',
+        'CONEST_PROVIDER_DESTINATIONS_NATIVE',
+        'CONEST_PROVIDER_SHARED_PAIR_NATIVE',
+        'CONEST_PROVIDER_RESUME_PAIR_NATIVE',
+        'CONEST_PROVIDER_SESSION_NATIVE',
+    ),
 }
 NATIVE_TESTS = [ATTACHMENTS, 'test/native_ed25519_test.dart', *BACKENDS]
 PROBE = 'M33 loaded library identity'
@@ -161,7 +178,8 @@ def partition(paths, mode, native):
 def phase_environment(phase, paths):
     if phase != 'native':
         return {}
-    flags = {flag: '1' for path, flag in BACKENDS.items() if path in paths}
+    flags = {flag: '1' for path, required in BACKENDS.items() if path in paths
+             for flag in ((required,) if isinstance(required, str) else required)}
     if 'CONEST_CONTACT_NATIVE' in flags:
         flags['CONEST_CONTACT_LINK_NATIVE'] = '1'
         flags['CONEST_CONTACT_HELD_NATIVE'] = '1'

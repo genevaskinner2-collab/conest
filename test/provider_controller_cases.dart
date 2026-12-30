@@ -38,7 +38,45 @@ void _disposeAfterTrialSaves(MessengerController controller) {
   });
 }
 
+class _ReviewStorage {
+  final _asked = Completer<void>();
+  final _answer = Completer<void>();
+  bool _hold = false;
+
+  Future<StorageCapacity> read(String _) async {
+    if (_hold) {
+      _hold = false;
+      _asked.complete();
+      await _answer.future;
+    }
+    return const StorageCapacity(freeBytes: 1 << 30, totalBytes: 2 << 30);
+  }
+
+  Future<void> dismiss(
+    MessengerController receiver,
+    String id,
+    Future<bool> Function() submit,
+    FutureOr<void> Function() cancel,
+  ) async {
+    _hold = true;
+    final pending = submit();
+    try {
+      await _asked.future.timeout(const Duration(seconds: 5));
+      expect(receiver.attachmentAcceptanceInProgress(id), isTrue);
+      await cancel();
+    } finally {
+      _answer.complete();
+    }
+    expect(await pending, isFalse);
+    await _waitForIroh(() => !receiver.attachmentAcceptanceInProgress(id));
+    expect(receiver.attachmentAwaitingAcceptance(id), isTrue);
+    expect(receiver.attachmentAvailableLocally(id), isFalse);
+    expect(receiver.canDownloadIgnoringStorageReserve(id), isFalse);
+  }
+}
+
 abstract class _CopyPair {
+  StorageCapacityProvider? receiverStorage;
   final relay = _FakeRelayClient();
   late MessengerController sender;
   late MessengerController receiver;
@@ -131,6 +169,9 @@ class _XmppCopyPair extends _CopyPair {
         relayClient: relay,
         vaultStore: store,
         displayName: name,
+        storageCapacityProvider: identical(store, vault)
+            ? null
+            : receiverStorage,
         nowProvider: () => now,
         lanAddresses: const [],
         energyPolicy:
@@ -270,6 +311,9 @@ class _PersonalMailPair extends _CopyPair {
         relayClient: relay,
         vaultStore: store,
         displayName: name,
+        storageCapacityProvider: identical(store, vault)
+            ? null
+            : receiverStorage,
         nowProvider: () => now,
         lanAddresses: const [],
         mailConnector: server.connect,
@@ -429,6 +473,7 @@ class _TrialTransfer implements ProviderAccess {
     bool damage = false,
     bool outbox = false,
     bool cachedOriginal = false,
+    StorageCapacityProvider? receiverStorage,
     MailConnector? trialMailbox,
     LanDirectChannel? direct,
     Future<void> Function(_TrialTransfer transfer)? issue,
@@ -441,6 +486,7 @@ class _TrialTransfer implements ProviderAccess {
       displayName: 'Receiver',
       matrixCarrierEnabled: true,
       matrixNativeApi: api,
+      storageCapacityProvider: receiverStorage,
       lanAddresses: const [],
       lanDirectChannel: direct,
       vaultStore: _TrialVault(enabled),
@@ -885,6 +931,124 @@ class _CopyDialogs {
 
 void registerProviderControllerCases() {
   const block = 128 * 1024;
+  group('M53 cancellation during storage checks', () {
+    test('a Matrix choice is withdrawn before local admission', () async {
+      final storage = _ReviewStorage();
+      final f = _TrialTransfer();
+      await f.start(cachedOriginal: true, receiverStorage: storage.read);
+      final review = f.receiver.reviewMatrixCopy(f.id)!;
+      final choice = (await review.choices().toList()).single;
+      await storage.dismiss(
+        f.receiver,
+        f.id,
+        () => review.download(choice),
+        review.close,
+      );
+      expect(choice.available, isFalse);
+      expect(f.requests, 0);
+      expect(f.api.downloads, 1);
+      final next = f.receiver.reviewMatrixCopy(f.id)!;
+      expect(
+        await next.download((await next.choices().toList()).single),
+        isTrue,
+      );
+      next.close();
+      await _waitForIroh(() => f.receiver.attachmentAvailableLocally(f.id));
+      expect(f.receiver.attachmentBytesFor(f.id), f.bytes);
+      expect(f.requests, 0);
+    });
+
+    test(
+      'a cancelled Matrix review releases its reader before storage responds',
+      () async {
+        final storage = _ReviewStorage();
+        final f = _TrialTransfer();
+        await f.start(cachedOriginal: true, receiverStorage: storage.read);
+        final review = f.receiver.reviewMatrixCopy(f.id)!;
+        final choice = (await review.choices().toList()).single;
+        final cached = (await f.media.cachedOnly())!;
+        final hash = base64Decode(f.message.attachment!.fileHashBase64);
+        final worker = AttachmentBlockWorker();
+        addTearDown(worker.close);
+        Future<VerifiedCacheFile?> open() async {
+          final selection = await VerifiedCacheFile.open(
+            file: cached,
+            size: f.bytes.length,
+            block: block,
+            expectedHash: hash,
+            worker: worker,
+            allowed: () => true,
+            useNative: false,
+          );
+          if (selection != null) addTearDown(selection.close);
+          return selection;
+        }
+
+        // Leave one reader for the reviewed original. Cancellation must return
+        // that exact slot without waiting for an unrelated capacity check.
+        for (var i = 1; i < VerifiedCacheFile.maxSelections; i++) {
+          expect(await open(), isNotNull);
+        }
+        await storage.dismiss(
+          f.receiver,
+          f.id,
+          () => review.download(choice),
+          () async {
+            expect(await open(), isNull);
+            review.close();
+            review.close();
+            expect(await open(), isNotNull);
+            expect(await open(), isNull);
+          },
+        );
+        expect(f.requests, 0);
+        expect(f.api.downloads, 1);
+      },
+    );
+
+    test('a packed XMPP choice cannot start a peer request', () async {
+      final storage = _ReviewStorage();
+      final pair = _XmppCopyPair()..receiverStorage = storage.read;
+      await pair.startCopy(true);
+      expect(await pair.upload(), isTrue);
+      await pair.arrive();
+      final review = pair.receiver.reviewXmppCopy(pair.id)!;
+      await storage.dismiss(
+        pair.receiver,
+        pair.id,
+        () => pair.http.run(review.confirm),
+        review.cancel,
+      );
+      expect(pair.http.gets, 0);
+      expect(pair.requests, 0);
+      pair.relay.shouldFailStore = null;
+      await pair.receiver.acceptIncomingAttachment(pair.id);
+      await pair.waitForDelivery();
+      expect(pair.http.gets, 0);
+    });
+
+    test('a mailbox choice cannot start a peer request', () async {
+      final storage = _ReviewStorage();
+      final pair = _PersonalMailPair()..receiverStorage = storage.read;
+      await pair.start();
+      await pair.request();
+      await pair.send();
+      final review = pair.receiver.reviewEmailCopy(pair.id)!;
+      await storage.dismiss(
+        pair.receiver,
+        pair.id,
+        review.confirm,
+        review.cancel,
+      );
+      expect(pair.server.readOnlySelections, 0);
+      expect(pair.requests, 0);
+      pair.relay.shouldFailStore = null;
+      await pair.receiver.acceptIncomingAttachment(pair.id);
+      await pair.waitForDelivery();
+      expect(pair.server.readOnlySelections, 0);
+      expect(pair.copies.single.deleted, isFalse);
+    });
+  });
 
   Future<
     ({
@@ -1416,6 +1580,39 @@ void registerProviderControllerCases() {
       expect(pair.copies.single.deleted, isFalse);
       expect(pair.receiver.attachmentAwaitingAcceptance(pair.id), isTrue);
     });
+
+    for (final step in ['request', 'send', 'download']) {
+      for (final event in ['expiry', 'rewind']) {
+        test('$step approval stays retired after $event', () async {
+          final pair = _PersonalMailPair();
+          await pair.start();
+          if (step != 'request') await pair.request();
+          if (step == 'download') await pair.send();
+          final owner = step == 'send' ? pair.sender : pair.receiver;
+          final review = owner.reviewEmailCopy(pair.id)!;
+          pair.elapsed = const Duration(minutes: 3);
+          expect(review.available, isTrue);
+          // A backward step can stay inside the original request window.
+          pair.elapsed = event == 'expiry'
+              ? const Duration(minutes: 16)
+              : const Duration(minutes: 1);
+          expect(review.available, isFalse);
+          pair.elapsed = const Duration(minutes: 4);
+          expect(review.available, isFalse);
+          expect(await review.confirm(), isFalse);
+          review.cancel();
+          if (step == 'request') {
+            expect(owner.emailCopyAction(pair.id), RetainedEmailAction.request);
+          } else {
+            expect(owner.emailCopyAction(pair.id), isNull);
+          }
+          expect(pair.receiver.attachmentAwaitingAcceptance(pair.id), isTrue);
+          expect(pair.copies.length, step == 'download' ? 1 : 0);
+          expect(pair.server.readOnlySelections, 0);
+          expect(pair.copies.any((mail) => mail.deleted), isFalse);
+        });
+      }
+    }
 
     test('a receiver request and two approvals precede delivery', () async {
       final pair = _PersonalMailPair();

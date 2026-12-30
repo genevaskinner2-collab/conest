@@ -552,25 +552,12 @@ extension RetainedXmppCopies on MessengerController {
       return;
     }
 
-    // Keep the receiver's first observation through review and all reads.
-    // Restoring an earlier wall time cannot revive an expired selection.
-    int? observed = opened;
+    final inTime = ProviderCoordinator.reviewDeadline(
+      openedMs: opened,
+      expiresAtMs: descriptor.expiresAtMs,
+    );
     bool current() {
-      final previous = observed;
-      if (previous == null) return false;
-      final now = _now().millisecondsSinceEpoch;
-      if (ProviderCoordinator.advanceRead(
-            ProviderReadPhase.reading,
-            ProviderReadEvent.check,
-            observedMs: previous,
-            nowMs: now,
-            deadlineMs: descriptor.expiresAtMs,
-          ) ==
-          null) {
-        observed = null;
-        return false;
-      }
-      observed = now;
+      if (!inTime(_now().millisecondsSinceEpoch)) return false;
       final peer = _contactByDeviceId(sender.deviceId);
       return identical(profile, _contactApprovalGeneration) &&
           identical(channel, _xmppChannel) &&
@@ -689,7 +676,11 @@ extension RetainedXmppCopies on MessengerController {
     // Dismissal during space allocation must release this grant. Once
     // accepted, ordinary controls own cancellation and peer fallback.
     try {
-      await acceptIncomingAttachment(id);
+      await _approveIncomingFile(
+        id,
+        ignoreStorageReserve: false,
+        reviewCurrent: current,
+      );
       if (state.accepted &&
           !state.awaitingAcceptance &&
           !review._stop.isCompleted) {

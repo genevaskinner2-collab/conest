@@ -137,6 +137,7 @@ extension _ConversationManualFiles on MessengerController {
   Future<void> _approveIncomingFile(
     String id, {
     required bool ignoreStorageReserve,
+    bool Function()? reviewCurrent,
   }) async {
     final state = _inboundAttachments[id];
     if (state == null ||
@@ -144,6 +145,16 @@ extension _ConversationManualFiles on MessengerController {
         _acceptingIncomingAttachmentIds.contains(id)) {
       return;
     }
+    // A provider dialog may close while free space or file preparation
+    // is pending. Only that exact selection can finish its approval.
+    final selected = state.retainedProvider;
+    bool permitted() =>
+        reviewCurrent == null ||
+        (selected != null &&
+            identical(selected, state.retainedProvider) &&
+            reviewCurrent() &&
+            identical(selected, state.retainedProvider));
+    if (!permitted()) return;
     final offer = _ManualFile(this, state);
     final action = offer.decide(ManualFileStep.approve);
     if (action == ManualFileAction.stop || !offer.turn.add(id)) return;
@@ -151,7 +162,9 @@ extension _ConversationManualFiles on MessengerController {
     appendDebugLog('Accepting incoming attachment $id.');
     try {
       notifyListeners();
-      if (offer.decide(ManualFileStep.approve) != action) return;
+      if (!permitted() || offer.decide(ManualFileStep.approve) != action) {
+        return;
+      }
       // Reopening a held partial through allocation would truncate its
       // verified ranges. A retry must still clear a failed save's error.
       final preparation = action == ManualFileAction.resume
@@ -160,7 +173,9 @@ extension _ConversationManualFiles on MessengerController {
               state.descriptor,
               ignoreStorageReserve: ignoreStorageReserve,
               mayPrepare: state.fromOwnDevice ? offer.mayAllocate : null,
-              current: offer.mayAllocate,
+              current: reviewCurrent == null
+                  ? offer.mayAllocate
+                  : () => permitted() && offer.mayAllocate(),
             );
       final path = preparation == null ? state.partialPath : preparation.path;
       final updated = path == null ? null : _now().toUtc();
@@ -168,7 +183,7 @@ extension _ConversationManualFiles on MessengerController {
         ManualFileStep.prepared,
         prepared: path != null,
       );
-      if (next == ManualFileAction.stop) return;
+      if (!permitted() || next == ManualFileAction.stop) return;
       if (next == ManualFileAction.waitForStorage) {
         _setTransferSessionState(
           id,
@@ -178,6 +193,8 @@ extension _ConversationManualFiles on MessengerController {
         );
         return;
       }
+      // Past this point the ordinary transfer owns pause, peer fallback
+      // and cancellation. Closing its original dialog no longer withdraws it.
       final session = offer.currentSession!;
       state
         ..partialPath = path!
@@ -217,7 +234,7 @@ extension _ConversationManualFiles on MessengerController {
       _reschedulePolling();
     } catch (error, stackTrace) {
       final session = offer.currentSession;
-      if (session == null) return;
+      if (session == null || (!state.accepted && !permitted())) return;
       appendDebugLog(
         'Could not accept incoming attachment $id: $error\n$stackTrace',
       );

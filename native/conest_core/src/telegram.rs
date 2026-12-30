@@ -912,6 +912,10 @@ pub fn eviction(rows: &[[i64; 3]]) -> Option<usize> {
 
 pub const MAX_SCHEDULED: usize = 256;
 
+fn editable_schedule(flags: i64, at: i64, now: i64) -> bool {
+    flags == 7 && at > now
+}
+
 /// One TDLib scheduled-message snapshot. Rows are message id, date (zero
 /// for online delivery), and flags for this sender, text, fixed date,
 /// recurrence, grouped sends, paid/managed content and local send state.
@@ -932,7 +936,7 @@ pub fn schedule(rows: &[[i64; 3]], now: i64, out: &mut [u32]) -> Option<usize> {
         {
             return None;
         }
-        let editable = flags == 7 && at > now;
+        let editable = editable_schedule(flags, at, now);
         order[i] = i as u32 | (u32::from(editable) << 16);
     }
     order.sort_unstable_by_key(|&slot| {
@@ -940,6 +944,71 @@ pub fn schedule(rows: &[[i64; 3]], now: i64, out: &mut [u32]) -> Option<usize> {
         (at == 0, at, id)
     });
     Some(order.len())
+}
+
+/// Decide the next step for one reviewed change. A schedule is independent
+/// of the live timeline. Only an exact, freshly reloaded row can be changed.
+/// Rows contain chat, message, sender, creation, edit, reply, scheduled time
+/// and schedule flags. Bit 7 means the complete plain text was reviewable.
+/// The tail contains the account, current time, action, new time and evidence.
+/// Returns 0 to reject, 1 to request permissions, 2 to reload or 3 to apply.
+pub fn schedule_action(input: &[i64; 21]) -> u8 {
+    const OUTSIDE_HISTORY: i64 = 1;
+    const PROPERTIES: i64 = 2;
+    const EDIT: i64 = 4;
+    const DELETE_SELF: i64 = 8;
+    const NO_REVOKE: i64 = 16;
+    const RELOADED: i64 = 32;
+    const SAME_TEXT: i64 = 64;
+
+    let &[chat, id, sender, created, edited, reply, at, flags, ..] = input;
+    let &[.., actor, now, action, target, evidence] = input;
+    let valid_flags = |value: i64| {
+        (0..=255).contains(&value)
+            && editable_schedule(value & 127, at, now)
+            && (action == 1 || (value & 128 != 0 && reply == 0))
+    };
+    if chat == 0
+        || !(-MAX_USER..=MAX_USER).contains(&chat)
+        || !(1..=MAX_USER).contains(&id)
+        || !(1..=MAX_USER).contains(&actor)
+        || sender != actor
+        || !(0..=i32::MAX as i64).contains(&created)
+        || !(0..=i32::MAX as i64).contains(&edited)
+        || !(0..=MAX_USER).contains(&reply)
+        || !(1..=i32::MAX as i64).contains(&now)
+        || at > i32::MAX as i64
+        || !valid_flags(flags)
+        || !(0..=127).contains(&evidence)
+    {
+        return 0;
+    }
+
+    let required = match action {
+        1 if target > now
+            && target <= i32::MAX as i64
+            && target <= now + 365 * 86400
+            && target != at =>
+        {
+            EDIT
+        }
+        2 if target == 0 => EDIT,
+        3 if target == 0 && evidence & OUTSIDE_HISTORY != 0 => DELETE_SELF | NO_REVOKE,
+        _ => return 0,
+    };
+    if evidence & PROPERTIES == 0 {
+        return u8::from(evidence & !OUTSIDE_HISTORY == 0);
+    }
+    if evidence & required != required {
+        return 0;
+    }
+    if evidence & RELOADED == 0 {
+        return if evidence & SAME_TEXT == 0 { 2 } else { 0 };
+    }
+    if input[..7] == input[8..15] && valid_flags(input[15]) && evidence & SAME_TEXT != 0 {
+        return 3;
+    }
+    0
 }
 
 /// Validate a freshly fetched group before a reviewed post or discussion
@@ -2724,6 +2793,63 @@ mod dialog_tests {
         assert_eq!(eviction(&[[1, 0, 4]]), None);
         assert_eq!(eviction(&[]), None);
         assert_eq!(eviction(&[[1, 0, 0]; MAX_CHATS + 1]), None);
+    }
+
+    #[test]
+    fn schedule_action_separates_lookup_refresh_and_confirmation() {
+        let row = [-(1_i64 << 38), (1_i64 << 43) + 1, 42, 52, 0, 0, 100, 135];
+        let mut words = [0; 21];
+        words[..8].copy_from_slice(&row);
+        words[8..16].copy_from_slice(&row);
+        for (action, target, required, can_cancel) in [(1, 200, 4, 0), (2, 0, 4, 0), (3, 0, 24, 1)]
+        {
+            words[16..].copy_from_slice(&[42, 80, action, target, can_cancel]);
+            assert_eq!(schedule_action(&words), 1);
+            words[20] |= 2;
+            assert_eq!(schedule_action(&words), 0);
+            words[20] |= required;
+            assert_eq!(schedule_action(&words), 2);
+            words[20] |= 32;
+            assert_eq!(schedule_action(&words), 0);
+            words[20] |= 64;
+            assert_eq!(schedule_action(&words), 3);
+            for index in 8..16 {
+                let mut different = words;
+                different[index] ^= 1;
+                assert_eq!(schedule_action(&different), 0);
+            }
+            for index in [16, 17, 18, 19, 20] {
+                let mut invalid = words;
+                invalid[index] = i64::MAX;
+                assert_eq!(schedule_action(&invalid), 0);
+            }
+            let mut formatted = words;
+            formatted[15] = 7;
+            assert_eq!(schedule_action(&formatted), if action == 1 { 3 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn schedule_action_rechecks_expiry_bounds_and_delete_scope() {
+        let row = [17, 2, 42, 52, 0, 0, 100, 135];
+        let mut words = [0; 21];
+        words[..8].copy_from_slice(&row);
+        words[8..16].copy_from_slice(&row);
+        words[16..].copy_from_slice(&[42, 80, 1, 80 + 365 * 86400, 102]);
+        assert_eq!(schedule_action(&words), 3);
+        for target in [0, 80, 100, 81 + 365 * 86400] {
+            words[19] = target;
+            assert_eq!(schedule_action(&words), 0);
+        }
+        words[18..].copy_from_slice(&[3, 0, 123]);
+        assert_eq!(schedule_action(&words), 3);
+        for missing in [1, 2, 8, 16, 32, 64] {
+            words[20] = 123 ^ missing;
+            assert_eq!(schedule_action(&words), 0);
+        }
+        words[20] = 123;
+        words[17] = 100;
+        assert_eq!(schedule_action(&words), 0);
     }
 
     #[test]

@@ -77,6 +77,7 @@ class TgFile {
     required this.id,
     this.name = '',
     this.size = 0,
+    this.durationSeconds = 0,
     this.path,
     this.downloading = false,
     this.downloadedBytes = 0,
@@ -85,6 +86,10 @@ class TgFile {
   final int id;
   final String name;
   final int size;
+
+  /// Declared length for this message's voice note or audio. A file update
+  /// carries transfer information only and cannot supply another row's time.
+  final int durationSeconds;
 
   /// Where TDLib put it once downloaded.
   final String? path;
@@ -119,17 +124,23 @@ class TgFile {
       id: id,
       name: name,
       size: nextSize,
+      durationSeconds: durationSeconds,
       path: nextPath,
       downloading: active,
       downloadedBytes: bytes,
     );
   }
 
-  static TgFile? parse(Object? json, {String name = ''}) {
+  static TgFile? parse(Object? json, {String name = '', Object? duration}) {
     if (json is! Map) return null;
     final id = tdDecimalInt(json['id']);
     if (id == null || id <= 0) return null;
-    return TgFile(id: id, name: tdText(name, 255)).withProgress(json);
+    final seconds = tdDecimalInt(duration) ?? 0;
+    return TgFile(
+      id: id,
+      name: tdText(name, 255),
+      durationSeconds: seconds > 0 && seconds <= 0x7fffffff ? seconds : 0,
+    ).withProgress(json);
   }
 }
 
@@ -316,7 +327,11 @@ class TgContent {
               ? json['is_listened'] as bool
               : null,
           file: voice is Map
-              ? TgFile.parse(voice['voice'], name: 'voice.ogg')
+              ? TgFile.parse(
+                  voice['voice'],
+                  name: 'voice.ogg',
+                  duration: voice['duration'],
+                )
               : null,
         );
       case 'messageAudio':
@@ -328,6 +343,7 @@ class TgContent {
               ? TgFile.parse(
                   audio['audio'],
                   name: tdText(audio['file_name'], 255),
+                  duration: audio['duration'],
                 )
               : null,
         );
@@ -451,11 +467,13 @@ class TgMessage {
             prior.downloadedBytes == next.downloadedBytes) {
       return this;
     }
-    final file = prior.name == next.name
+    final file =
+        prior.name == next.name && prior.durationSeconds == next.durationSeconds
         ? next
         : TgFile(
             id: next.id,
             name: prior.name,
+            durationSeconds: prior.durationSeconds,
             size: next.size,
             path: next.path,
             downloading: next.downloading,

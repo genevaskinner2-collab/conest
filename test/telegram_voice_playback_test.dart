@@ -1,11 +1,17 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:conest/l10n/app_localizations.dart';
+import 'package:conest/src/messenger_controller.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_audio.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
+import 'package:conest/src/telegram/telegram_models.dart';
+import 'package:conest/src/telegram/telegram_service.dart';
 import 'package:conest/src/telegram/telegram_voice_playback.dart';
+import 'package:conest/src/ui/telegram_chats_screen.dart';
 import 'package:conest/src/voice_message_service.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_td_engine.dart';
@@ -14,6 +20,15 @@ class _Player extends Fake implements VoiceMessageService {
   final progress = StreamController<Duration>.broadcast(sync: true);
   final started = Completer<void>();
   final released = Completer<void>();
+  final seeks = <Duration>[];
+  Completer<void>? seekGate;
+  @override
+  Future<void> seekPlayback(Duration position) async {
+    seeks.add(position);
+    await seekGate?.future;
+    progress.add(position);
+  }
+
   @override
   Stream<Duration> get playbackPositionStream => progress.stream;
   @override
@@ -47,6 +62,28 @@ class _Player extends Fake implements VoiceMessageService {
   }
 }
 
+class _Service extends Fake implements TelegramService {
+  _Service(this.client);
+  @override
+  final TelegramClient client;
+  @override
+  bool ownsClient(TelegramClient value) =>
+      identical(value, client) && client.bridgeLogin != null;
+  @override
+  void addListener(VoidCallback cb) => client.addListener(cb);
+  @override
+  void removeListener(VoidCallback cb) => client.removeListener(cb);
+}
+
+class _Owner extends Fake implements MessengerController {
+  _Owner(TelegramClient client, this.voiceMessageService)
+    : telegram = _Service(client);
+  @override
+  final _Service telegram;
+  @override
+  final _Player voiceMessageService;
+}
+
 Uint8List ogg() => Uint8List(47)
   ..setRange(0, 4, 'OggS'.codeUnits)
   ..[5] = 2
@@ -57,6 +94,39 @@ Uint8List ogg() => Uint8List(47)
   ..[37] = 2;
 
 void main() {
+  test(
+    'M30 playback position keeps message-specific time across file updates',
+    () {
+      TgMessage audio(Object? seconds) => TgMessage.parse(
+        FakeTdEngine.message(
+          id: 33,
+          chatId: 2,
+          content: {
+            '@type': 'messageAudio',
+            'audio': {
+              'duration': seconds,
+              'file_name': 'track.mp3',
+              'audio': {'id': 42, 'size': 100},
+            },
+          },
+        ),
+      )!;
+      for (final duration in [null, 0, '01', -1, 0x80000000]) {
+        expect(audio(duration).content.file!.durationSeconds, 0);
+      }
+      final row = audio(91);
+      final other = audio(52).content.file!.withProgress({
+        'local': {'is_downloading_active': true, 'downloaded_size': 50},
+      });
+      final updated = row.withFileProgress(other);
+      expect(updated.content.file!.downloadedBytes, 50);
+      expect(updated.content.file!.durationSeconds, 91);
+      expect(other.durationSeconds, 52);
+      expect(updated.content.revision, same(row.content.revision));
+      expect(updated.withFileProgress(other), same(updated));
+    },
+  );
+
   test('M30 local audio accepts only bounded recognizable stream headers', () {
     final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
     if (mode != null) expect(TelegramAudio.native, mode == '1');
@@ -114,6 +184,7 @@ void main() {
               '@type': 'messageVoiceNote',
               'is_listened': false,
               'voice_note': {
+                'duration': 70,
                 'voice': {
                   'id': 17,
                   'size': 3,
@@ -143,6 +214,86 @@ void main() {
     Iterable<Map<String, Object?>> opened() =>
         engine.requests.where((r) => r['@type'] == 'openMessageContent');
 
+    final control = find.byKey(const ValueKey('telegram-play-3'));
+    final position = find.descendant(
+      of: control,
+      matching: find.byType(Slider),
+    );
+
+    Future<void> mount(WidgetTester tester, {required bool canary}) async {
+      await tester.binding.setSurfaceSize(const Size(320, 680));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: TelegramChatScreen(
+            controller: _Owner(client, player),
+            chatId: 2,
+            canaryFeatures: canary,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(control, findsOneWidget);
+    }
+
+    testWidgets('M30 playback position stays out of the regular player', (
+      tester,
+    ) async {
+      await mount(tester, canary: false);
+      expect(position, findsNothing);
+      expect(opened(), isEmpty);
+      expect(player.seeks, isEmpty);
+    });
+
+    testWidgets('M30 playback position seeks only after audible progress', (
+      tester,
+    ) async {
+      await mount(tester, canary: true);
+      expect(position, findsOneWidget);
+      expect(find.text('0:00 / 1:10'), findsOneWidget);
+      Slider slider() => tester.widget<Slider>(position);
+      expect(slider().onChanged, isNull);
+      await tester.tap(
+        find.descendant(
+          of: control,
+          matching: find.byIcon(Icons.play_circle_outline),
+        ),
+      );
+      for (var i = 0; i < 80 && !player.started.isCompleted; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      expect(player.started.isCompleted, isTrue);
+      player.playbackVolume = 0;
+      player.progress.add(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('0:01 / 1:10'), findsOneWidget);
+      expect(slider().onChanged, isNull);
+      expect(opened(), isEmpty);
+      player.playbackVolume = 1;
+      player.progress.add(const Duration(milliseconds: 1500));
+      await tester.pumpAndSettle();
+      expect(slider().onChanged, isNotNull);
+      expect(opened(), hasLength(1));
+      final retained = slider().onChangeEnd!;
+      await tester.tapAt(tester.getCenter(position));
+      await tester.pumpAndSettle();
+      expect(player.seeks.single.inSeconds, closeTo(35, 1));
+      expect(slider().value, closeTo(35, 1));
+      expect(opened(), hasLength(1));
+      player.playingItemId = 'another-player';
+      retained(10);
+      await tester.pumpAndSettle();
+      expect(player.seeks, hasLength(1));
+      expect(opened(), hasLength(1));
+      player.released.complete();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     Future<void> toggle({String? directory}) {
       final target = client.messagesOf(2).single;
       return playback.toggle(
@@ -153,6 +304,61 @@ void main() {
         opened: () => client.voiceListened(target),
       );
     }
+
+    test(
+      'M30 playback position holds one seek on the active owned item',
+      () async {
+        var frames = 0;
+        final timed = TelegramVoicePlayback(() => frames++);
+        addTearDown(timed.stop);
+        final original = client.messagesOf(2).single;
+        final playing = timed.toggle(
+          root: root.path,
+          path: clip.path,
+          durationSeconds: original.content.file!.durationSeconds,
+          service: () => player,
+          current: () => visible,
+          opened: () => client.voiceListened(original),
+        );
+        await player.started.future;
+        expect(timed.seekToken, isNull);
+        player.progress.add(const Duration(seconds: 1));
+        final token = timed.seekToken!;
+        final previous = frames;
+        for (int i = 1; i < 100; i++) {
+          player.progress.add(Duration(milliseconds: 1000 + i));
+        }
+        expect(frames, previous);
+        expect(timed.elapsedSeconds, 1);
+        player.progress.add(const Duration(seconds: 99));
+        expect(timed.elapsedSeconds, 70);
+        player.progress.add(const Duration(seconds: -1));
+        expect(timed.elapsedSeconds, 0);
+        await timed.seek(token, 10, current: () => false);
+        await timed.seek(token, -1, current: () => true);
+        await timed.seek(token, 71, current: () => true);
+        player.playbackVolume = 0;
+        await timed.seek(token, 10, current: () => true);
+        expect(player.seeks, isEmpty);
+        player.playbackVolume = 1;
+        player.seekGate = Completer<void>();
+        final pending = timed.seek(token, 20, current: () => visible);
+        await timed.seek(token, 30, current: () => visible);
+        expect(timed.seekToken, isNull);
+        player.playingItemId = 'replacement';
+        player.seekGate!.complete();
+        await pending;
+        await timed.seek(token, 40, current: () => visible);
+        expect(player.seeks, [const Duration(seconds: 20)]);
+        expect(timed.elapsedSeconds, 0);
+        expect(timed.seekToken, isNull);
+        expect(opened(), hasLength(1));
+        player.released.complete();
+        await playing;
+        timed.stop();
+        expect(player.playingItemId, 'replacement');
+      },
+    );
 
     test(
       'local audio checks real MP3 frames and skips bounded ID3 metadata',

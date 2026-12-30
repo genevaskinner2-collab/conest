@@ -26,6 +26,7 @@ final class MatrixCopyReview {
   bool _closed = false;
   bool _checking = false;
   bool _submitted = false;
+  void Function()? _revoke;
 
   String get attachmentName => _state.descriptor.fileName;
   String get account => client.userId ?? '';
@@ -105,10 +106,20 @@ final class MatrixCopyReview {
     }
   }
 
-  /// Dismissing a review during a scan or digest check revokes it. Once
-  /// admitted, pause and cancel are owned by the regular transfer controls.
+  void _withdraw() {
+    final revoke = _revoke;
+    if (revoke == null) return;
+    _revoke = null;
+    _submitted = false;
+    revoke();
+  }
+
+  /// Release the selected reader even if a storage check is still pending.
+  /// Once admitted, the regular transfer controls own pause and cancellation.
   void close() {
-    if (!_submitted) _closed = true;
+    if (_closed || (_submitted && _state.accepted)) return;
+    _closed = true;
+    _withdraw();
   }
 
   Future<bool> download(MatrixCopyChoice choice) async {
@@ -118,15 +129,14 @@ final class MatrixCopyReview {
     _checking = true;
     final media = choice._media;
     bool consent() => !_closed && current && media.current;
-    void Function()? revoke;
     try {
-      revoke = await controller.offerCachedMatrixFile(
+      _revoke = await controller.offerCachedMatrixFile(
         senderDeviceId: _state.peerDeviceId,
         messageId: _state.messageId,
         media: media,
         consent: consent,
       );
-      if (revoke == null ||
+      if (_revoke == null ||
           !consent() ||
           !identical(_state, controller._inboundAttachments[_id]) ||
           !_state.awaitingAcceptance ||
@@ -134,21 +144,22 @@ final class MatrixCopyReview {
         return false;
       }
       _submitted = true;
-      await controller.acceptIncomingAttachment(_id);
+      await controller._approveIncomingFile(
+        _id,
+        ignoreStorageReserve: false,
+        reviewCurrent: consent,
+      );
       if (!_state.accepted || _state.awaitingAcceptance || !current) {
         return false;
       }
-      revoke = null;
+      _revoke = null;
       return true;
     } on Exception {
       return false;
     } on StateError {
       return false;
     } finally {
-      if (revoke != null) {
-        revoke();
-        _submitted = false;
-      }
+      _withdraw();
       _checking = false;
     }
   }

@@ -11,6 +11,26 @@ import 'package:conest/src/transfer/verified_blocks.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('M53 review deadlines do not renew after expiry or clock reversal', () {
+    for (final invalid in [-1, 0, 4, 8, 9]) {
+      final valid = ProviderCoordinator.reviewDeadline(
+        openedMs: 1,
+        expiresAtMs: 8,
+      );
+      expect(valid(1), isTrue);
+      expect(valid(5), isTrue);
+      expect(valid(5), isTrue);
+      expect(valid(invalid), isFalse);
+      expect(valid(7), isFalse);
+    }
+    final other = ProviderCoordinator.reviewDeadline(
+      openedMs: 1,
+      expiresAtMs: 8,
+    );
+    expect(other(7), isTrue);
+    expect(other(8), isFalse);
+  });
+
   test('M53 XMPP admission binds exact geometry, limit and lifetime', () {
     final mode = Platform.environment['CONEST_PROVIDER_XMPP_NATIVE'];
     if (mode != null) expect(ProviderCoordinator.nativeXmpp, mode == '1');
