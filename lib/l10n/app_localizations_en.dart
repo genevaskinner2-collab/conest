@@ -7449,6 +7449,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'This cancels queued forwards and return receipts. You can allow an account again later.';
 
   @override
+  String get devicesMatrixIdHint =>
+      'Check the Matrix ID from your linked device. Only the ID will be filled in. Sign in separately on this device. Your other device stays signed in.';
+
+  @override
   String get telegramInviteLink => 'Telegram invite link';
 
   @override

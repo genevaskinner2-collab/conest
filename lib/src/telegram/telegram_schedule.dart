@@ -9,15 +9,24 @@ import 'telegram_native.dart';
 typedef _Native = Int32 Function(Pointer<Int64>, Size, Int64, Pointer<Uint32>);
 typedef _Schedule = int Function(Pointer<Int64>, int, int, Pointer<Uint32>);
 
+enum TelegramScheduleResult { accepted, unavailable, unconfirmed }
+
 final class TelegramScheduledMessage {
-  TelegramScheduledMessage._(this.message, this._seconds, this._flags);
+  TelegramScheduledMessage._(
+    this.message,
+    this._seconds,
+    this._flags,
+    this._plain,
+  );
   final TgMessage message;
   final int _seconds;
   final int _flags;
+  final bool _plain;
   DateTime? get time => _seconds == 0 ? null : tdDateTime(_seconds)!.toLocal();
   bool get repeats => _flags & 8 != 0;
   bool _editable = false;
   bool get editable => _editable;
+  bool get canSendNow => editable && _plain;
   bool _consumed = false;
 
   bool _same(TelegramScheduledMessage fresh) =>
@@ -123,7 +132,23 @@ final class TelegramSchedule {
         (grouped ? 16 : 0) |
         (managed ? 32 : 0) |
         (row.sendState == TgSendState.sent ? 0 : 64);
-    return TelegramScheduledMessage._(row, seconds, flags);
+    // Send now requires the complete payload to be visible in the review.
+    // Rescheduling an existing post keeps its original formatting and links.
+    final content = raw['content'];
+    final text = content is Map ? content['text'] : null;
+    final entities = text is Map ? text['entities'] : null;
+    final reviewable =
+        plain &&
+        raw['reply_to'] == null &&
+        raw['sending_state'] == null &&
+        content is Map &&
+        content['@type'] == 'messageText' &&
+        content['link_preview'] == null &&
+        text is Map &&
+        text['@type'] == 'formattedText' &&
+        text['text'] == row.content.text &&
+        (entities == null || entities is List && entities.isEmpty);
+    return TelegramScheduledMessage._(row, seconds, flags, reviewable);
   }
 
   List<int> _order(List<TelegramScheduledMessage> rows) {
@@ -208,18 +233,38 @@ final class TelegramSchedule {
     TelegramScheduledMessage selected,
     DateTime when, {
     required bool Function() stillCurrent,
-  }) async {
-    final seconds = when.millisecondsSinceEpoch ~/ 1000;
+  }) async =>
+      await _change(
+        selected,
+        when.millisecondsSinceEpoch ~/ 1000,
+        stillCurrent,
+      ) ==
+      TelegramScheduleResult.accepted;
+
+  /// Release the selected scheduled message in place. Never recreate the
+  /// message or retry after TDLib accepted a request without a known reply.
+  Future<TelegramScheduleResult> sendNow(
+    TelegramScheduledMessage selected, {
+    required bool Function() stillCurrent,
+  }) => _change(selected, null, stillCurrent);
+
+  Future<TelegramScheduleResult> _change(
+    TelegramScheduledMessage selected,
+    int? seconds,
+    bool Function() stillCurrent,
+  ) async {
     bool valid() {
       final now = _now;
       return current &&
           chat.canPost &&
           stillCurrent() &&
           selected._seconds > now &&
-          seconds > now &&
-          seconds <= 0x7fffffff &&
-          seconds <= now + 365 * 86400 &&
-          seconds != selected._seconds &&
+          (seconds == null
+              ? selected.canSendNow
+              : seconds > now &&
+                    seconds <= 0x7fffffff &&
+                    seconds <= now + 365 * 86400 &&
+                    seconds != selected._seconds) &&
           !client.mods.hidden(selected.message);
     }
 
@@ -228,7 +273,7 @@ final class TelegramSchedule {
         !selected.editable ||
         !_shown.contains(selected) ||
         !valid()) {
-      return false;
+      return TelegramScheduleResult.unavailable;
     }
     _busy = true;
     selected._consumed = true;
@@ -242,21 +287,35 @@ final class TelegramSchedule {
       if (!valid() ||
           properties['@type'] != 'messageProperties' ||
           properties['can_edit_scheduling_state'] != true) {
-        return false;
+        return TelegramScheduleResult.unavailable;
       }
       final fresh = await _fetch();
-      if (!valid() || !fresh.any(selected._same)) return false;
-      final reply = await client.engine.send({
-        '@type': 'editMessageSchedulingState',
-        'chat_id': chat.id,
-        'message_id': id,
-        'scheduling_state': {
-          '@type': 'messageSchedulingStateSendAtDate',
-          'send_date': seconds,
-          'repeat_period': 0,
-        },
-      });
-      return current && reply['@type'] == 'ok';
+      if (!valid() ||
+          !fresh.any(
+            (row) => selected._same(row) && (seconds != null || row.canSendNow),
+          )) {
+        return TelegramScheduleResult.unavailable;
+      }
+      try {
+        final reply = await client.engine.send({
+          '@type': 'editMessageSchedulingState',
+          'chat_id': chat.id,
+          'message_id': id,
+          'scheduling_state': seconds == null
+              ? null
+              : {
+                  '@type': 'messageSchedulingStateSendAtDate',
+                  'send_date': seconds,
+                  'repeat_period': 0,
+                },
+        });
+        return current && reply['@type'] == 'ok'
+            ? TelegramScheduleResult.accepted
+            : TelegramScheduleResult.unconfirmed;
+      } catch (_) {
+        if (seconds != null) rethrow;
+        return TelegramScheduleResult.unconfirmed;
+      }
     } finally {
       _busy = false;
     }

@@ -138,9 +138,12 @@ class _Account implements AccountSmtp, ProviderAccess {
   Object incarnation = Object();
   bool permitted = true;
   bool loseAck = false;
+  int now = 1000;
   int issued = 0;
   Completer<void>? pace;
+  Completer<void>? reply;
   final waiting = Completer<void>();
+  final dispatched = Completer<void>();
 
   @override
   String get recipientId => offer.recipientId;
@@ -170,6 +173,8 @@ class _Account implements AccountSmtp, ProviderAccess {
     if (pace case final gate?) await gate.future;
     if (!authorize()) return;
     issued++;
+    if (!dispatched.isCompleted) dispatched.complete();
+    if (reply case final gate?) await gate.future;
     if (loseAck) throw StateError('Acknowledgement lost');
   }
 
@@ -180,7 +185,7 @@ class _Account implements AccountSmtp, ProviderAccess {
         reservations: claims,
         access: this,
         transferScope: scope,
-        nowMs: () => 1000,
+        nowMs: () => now,
       );
 }
 
@@ -233,6 +238,39 @@ void main() {
   tearDown(() => root.delete(recursive: true));
 
   group('M53 vault reservation', () {
+    for (final sent in [true, false]) {
+      for (final shift in [-1, 60000]) {
+        test(
+          'SMTP keeps uncertainty on a $shift ms clock change, sent=$sent',
+          () async {
+            await initialize();
+            final gate = Completer<void>();
+            final account = _Account(offer)
+              ..pace = sent ? null : gate
+              ..reply = sent ? gate : null;
+            final pending = account.attach(owner()).send(_bytes);
+            try {
+              await (sent ? account.dispatched : account.waiting).future
+                  .timeout(const Duration(seconds: 5));
+              account.now += shift;
+            } finally {
+              gate.complete();
+            }
+            expect(await pending, MailSubmission.uncertain);
+            expect(account.issued, sent ? 1 : 0);
+            await reopen();
+            expect(await owner().inspect(offer), ProviderClaimState.uncertain);
+            final fresh = _Account(offer);
+            expect(
+              await fresh.attach(owner()).send(_bytes),
+              MailSubmission.uncertain,
+            );
+            expect(fresh.issued, 0);
+          },
+        );
+      }
+    }
+
     test(
       'v1 exact claims survive upgrade without assuming a renewed offer is new',
       () async {
@@ -307,7 +345,7 @@ void main() {
             access: access,
             reservations: reservations ?? claims(),
             allowsOrigin: (origin) => origin == SlotSession.origin,
-            nowMs: () => 10,
+            nowMs: () => access.now,
           );
 
       Future<void> put(
@@ -328,7 +366,7 @@ void main() {
       setUp(() async {
         session = SlotSession();
         addTearDown(session.client.stop);
-        access = _Account(direct);
+        access = _Account(direct)..now = 10;
         puts = 0;
         saved = saved.copyWith(
           carrierAccounts: {
@@ -375,6 +413,40 @@ void main() {
       }
 
       for (final sent in [true, false]) {
+        for (final shift in [-1, 60000]) {
+          test(
+            'XMPP keeps uncertainty on a $shift ms clock change, sent=$sent',
+            () async {
+              final gate = Completer<void>();
+              final http = FakeXmppUpload()
+                ..waitBeforePut = sent ? null : gate
+                ..waitAfterPut = sent ? gate : null;
+              final attempt = submit();
+              final pending = http.run(() => attempt.submit(_bytes));
+              try {
+                await (sent ? http.submitted : http.opening).future.timeout(
+                  const Duration(seconds: 5),
+                );
+                access.now += shift;
+              } finally {
+                gate.complete();
+              }
+              expect(await pending, isNull);
+              expect(http.puts, sent ? 1 : 0);
+              expect(http.closed, 1);
+              expect(attempt.uncertain, isTrue);
+              await reopen();
+              expect(
+                await claims().inspect(direct),
+                ProviderClaimState.uncertain,
+              );
+              expect(await http.run(() => submit().submit(_bytes)), isNull);
+              expect(http.puts, sent ? 1 : 0);
+              expect(session.slots, 1);
+            },
+          );
+        }
+
         test(
           'cancellation closes the client during a paused PUT (sent=$sent)',
           () async {

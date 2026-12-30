@@ -5,11 +5,133 @@ import 'dart:typed_data';
 
 import 'package:conest/src/transfer/block_sources.dart';
 import 'package:conest/src/transfer/file_providers/provider_coordinator.dart';
+import 'package:conest/src/transfer/file_providers/provider_deadline.dart';
 import 'package:conest/src/transfer/file_providers/relay_blob_reply.dart';
 import 'package:conest/src/transfer/verified_blocks.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('M53 command deadlines do not restart after a wait', () {
+    final mode = Platform.environment['CONEST_PROVIDER_ATTEMPT_NATIVE'];
+    if (mode != null) expect(ProviderCoordinator.nativeAttempts, mode == '1');
+    const max = 0x7fffffffffffffff;
+    for (final (opened, observed, now, budget, expected) in [
+      (0, 0, 0, 1, 1),
+      (1, 1, 1, 60000, 60000),
+      (1, 1000, 60000, 60000, 1),
+      (1, 1000, 60001, 60000, 0),
+      (2, 3, 5, 6, 3),
+      (10, 20, 19, 100, 0),
+      (10, 9, 20, 100, 0),
+      (0, 0, 1, 60001, 0),
+      (0, 0, 0, max, 0),
+      (max - 1, max, max, 2, 1),
+      (0, 1, max, 2000, 0),
+      (-1, 0, 0, 10, 0),
+      (0, -1, 0, 10, 0),
+      (0, 0, -1, 10, 0),
+      (0, 0, 0, -1, 0),
+    ]) {
+      expect(
+        ProviderCoordinator.attemptLeft(
+          openedMs: opened,
+          observedMs: observed,
+          nowMs: now,
+          timeoutMs: budget,
+        ),
+        expected,
+      );
+    }
+
+    var now = 100;
+    ProviderDeadline? begin(int expires) => ProviderDeadline.start(
+      nowMs: () => now,
+      sealedBytes: 3,
+      expiresAtMs: expires,
+    );
+    expect(begin(now), isNull);
+    final short = begin(102)!;
+    final long = begin(100000)!;
+    now++;
+    expect(short.current, isTrue);
+    expect(long.current, isTrue);
+    now++;
+    expect(short.current, isFalse);
+    now = 100;
+    expect(short.current, isFalse);
+    expect(long.current, isFalse);
+    now = 103;
+    expect(long.current, isFalse);
+  });
+
+  test('M53 personal mail admits only the next explicit review', () {
+    final mode = Platform.environment['CONEST_PROVIDER_MAIL_NATIVE'];
+    if (mode != null) expect(ProviderCoordinator.nativeMail, mode == '1');
+    ProviderMailWindow? review(
+      int facts, {
+      int bytes = 131072,
+      int others = 15,
+      int elapsed = 0,
+      int? left = 1,
+    }) => ProviderCoordinator.mailWindow(
+      receiver: facts & 1 != 0,
+      requested: facts & 2 != 0,
+      announced: facts & 4 != 0,
+      active: facts & 8 != 0,
+      attempted: facts & 16 != 0,
+      plainBytes: bytes,
+      otherRequests: others,
+      elapsedMs: elapsed,
+      remainingMs: left,
+    );
+
+    // Enumerate all directions and states, including impossible combinations.
+    // A second send stays blocked after submission even after it stops.
+    const actions = {
+      1: ProviderMailAction.request,
+      2: ProviderMailAction.send,
+      3: ProviderMailAction.wait,
+      7: ProviderMailAction.download,
+      10: ProviderMailAction.wait,
+      15: ProviderMailAction.wait,
+      18: ProviderMailAction.wait,
+      26: ProviderMailAction.wait,
+    };
+    for (var facts = 0; facts < 32; facts++) {
+      final action = actions[facts];
+      expect(
+        review(facts, left: null),
+        facts == 1
+            ? (action: ProviderMailAction.request, remainingMs: 900000)
+            : null,
+      );
+      expect(review(facts, left: null, elapsed: 1), isNull);
+      for (final (elapsed, left) in [(0, 900000), (0, 1), (899999, 1)]) {
+        expect(
+          review(facts, elapsed: elapsed, left: left),
+          action == null ? null : (action: action, remainingMs: left),
+        );
+      }
+      for (final (elapsed, left) in [
+        (-1, 1),
+        (0, -1),
+        (0, 0),
+        (1, 900000),
+        (0, 900001),
+        (0x7fffffffffffffff, 0x7fffffffffffffff),
+      ]) {
+        expect(review(facts, elapsed: elapsed, left: left), isNull);
+      }
+      for (final bytes in [-1, 0, 131073, 0x7fffffffffffffff]) {
+        expect(review(facts, bytes: bytes), isNull);
+      }
+      for (final others in [-1, 16, 0x7fffffffffffffff]) {
+        expect(review(facts, others: others), isNull);
+      }
+      expect(review(facts, bytes: 1, others: 0)?.action, action);
+    }
+  });
+
   test('relay pause retains live reads and wakes only inside the grant', () {
     final mode = Platform.environment['CONEST_PROVIDER_READ_NATIVE'];
     if (mode != null) expect(ProviderCoordinator.nativeRead, mode == '1');
@@ -387,6 +509,61 @@ void main() {
         );
         final plain = choose(order, shared, retry, hasAlias: alias);
         expect(pair, (order[plain.$1], order[plain.$2!]));
+      }
+    }
+  });
+
+  test('M53 provider reads require a live slot and unexpired clock', () {
+    final mode = Platform.environment['CONEST_PROVIDER_SESSION_NATIVE'];
+    if (mode != null) expect(ProviderCoordinator.nativeSessions, mode == '1');
+    const pending = ProviderReadPhase.pending;
+    const reading = ProviderReadPhase.reading;
+    const cancelled = ProviderReadPhase.cancelled;
+    const received = ProviderReadPhase.received;
+    const transitions = {
+      (pending, ProviderReadEvent.claim): reading,
+      (pending, ProviderReadEvent.cancel): cancelled,
+      (reading, ProviderReadEvent.release): pending,
+      (reading, ProviderReadEvent.cancel): cancelled,
+      (reading, ProviderReadEvent.check): reading,
+      (reading, ProviderReadEvent.commit): received,
+      (received, ProviderReadEvent.receipt): received,
+    };
+    const max = 0x7fffffffffffffff;
+    for (final phase in ProviderReadPhase.values) {
+      for (final event in ProviderReadEvent.values) {
+        final next = transitions[(phase, event)];
+        final timed =
+            event == ProviderReadEvent.check ||
+            event == ProviderReadEvent.commit ||
+            event == ProviderReadEvent.receipt;
+        for (final (prior, now, deadline, valid) in [
+          (0, 0, 1, true),
+          (1, 2, 3, true),
+          (2, 2, 3, true),
+          (max - 1, max - 1, max, true),
+          (2, 1, 3, false),
+          (0, 0, 0, false),
+          (0, 1, 1, false),
+          (0, max, 1, false),
+          (-1, 0, 2, false),
+          (0, -1, 1, false),
+          (0, 0, -1, false),
+        ]) {
+          expect(
+            ProviderCoordinator.advanceRead(
+              phase,
+              event,
+              observedMs: prior,
+              nowMs: now,
+              deadlineMs: deadline,
+            ),
+            valid || (!timed && prior >= 0 && now >= 0 && deadline >= 0)
+                ? next
+                : null,
+            reason: '$phase $event $prior $now $deadline',
+          );
+        }
       }
     }
   });

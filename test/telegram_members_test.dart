@@ -7,6 +7,7 @@ import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_bridge.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
 import 'package:conest/src/telegram/telegram_members.dart';
+import 'package:conest/src/telegram/telegram_models.dart';
 import 'package:conest/src/telegram/telegram_service.dart';
 import 'package:conest/src/ui/telegram_chats_screen.dart';
 import 'package:flutter/material.dart';
@@ -125,6 +126,138 @@ void main() {
     addTearDown(client.dispose);
   });
   bool active() => true;
+
+  group('M30 reviewed group', () {
+    const id = (1 << 36) + 71;
+    final ordinary = TgChat(
+      id: -700,
+      title: 'Group',
+      kind: TgChatKind.group,
+      supergroupId: id,
+    );
+    final channel = TgChat(
+      id: -701,
+      title: 'News',
+      kind: TgChatKind.channel,
+      supergroupId: id,
+    );
+    const group = {
+      '@type': 'supergroup',
+      'id': id,
+      'is_channel': false,
+      'is_forum': false,
+      'is_direct_messages_group': false,
+      'is_broadcast_group': false,
+      'paid_message_star_count': '0',
+      'status': _member,
+    };
+    final review = TelegramMembers.reviewedGroup;
+
+    test('checks the selected policy and exact peer identity', () {
+      final mode =
+          Platform.environment['CONEST_TELEGRAM_REVIEW_NATIVE'] ??
+          Platform.environment['CONEST_TELEGRAM_NATIVE'];
+      if (mode != null) expect(TelegramMembers.nativeReview, mode == '1');
+      expect(review(ordinary, group)?.role, TelegramRole.member);
+      expect(review(channel, group), isNull);
+      for (final change in [
+        {'id': 71},
+        {'id': '0x47'},
+        {'@type': 'basicGroup'},
+        {'is_channel': true},
+        {'status': _left},
+        {'paid_message_star_count': '00'},
+        {'paid_message_star_count': 1},
+      ]) {
+        expect(review(ordinary, {...group, ...change}), isNull);
+      }
+      for (final key in group.keys) {
+        expect(review(ordinary, {...group}..remove(key)), isNull, reason: key);
+      }
+    });
+
+    test('only an active basic group without an upgrade is accepted', () {
+      final basic = TgChat(
+        id: -71,
+        title: 'Basic',
+        kind: TgChatKind.group,
+        basicGroupId: 71,
+      );
+      const current = {
+        '@type': 'basicGroup',
+        'id': 71,
+        'status': _member,
+        'is_active': true,
+        'upgraded_to_supergroup_id': 0,
+      };
+      expect(review(basic, current)?.role, TelegramRole.member);
+      expect(review(basic, {...current, 'is_active': false}), isNull);
+      expect(
+        review(basic, {...current, 'upgraded_to_supergroup_id': id}),
+        isNull,
+      );
+      for (final key in current.keys) {
+        expect(review(basic, {...current}..remove(key)), isNull, reason: key);
+      }
+    });
+
+    test('group owner and admin both have to prove visible identity', () {
+      for (final anonymous in [false, true, null]) {
+        final owner = {
+          '@type': 'chatMemberStatusCreator',
+          'is_member': true,
+          'is_anonymous': anonymous,
+        };
+        final admin = {
+          ..._admin,
+          'rights': {
+            '@type': 'chatAdministratorRights',
+            'is_anonymous': anonymous,
+          },
+        };
+        for (final status in [owner, admin]) {
+          final member = review(ordinary, {...group, 'status': status});
+          expect(member != null, anonymous == false);
+        }
+      }
+    });
+
+    test('signed and sender-visible channels cannot post after review', () {
+      final data = {
+        ...group,
+        'is_channel': true,
+        'status': {
+          ..._admin,
+          'rights': {
+            '@type': 'chatAdministratorRights',
+            'can_post_messages': true,
+          },
+        },
+        'sign_messages': false,
+        'show_message_sender': false,
+      };
+      final authority = review(channel, data)!;
+      expect(authority.publisher, isTrue);
+      expect(authority.role, TelegramRole.administrator);
+      for (final key in ['sign_messages', 'show_message_sender']) {
+        expect(review(channel, {...data, key: true}), isNull);
+        expect(review(channel, {...data}..remove(key)), isNull);
+      }
+    });
+
+    test('personal restrictions survive the authority check', () {
+      const permissions = {'@type': 'chatPermissions', 'can_send_polls': false};
+      const status = {
+        '@type': 'chatMemberStatusRestricted',
+        'is_member': true,
+        'permissions': permissions,
+      };
+      final authority = review(ordinary, {...group, 'status': status})!;
+      expect(authority.role, TelegramRole.restricted);
+      expect(authority.permissions, same(permissions));
+      expect(authority.publisher, isFalse);
+    });
+  });
 
   test(
     'M30 only a current group member can open an exact member dialog',

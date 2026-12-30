@@ -1,5 +1,23 @@
 part of 'messenger_controller.dart';
 
+typedef _FileParent = ({
+  int index,
+  ConversationRecord chat,
+  CanceledParent action,
+  int ordinal,
+  bool duplicate,
+});
+
+bool _sameOfferedFile(AttachmentDescriptor file, AttachmentDescriptor? held) =>
+    identical(file, held) ||
+    held != null &&
+        held.id == file.id &&
+        held.sizeBytes == file.sizeBytes &&
+        held.fileHashBase64 == file.fileHashBase64 &&
+        held.encryptionKeyBase64 == file.encryptionKeyBase64 &&
+        held.noncePrefixBase64 == file.noncePrefixBase64 &&
+        held.createdAt.isAtSameMomentAs(file.createdAt);
+
 extension _ConversationAttachmentOffer on MessengerController {
   /// Only the receiver that reserved this exact pending file can prepare
   /// its storage. A matching completed copy can answer an offer again.
@@ -297,22 +315,30 @@ extension _ConversationAttachmentOffer on MessengerController {
     notifyListeners();
   }
 
-  CanceledParent _retireFileParent(
+  _FileParent? _findFileParent(
     String peer,
     String message,
     AttachmentDescriptor file, {
     required bool outbound,
+    _FileParent? previous,
+    bool completeOrdinals = false,
   }) {
     final source = _snapshot.conversations;
     final index = source.indexWhere(
       (c) => c.kind == ConversationKind.direct && c.peerDeviceId == peer,
     );
-    if (index < 0) return CanceledParent.missing;
+    if (index < 0) return null;
     final chat = source[index];
     final rows = chat.messages;
     final immutable = _hasImmutableHistory(chat);
+    if (immutable &&
+        previous?.index == index &&
+        identical(previous?.chat, chat)) {
+      return previous;
+    }
     Iterable<int> candidates() sync* {
-      if (immutable && _historyIds.hasCompleteOrdinals(rows)) {
+      if (immutable &&
+          (completeOrdinals || _historyIds.hasCompleteOrdinals(rows))) {
         final index = _historyIds.uniqueOrdinal(rows, message, immutable: true);
         if (index != null) {
           if (index >= 0) yield index;
@@ -330,17 +356,8 @@ extension _ConversationAttachmentOffer on MessengerController {
       outbound: outbound,
       claim: (slot) {
         final row = rows[slot];
-        final held = row.attachment;
         return canceledParentClaim(
-          file:
-              identical(file, held) ||
-              held != null &&
-                  held.id == file.id &&
-                  held.sizeBytes == file.sizeBytes &&
-                  held.fileHashBase64 == file.fileHashBase64 &&
-                  held.encryptionKeyBase64 == file.encryptionKeyBase64 &&
-                  held.noncePrefixBase64 == file.noncePrefixBase64 &&
-                  held.createdAt.isAtSameMomentAs(file.createdAt),
+          file: _sameOfferedFile(file, row.attachment),
           author: row.senderDeviceId == (outbound ? device : peer),
           recipient: row.recipientDeviceId == (outbound ? peer : device),
           outbound: row.outbound,
@@ -353,16 +370,53 @@ extension _ConversationAttachmentOffer on MessengerController {
         );
       },
     );
-    final action = resolution.action;
+    return (
+      index: index,
+      chat: chat,
+      action: resolution.action,
+      ordinal: resolution.ordinal,
+      duplicate: resolution.duplicate,
+    );
+  }
+
+  CanceledParent _retireFileParent(
+    String peer,
+    String message,
+    AttachmentDescriptor file, {
+    required bool outbound,
+    _FileParent? previous,
+    List<Future<void>>? declining,
+    bool markCanceled = false,
+  }) {
+    final resolution = _findFileParent(
+      peer,
+      message,
+      file,
+      outbound: outbound,
+      previous: previous,
+    );
+    if (resolution == null) return CanceledParent.missing;
+    final action =
+        declining != null && resolution.action == CanceledParent.caption
+        ? CanceledParent.remove
+        : resolution.action;
     final slot = resolution.ordinal;
     if (slot < 0 || action == CanceledParent.preserve) return action;
-    if (action == CanceledParent.remove && !resolution.duplicate) {
-      _deleteMessage(peer, message);
+    if (!markCanceled &&
+        action == CanceledParent.remove &&
+        !resolution.duplicate) {
+      _deleteMessage(peer, message, retiring: declining);
       return action;
     }
+    final source = _snapshot.conversations;
+    final chat = resolution.chat;
+    final index = resolution.index;
+    if (!identical(source[index], chat)) return CanceledParent.missing;
+    final rows = chat.messages;
+    final immutable = _hasImmutableHistory(chat);
     final original = rows[slot];
     final base = rows is _OwnedChatHistory ? rows._rows : rows;
-    if (action == CanceledParent.cancelOutbound) {
+    if (markCanceled || action == CanceledParent.cancelOutbound) {
       final updated = original.copyWith(state: DeliveryState.canceled);
       final changed = immutable
           ? HistoryChange.replaceOrdinal(base, slot, updated)
@@ -374,7 +428,7 @@ extension _ConversationAttachmentOffer on MessengerController {
         immutable: immutable,
         replaced: slot,
       );
-      _clearOutboundAttempt(peer, message);
+      if (outbound) _clearOutboundAttempt(peer, message);
     } else {
       // Changing the file changes the preview. Retain ordinals only for a
       // caption, and never apply an ID-wide deletion to mixed legacy rows.

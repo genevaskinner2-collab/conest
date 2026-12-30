@@ -33,6 +33,7 @@ class _TelegramSpoilerScreenState extends State<TelegramSpoilerScreen>
   bool _retired = false;
   bool _saving = false;
   bool _failed = false;
+  bool _blocked = false;
 
   bool get _visible =>
       mounted &&
@@ -83,12 +84,16 @@ class _TelegramSpoilerScreenState extends State<TelegramSpoilerScreen>
     if (_saving || !widget.editing || !_visible) return;
     final edit = _spoilers.edit(_parts);
     if (edit == null) {
-      setState(() => _failed = true);
+      setState(() {
+        _failed = true;
+        _blocked = false;
+      });
       return;
     }
     setState(() {
       _saving = true;
       _failed = false;
+      _blocked = false;
     });
     try {
       final message = widget.message;
@@ -103,11 +108,12 @@ class _TelegramSpoilerScreenState extends State<TelegramSpoilerScreen>
       if (mounted && allContainingRoutesCurrent(context)) {
         Navigator.of(context).pop();
       }
-    } catch (_) {
+    } catch (error) {
       if (_visible) {
         setState(() {
           _saving = false;
           _failed = true;
+          _blocked = error is TelegramFilterBlocked;
         });
       }
     }
@@ -145,7 +151,12 @@ class _TelegramSpoilerScreenState extends State<TelegramSpoilerScreen>
               )
             : Column(
                 children: [
-                  if (_failed) Text(l10n.uiRetry9F5CD8),
+                  if (_failed)
+                    Text(
+                      _blocked
+                          ? l10n.telegramFilterBlocked
+                          : l10n.uiRetry9F5CD8,
+                    ),
                   Expanded(
                     child: ListView.builder(
                       padding: const EdgeInsets.all(16),

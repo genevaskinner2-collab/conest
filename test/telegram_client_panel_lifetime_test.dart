@@ -209,6 +209,102 @@ void main() {
     expect(code, findsOneWidget);
   }
 
+  group('M30 keyboard sign-in', () {
+    Future<void> enter(WidgetTester tester, Finder field, String value) async {
+      await tester.enterText(field, value);
+      expect(
+        tester.widget<TextField>(field).textInputAction,
+        TextInputAction.go,
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.go);
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('phone, code and password advance using the input action', (
+      tester,
+    ) async {
+      final engine = _EmailEngine();
+      await _show(tester, _Owner([engine]));
+      expect(tester.widget<TextField>(phone).keyboardType, TextInputType.phone);
+      await enter(tester, phone, engine.phone);
+      final codeInput = tester.widget<TextField>(code).controller!;
+      await enter(tester, code, engine.code);
+      expect(codeInput.text, isEmpty);
+      final secret = tester.widget<TextField>(password).controller!;
+      await enter(tester, password, engine.password!);
+      expect(secret.text, isEmpty);
+      expect(control('signed-in'), findsOneWidget);
+      for (final request in [
+        'setAuthenticationPhoneNumber',
+        'checkAuthenticationCode',
+        'checkAuthenticationPassword',
+      ]) {
+        expect(engine.calls.where((name) => name == request), hasLength(1));
+      }
+    });
+
+    testWidgets(
+      'email and code use the same trimming and clearing as Continue',
+      (tester) async {
+        final engine = _EmailEngine();
+        await _show(tester, _Owner([engine]));
+        engine.challenge('EmailAddress');
+        await tester.pumpAndSettle();
+        final address = tester.widget<TextField>(email).controller!;
+        await enter(tester, email, ' fixture@example.invalid ');
+        expect(address.text, isEmpty);
+        final codeInput = tester.widget<TextField>(emailCode).controller!;
+        await enter(tester, emailCode, ' 12ABC ');
+        expect(codeInput.text, isEmpty);
+        expect(engine.submitted, [
+          {
+            '@type': 'setAuthenticationEmailAddress',
+            'email_address': 'fixture@example.invalid',
+          },
+          {
+            '@type': 'checkAuthenticationEmailCode',
+            'code': {
+              '@type': 'emailAddressAuthenticationCode',
+              'code': '12ABC',
+            },
+          },
+        ]);
+        expect(password, findsOneWidget);
+      },
+    );
+
+    testWidgets('old keyboard actions cannot submit a replacement challenge', (
+      tester,
+    ) async {
+      final engine = _EmailEngine();
+      await _show(tester, _Owner([engine]));
+      engine.challenge('EmailCode');
+      await tester.pumpAndSettle();
+      final held = engine.delivery = Completer<void>();
+      await tester.enterText(emailCode, '12345');
+      final stale = tester.widget<TextField>(emailCode).onSubmitted!;
+      final action = tester.widget<FilledButton>(submitEmailCode).onPressed!;
+      stale('stale input');
+      expect(engine.submitted, isEmpty);
+      stale('12345');
+      action();
+      await tester.pump();
+      expect(engine.submitted, hasLength(1));
+      expect(tester.widget<TextField>(emailCode).onSubmitted, isNull);
+      engine.challenge('EmailCode');
+      await tester.pumpAndSettle();
+      await tester.enterText(emailCode, '54321');
+      stale('54321');
+      held.complete();
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(emailCode).controller!.text, '54321');
+      expect(engine.submitted, hasLength(1));
+      await tester.pumpWidget(const SizedBox.shrink());
+      stale('54321');
+      expect(engine.submitted, hasLength(1));
+    });
+  });
+
   group('M30 switching sign-in methods', () {
     final change = control('back-to-phone');
     final cancel = control('cancel-phone');

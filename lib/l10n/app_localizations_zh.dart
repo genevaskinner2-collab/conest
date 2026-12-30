@@ -7098,6 +7098,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get devicesForwardStopHint => '这会取消排队转发的消息和回执。你可以稍后重新允许某个账号转发。';
 
   @override
+  String get devicesMatrixIdHint =>
+      '请核对关联设备上的 Matrix ID。系统只会填入 ID。请在此设备上单独登录，另一台设备将保持登录状态。';
+
+  @override
   String get telegramInviteLink => 'Telegram 邀请链接';
 
   @override

@@ -10510,6 +10510,8 @@
   "@devicesForwardStop": {"description": "Private message forwarding between linked devices in Settings. Stop all forwarding with this device"},
   "devicesForwardStopHint": "This cancels queued forwards and return receipts. You can allow an account again later.",
   "@devicesForwardStopHint": {"description": "Private message forwarding between linked devices in Settings. This cancels queued forwards and return receipts. You can allow an account again later."},
+  "devicesMatrixIdHint": "Check the Matrix ID from your linked device. Only the ID will be filled in. Sign in separately on this device. Your other device stays signed in.",
+  "@devicesMatrixIdHint": {"description": "Review before using the Matrix ID already shared by a linked device in the sign-in form."},
   "telegramInviteLink": "Telegram invite link",
   "@telegramInviteLink": {"description": "Invitation review in the Telegram chat picker. Telegram invite link"},
   "telegramPublicGroup": "Public group",

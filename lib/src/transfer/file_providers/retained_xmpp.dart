@@ -307,18 +307,17 @@ extension RetainedXmppCopies on MessengerController {
       owner.jid,
       owner.resource,
     );
-    final window = ProviderCoordinator.plan(
+    final window = ProviderDeadline.start(
+      nowMs: () => _now().millisecondsSinceEpoch,
       sealedBytes: _xmppSealedLength(file),
-      remainingMs: _lifetime.inMilliseconds,
+      expiresAtMs: _now().add(_lifetime).millisecondsSinceEpoch,
     );
     if (claims == null || window == null) return false;
-    final deadline = Timer(
-      Duration(milliseconds: window.timeoutMs),
-      review.cancel,
-    );
+    bool authorized() => current() && window.current;
+    final deadline = window.arm(review.cancel);
     unawaited(review._stop.future.then((_) => deadline.cancel()));
-    final prepared = await _prepareXmppCopy(state, current);
-    if (prepared == null || !current()) return false;
+    final prepared = await _prepareXmppCopy(state, authorized);
+    if (prepared == null || !authorized()) return false;
     final (:bytes, :digest, :hashes) = prepared;
     final descriptor = ProviderDescriptor(
       providerId: 'xmpp',
@@ -338,7 +337,7 @@ extension RetainedXmppCopies on MessengerController {
       return false;
     }
     bool permitted() =>
-        current() &&
+        authorized() &&
         claims.currentXmpp(owner.jid, owner.resource) &&
         _retainedDirect(state.messageId, descriptor, _kind)?.scope ==
             bound.scope;

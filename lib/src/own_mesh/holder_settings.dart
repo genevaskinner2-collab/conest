@@ -37,6 +37,13 @@ final class PrivateHolderSettings {
   bool get isLegacy => binding == null && _keepLegacyRoutes;
   bool get denied => binding == null && !_keepLegacyRoutes;
 
+  /// New private path negotiations require an explicit choice on this
+  /// account. The default merge behavior of old vaults stays one hop.
+  bool reviewedFor(TransportKind kind) {
+    final mode = _routes[kind]?.$1;
+    return mode == PrivateHolderMode.merge || mode == PrivateHolderMode.relay;
+  }
+
   /// Reviewing one carrier after a full withdrawal never reopens generic
   /// relay, LAN or Iroh requests on this link.
   bool get permitsUnscoped => _keepLegacyRoutes;

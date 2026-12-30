@@ -5,7 +5,7 @@ import 'dart:typed_data';
 import 'package:path/path.dart' as path;
 
 import '../radio/byte_link.dart';
-import 'mesh_owner.dart';
+import 'local_sessions.dart';
 
 enum RadioMedium { serial, bluetooth, tcp }
 
@@ -20,7 +20,7 @@ final class RadioSessions {
   static RadioSessions forConnector(Object? connector) =>
       connector == null ? _hardware : _injected[connector] ??= RadioSessions();
 
-  final _slots = <_Resource, _RadioSlot>{};
+  final _pool = LocalSessions<_Resource>();
 
   RadioSession request(RadioMedium medium, String address, {int port = 0}) {
     final trimmed = address.trim();
@@ -35,93 +35,26 @@ final class RadioSessions {
             trimmed.toLowerCase().replaceFirst(RegExp(r'\.$'), ''),
     };
     final key = (medium, name, medium == RadioMedium.tcp ? port : 0);
-    final claim = RadioSession._(this, key);
-    final slot = _slots[key];
-    final action = MeshOwner.radioSession(
-      resources: _slots.length,
-      waiting: slot?.waiting.length ?? 0,
-      held: slot?.holder != null,
-      uncertain: slot != null && slot.holder == null,
-    );
-    switch (action) {
-      case RadioAction.open:
-        _slots[key] = _RadioSlot(claim);
-        claim._ready.complete(true);
-      case RadioAction.wait:
-        slot!.waiting.add(claim);
-      default:
-        claim._ready.complete(false);
-    }
-    return claim;
+    return RadioSession._(_pool.request(key));
   }
-
-  void _cancel(RadioSession claim) {
-    final slot = _slots[claim._key];
-    if (slot != null && slot.waiting.remove(claim)) {
-      claim._ready.complete(false);
-    }
-  }
-
-  void _finish(RadioSession claim, bool confirmed) {
-    final key = claim._key;
-    final slot = _slots[key];
-    if (slot == null) return;
-    final action = MeshOwner.radioSession(
-      resources: _slots.length,
-      waiting: slot.waiting.length,
-      held: slot.holder != null,
-      uncertain: slot.holder == null,
-      finished: true,
-      current: identical(slot.holder, claim),
-      confirmed: confirmed,
-    );
-    switch (action) {
-      case RadioAction.release:
-        _slots.remove(key);
-      case RadioAction.handoff:
-        final next = slot.waiting.removeAt(0);
-        slot.holder = next;
-        next._ready.complete(true);
-      case RadioAction.quarantine:
-        // Retain just the bounded resource key. A timeout, a new profile
-        // or a new caller cannot prove that the platform released it.
-        slot.holder = null;
-        for (final waiter in slot.waiting) {
-          waiter._ready.complete(false);
-        }
-        slot.waiting.clear();
-      default:
-        return;
-    }
-  }
-}
-
-final class _RadioSlot {
-  _RadioSlot(this.holder);
-  RadioSession? holder;
-  final waiting = <RadioSession>[];
 }
 
 /// The channel owns this claim before invoking the connector. Cancellation
 /// withdraws a waiter immediately. An opening or connected owner must first
 /// finish all cleanup, even after the channel itself has stopped.
 final class RadioSession {
-  RadioSession._(this._pool, this._key);
-  final RadioSessions _pool;
-  final _Resource _key;
-  final _ready = Completer<bool>();
+  RadioSession._(this._claim);
+  final LocalSession<_Resource> _claim;
   _RadioLink? _link;
   Future<bool>? _closing;
 
-  Future<bool> get ready => _ready.future;
-  void cancel() => _pool._cancel(this);
+  Future<bool> get ready => _claim.ready;
+  void cancel() => _claim.cancel();
 
   /// A failed handshake may close the link itself. Track this exact
   /// close so a second cleanup cannot mask its failure.
   ByteLink bind(ByteLink source) {
-    if (_link != null ||
-        _closing != null ||
-        !identical(_pool._slots[_key]?.holder, this)) {
+    if (_link != null || _closing != null || !_claim.current) {
       throw StateError('The radio session is not available.');
     }
     return _link = _RadioLink(source);
@@ -132,7 +65,7 @@ final class RadioSession {
 
   Future<bool> _finish(Future<void> Function()? close) async {
     cancel();
-    if (!identical(_pool._slots[_key]?.holder, this)) return false;
+    if (!_claim.current) return false;
     var confirmed = true;
     try {
       await close?.call();
@@ -151,7 +84,7 @@ final class RadioSession {
       }
     }
     _link = null;
-    _pool._finish(this, confirmed);
+    _claim.finish(confirmed: confirmed);
     return confirmed;
   }
 }

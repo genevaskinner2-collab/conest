@@ -5,7 +5,9 @@ import '../../email/carrier_mail.dart' show isPlausibleMailAddress;
 import '../../storage.dart' show ProviderClaim, ProviderReservations;
 import 'email_object_io.dart';
 import 'provider.dart';
-import 'provider_coordinator.dart';
+import 'provider_deadline.dart';
+
+export 'provider_deadline.dart' show ProviderDeadline;
 
 /// One optional handoff attached to a live, ordinary outbound file. Retiring
 /// the file revokes the handoff even if its account or source is still busy.
@@ -61,6 +63,7 @@ final class ProviderSubmission implements RetainedSubmission {
   final ProviderAccess _access;
   final int Function() _nowMs;
   final _stop = Completer<void>();
+  late final ProviderDeadline _deadline;
   EmailObjectIo? _active;
   bool _started = false;
 
@@ -69,13 +72,14 @@ final class ProviderSubmission implements RetainedSubmission {
 
   bool _allowed() =>
       !_stop.isCompleted &&
+      _deadline.current &&
       _descriptor.providerId == 'email' &&
       _descriptor.groupId == null &&
       _access.recipientId == _descriptor.recipientId &&
       _access.authenticates(_descriptor) &&
       _access.allowsRetention(_descriptor) &&
-      _nowMs() < _descriptor.expiresAtMs &&
       identical(_account, _smtp.incarnation) &&
+      _deadline.current &&
       !_stop.isCompleted;
 
   @override
@@ -93,19 +97,20 @@ final class ProviderSubmission implements RetainedSubmission {
     if (_stop.isCompleted) return MailSubmission.skipped;
     Timer? timer;
     try {
+      final deadline = ProviderDeadline.start(
+        nowMs: _nowMs,
+        sealedBytes: _descriptor.length,
+        expiresAtMs: _descriptor.expiresAtMs,
+      );
+      if (deadline == null) return MailSubmission.skipped;
+      _deadline = deadline;
+      if (_smtp case _ReservedSmtp smtp) smtp.deadline = deadline;
       if (!_allowed()) {
         return _stop.isCompleted
             ? MailSubmission.uncertain
             : MailSubmission.skipped;
       }
-      final remaining = _descriptor.expiresAtMs - _nowMs();
-      if (_stop.isCompleted) return MailSubmission.uncertain;
-      final window = ProviderCoordinator.plan(
-        sealedBytes: _descriptor.length,
-        remainingMs: remaining,
-      );
-      if (window == null) return MailSubmission.skipped;
-      timer = Timer(Duration(milliseconds: window.timeoutMs), cancel);
+      timer = deadline.arm(cancel);
       final io = _active = EmailObjectIo(
         _descriptor.length,
         _descriptor.digest,
@@ -157,6 +162,7 @@ final class _ReservedSmtp implements ObjectSmtp {
   final String? scope;
   final bool Function()? active;
   ProviderClaim? claim;
+  late final ProviderDeadline deadline;
 
   @override
   final Object incarnation;
@@ -166,7 +172,8 @@ final class _ReservedSmtp implements ObjectSmtp {
     return identical(incarnation, account.incarnation) &&
         reservations.currentFor(mailbox) &&
         isPlausibleMailAddress(mailbox.toLowerCase()) &&
-        (active == null || active!());
+        (active == null || active!()) &&
+        deadline.current;
   }
 
   @override

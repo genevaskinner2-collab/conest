@@ -72,6 +72,7 @@ Future<TelegramBotConfig> checkTelegramBot(
     if (me is! Map ||
         me['is_bot'] != true ||
         me['id'] is! int ||
+        (me['id'] as int) <= 0 ||
         me['username'] is! String) {
       throw StateError('Telegram did not describe a bot.');
     }
@@ -149,7 +150,7 @@ class TelegramCarrierChannel
 
   TelegramCarrierState _state = TelegramCarrierState.stopped;
   String? _lastError;
-  BotCarrierSession<TelegramBotApi>? _session;
+  final _owner = BotCarrierOwner<TelegramBotApi>();
   int _offset = 0;
   final Random _random = Random.secure();
 
@@ -157,7 +158,7 @@ class TelegramCarrierChannel
   String? get lastError => _lastError;
 
   @override
-  String? get localAddress => config.username;
+  String? get localAddress => _owner.blocked ? null : config.username;
 
   @override
   String get routeLabel => 'Telegram bot @${config.username}';
@@ -171,17 +172,24 @@ class TelegramCarrierChannel
 
   @override
   void start() {
-    if (_session != null) return;
-    // Online and carrier policy changes stop and restart this same channel.
-    // Never attempt another poll on the HTTP client closed by the last stop.
-    final session = _session = BotCarrierSession(
-      api: _open(),
-      label: 'Telegram',
-      spacing: sendSpacing,
-      wait: _wait,
+    _owner.start(
+      service: BotService.telegram,
+      id: config.botId > 0 ? config.botId.toString() : null,
+      create: () => BotCarrierSession(
+        api: _open(),
+        label: 'Telegram',
+        spacing: sendSpacing,
+        wait: _wait,
+      ),
+      dispose: (api) => api.close(),
+      connecting: () => _set(TelegramCarrierState.connecting),
+      unavailable: () =>
+          _set(TelegramCarrierState.failed, 'The Telegram bot is unavailable.'),
+      started: (session) {
+        _set(TelegramCarrierState.connecting);
+        if (session.active) unawaited(_poll(session));
+      },
     );
-    _set(TelegramCarrierState.connecting);
-    if (session.active) unawaited(_poll(session));
   }
 
   @override
@@ -190,11 +198,8 @@ class TelegramCarrierChannel
   }
 
   void _retire(TelegramCarrierState state, [String? error]) {
-    final session = _session;
-    _session = null;
-    session?.close();
-    session?.api.close();
-    if (_session == null) _set(state, error);
+    _owner.close();
+    if (!_owner.busy) _set(state, error);
   }
 
   /// Any bot may send a first request, as on the other carriers; frames
@@ -302,7 +307,7 @@ class TelegramCarrierChannel
 
   @override
   Future<void> sendFrame(String address, Uint8List frame) {
-    final session = _session;
+    final session = _owner.session;
     if (session == null) throw StateError('Telegram is not running.');
     if (!isValidTelegramBotUsername(address)) {
       throw ArgumentError('Not a Telegram bot name.');

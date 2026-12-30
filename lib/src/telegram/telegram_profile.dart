@@ -75,6 +75,7 @@ final class TelegramProfile {
     if (actual == null ||
         row.kind != actual.kind ||
         row.userId != actual.userId ||
+        row.basicGroupId != actual.basicGroupId ||
         row.supergroupId != actual.supergroupId) {
       throw StateError('Telegram peer changed.');
     }

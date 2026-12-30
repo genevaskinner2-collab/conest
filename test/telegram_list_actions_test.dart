@@ -69,6 +69,59 @@ void main() {
     TelegramListActions action([String list = 'main']) =>
         TelegramListActions.prepare(client, chat, list)!;
 
+    test(
+      'M30 list receipt is an explicit single-use action on the exact preview',
+      () async {
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 2,
+          'last_read_inbox_message_id': 10,
+          'unread_count': 2,
+        });
+        for (final id in [11, 12]) {
+          engine.emit({
+            '@type': 'updateNewMessage',
+            'message': FakeTdEngine.message(id: id, chatId: 2),
+          });
+        }
+        await Future<void>.delayed(Duration.zero);
+        TelegramListActions shown(TgMessage? row) =>
+            TelegramListActions.prepare(client, chat, 'main', displayed: row)!;
+        final preview = chat.lastMessage!;
+        final first = client.messagesOf(2).first;
+        final receipts = engine.requests.where(
+          (r) => r['@type'] == 'viewMessages',
+        );
+        Future<bool> read(TelegramListActions choice) =>
+            choice.apply(TelegramListAction.markRead, stillCurrent: current);
+        for (final invalid in [null, first, preview.copyWith()]) {
+          final choice = shown(invalid);
+          expect(choice.canMarkRead, isFalse);
+          expect(await read(choice), isFalse);
+        }
+        final covered = shown(preview);
+        expect(
+          await covered.apply(
+            TelegramListAction.markRead,
+            stillCurrent: () => false,
+          ),
+          isFalse,
+        );
+        expect(receipts, isEmpty);
+        final choice = shown(preview);
+        expect(choice.canMarkRead, isTrue);
+        expect(await read(choice), isTrue);
+        expect(await read(choice), isFalse);
+        expect(receipts.single['message_ids'], [12]);
+        expect(chat.unread, 2);
+        expect(chat.currentInboxMarker, 10);
+        final pending = shown(preview);
+        chat.unread = 1;
+        expect(await read(pending), isFalse);
+        expect(receipts, hasLength(1));
+      },
+    );
+
     test('direct read receipts follow exact outbox markers only', () async {
       final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
       if (mode != null) expect(TelegramReceipt.native, mode == '1');

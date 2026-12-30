@@ -7453,6 +7453,10 @@ class AppLocalizationsFa extends AppLocalizations {
       'پیام‌ها و رسیدهای در صف ارسال لغو می‌شوند. بعداً می‌توانید دوباره به حسابی اجازه بدهید.';
 
   @override
+  String get devicesMatrixIdHint =>
+      'شناسهٔ Matrix دستگاه پیوندشده را بررسی کنید. فقط شناسه وارد می‌شود. در این دستگاه جداگانه وارد شوید. دستگاه دیگرتان همچنان وارد حساب می‌ماند.';
+
+  @override
   String get telegramInviteLink => 'پیوند دعوت تلگرام';
 
   @override

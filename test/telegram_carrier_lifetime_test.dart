@@ -197,6 +197,12 @@ void main() {
     expect(opened, isEmpty);
     live.start();
     live.start();
+    // The setup fixture still owns this bot through its injected API.
+    // The network factory may open only after that exact client closes.
+    expect(opened, isEmpty);
+    await channel.stop();
+    expect(bot.closes, 1);
+    await drain();
     final first = opened.single;
     final pending = live.sendFrame('peer_fixture_bot', Uint8List(3));
     final stopped = expectLater(pending, throwsStateError);

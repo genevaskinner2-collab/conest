@@ -1,6 +1,121 @@
 import 'dart:async';
 
 import 'limits/network_limiter.dart';
+import 'own_mesh/local_sessions.dart';
+
+enum BotService { telegram, discord }
+
+/// One local channel per verified provider account. A token refresh, rename
+/// or room move cannot establish a second poller for the same bot. This
+/// claim owns only the API in this isolate, never a remote provider session.
+final class BotCarrierOwner<T> {
+  static final _accounts = {
+    for (final service in BotService.values) service: LocalSessions<String>(),
+  };
+  static final _padding = RegExp(r'^0+');
+  _BotAttempt<T>? _attempt;
+  bool _blocked = false;
+
+  BotCarrierSession<T>? get session => _attempt?.session;
+  bool get busy => _attempt != null;
+  bool get blocked => _blocked;
+
+  void start({
+    required BotService service,
+    required String? id,
+    required BotCarrierSession<T> Function() create,
+    required void Function(T api) dispose,
+    required void Function() connecting,
+    required void Function(BotCarrierSession<T> session) started,
+    required void Function() unavailable,
+  }) {
+    if (busy) return;
+    _blocked = true;
+    final key = id?.replaceFirst(_padding, '');
+    if (key == null || key.isEmpty) {
+      unavailable();
+      return;
+    }
+    final claim = _accounts[service]!.request(key);
+    final attempt = _attempt = _BotAttempt<T>(claim, dispose);
+    void open(bool ready) {
+      if (!identical(_attempt, attempt)) return;
+      if (!ready) {
+        _attempt = null;
+        unavailable();
+        return;
+      }
+      attempt.opening = true;
+      final BotCarrierSession<T> active;
+      try {
+        active = attempt.session = create();
+      } catch (_) {
+        // An API factory never starts polling or sending. A failed
+        // construction created no connection to close.
+        attempt.claim.finish(confirmed: true);
+        if (identical(_attempt, attempt)) {
+          _attempt = null;
+          unavailable();
+        }
+        return;
+      } finally {
+        attempt.opening = false;
+      }
+      if (!identical(_attempt, attempt)) {
+        attempt.close();
+        return;
+      }
+      _blocked = false;
+      started(active);
+    }
+
+    if (attempt.claim.current) {
+      open(true);
+    } else {
+      unawaited(attempt.claim.ready.then(open));
+      connecting();
+    }
+  }
+
+  void close() {
+    final attempt = _attempt;
+    if (attempt == null) return;
+    _attempt = null;
+    final opened = attempt.session != null;
+    _blocked = true;
+    attempt.close();
+    // Preserve the address of an ordinarily stopped carrier. A refused
+    // claim or an uncertain close must stay out of automatic delivery.
+    if (opened && _attempt == null) _blocked = false;
+  }
+}
+
+final class _BotAttempt<T> {
+  _BotAttempt(this.claim, this.dispose);
+  final LocalSession<String> claim;
+  final void Function(T api) dispose;
+  BotCarrierSession<T>? session;
+  bool opening = false;
+
+  void close() {
+    // A provider factory may synchronously trigger another configuration
+    // change. The returning API still belongs to this claim until closed.
+    if (opening) return;
+    claim.cancel();
+    final active = session;
+    session = null;
+    var confirmed = false;
+    try {
+      if (active != null) {
+        active.close();
+        dispose(active.api);
+      }
+      confirmed = true;
+    } finally {
+      claim.finish(confirmed: confirmed);
+    }
+  }
+}
 
 /// One run of a bot connection. A later start owns its own API, queue and
 /// waits. Closing releases callers even if the old transport never replies.

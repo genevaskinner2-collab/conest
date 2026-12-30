@@ -19,6 +19,12 @@ export 'conversation_plain_matrix.dart' show PlainMatrixAction, PlainMatrixStage
 export 'conversation_album_plan.dart' show AlbumRoute, AlbumAction, albumClaim, albumActions;
 export 'conversation_attachment_cancel_plan.dart'
     show CanceledParent, canceledParent, canceledParentClaim;
+export 'conversation_attachment_manual_plan.dart'
+    show ManualFileAction, ManualFileStep, manualFileAction;
+export 'conversation_attachment_restore_plan.dart'
+    show PartialAction, PartialObservation, partialAction;
+export 'conversation_attachment_send_plan.dart'
+    show SendFileAction, SendFileStep, sendFileAction;
 export 'conversation_read.dart'
     show ReadSelection, selectRead, ReadBoundary, readBoundary;
 export 'conversation_ordered_read.dart' show selectOrderedRead;

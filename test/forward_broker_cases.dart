@@ -77,6 +77,112 @@ class _HeldMatrixLogin extends FakeMatrixNative {
   }
 }
 
+class _IndependentMatrixLogin extends FakeMatrixNative {
+  _IndependentMatrixLogin(super.hub, this.subject);
+  final String subject;
+  bool refuse = false;
+  Completer<void>? wait;
+  final restoreStarted = Completer<void>();
+  Completer<void>? holdRestore;
+  int attempts = 0;
+  @override
+  Future<Map<String, dynamic>> request(
+    String op, [
+    Map<String, Object?> parameters = const {},
+    Duration timeout = const Duration(minutes: 2),
+  ]) async {
+    if (op == 'restore' && holdRestore != null) {
+      if (!restoreStarted.isCompleted) restoreStarted.complete();
+      await holdRestore!.future;
+      throw StateError('Saved login unavailable');
+    }
+    if (op != 'login_password') return super.request(op, parameters, timeout);
+    attempts++;
+    expect(parameters['password'], 'local-$subject');
+    expect(parameters, isNot(contains('accessToken')));
+    expect(parameters, isNot(contains('session')));
+    await wait?.future;
+    if (refuse) throw StateError('Provider refused a new login');
+    final session = await super.request(op, parameters, timeout);
+    return {...session, 'accessToken': 'issued-for-$subject'};
+  }
+}
+
+class _MatrixHintDevices {
+  final hub = FakeMatrixHub();
+  final sourceVault = _MemoryVaultStore();
+  final targetVault = _MemoryVaultStore();
+  final address = '@reader:fake.test';
+  late final sourceApi = _IndependentMatrixLogin(hub, 'source');
+  late final targetApi = _IndependentMatrixLogin(hub, 'target');
+  late final MessengerController source;
+  late final MessengerController target;
+  late final FakeHomeserver server;
+  late final Map<String, dynamic> original;
+  var now = DateTime.now().toUtc();
+
+  String get id => source.identity!.deviceId;
+  PrivateMatrixLoginHint? review() =>
+      target.privateHolderEditor(id)?.matrixLogin;
+
+  Future<void> start() async {
+    server = await FakeHomeserver.start();
+    addTearDown(server.close);
+    final relay = _FakeRelayClient();
+    final network = _InProcessIrohNetwork();
+    Future<MessengerController> create(
+      _IndependentMatrixLogin api,
+      _MemoryVaultStore vault,
+    ) async {
+      final device = await _createController(
+        relayClient: relay,
+        displayName: api.subject,
+        vaultStore: vault,
+        matrixCarrierEnabled: true,
+        matrixNativeApi: api,
+        nowProvider: () => now,
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(device.dispose);
+      return device;
+    }
+
+    source = await create(sourceApi, sourceVault);
+    target = await create(targetApi, targetVault);
+    expect(review(), isNull);
+    final qr = await target.startLinkAsNewDevice();
+    await source.startLinkFromQrCode(qr);
+    await _waitForIroh(
+      () => target.linkCode != null && source.linkCode != null,
+    );
+    await target.confirmLinkCode();
+    await source.confirmLinkCode();
+    await _waitForIroh(
+      () =>
+          target.linkState == LinkState.linked && target.ownDevices.length == 1,
+    );
+    expect(review(), isNull);
+    now = now.add(const Duration(seconds: 1));
+    await source.signInToMatrix(
+      homeserver: server.url.toString(),
+      user: address,
+      password: 'local-source',
+    );
+    await source.flushPendingChanges();
+    original = {...sourceVault._snapshot.matrixSession!};
+    expect(original['accessToken'], 'issued-for-source');
+    await _waitForIroh(() {
+      unawaited(target.pollNow());
+      return target.ownDevices.single.matrixAddress != null;
+    }, reason: 'sibling did not advertise its Matrix address');
+    expect(
+      jsonEncode(targetVault._snapshot.toJson()),
+      isNot(contains('issued-for-source')),
+    );
+    expect(review()?.userId, address);
+  }
+}
+
 class _ForwardFixture {
   final relay = _FakeRelayClient();
   final network = _InProcessIrohNetwork();
@@ -1408,6 +1514,202 @@ void registerForwardBrokerCases() {
     });
 
     test(
+      'M45 Matrix ID review requires an independent empty-device login',
+      () async {
+        final f = _MatrixHintDevices();
+        await f.start();
+        final refused = f.review()!;
+        expect(refused.userId, f.address);
+        expect(refused.confirm(consent: false), isNull);
+        expect(refused.confirm(consent: true), isNull);
+        final expired = f.review()!;
+        f.now = f.now.add(const Duration(minutes: 2));
+        expect(expired.confirm(consent: true), isNull);
+        final oldSession = f.review()!;
+        await f.target.flushPendingChanges();
+        await f.target.initialize();
+        expect(oldSession.confirm(consent: true), isNull);
+        expect(f.targetVault._snapshot.matrixSession, isNull);
+        expect(f.targetApi.attempts, 0);
+        expect(f.sourceApi.attempts, 1);
+        final superseded = f.review()!;
+        Future<void> independent() {
+          final hint = f.review()!;
+          final selected = hint.confirm(consent: true);
+          expect(selected, f.address);
+          expect(hint.confirm(consent: true), isNull);
+          return f.target.signInToMatrix(
+            homeserver: f.server.url.toString(),
+            user: selected!,
+            password: 'local-target',
+          );
+        }
+
+        f.targetApi.refuse = true;
+        final gate = f.targetApi.wait = Completer<void>();
+        final failure = expectLater(independent(), throwsStateError);
+        try {
+          await _waitForIroh(() => f.targetApi.attempts == 1);
+          expect(f.review(), isNull);
+        } finally {
+          gate.complete();
+        }
+        await failure;
+        expect(superseded.confirm(consent: true), isNull);
+        expect(f.targetVault._snapshot.matrixSession, isNull);
+        expect(f.source.matrixClient!.signedIn, isTrue);
+        expect(f.sourceVault._snapshot.matrixSession, f.original);
+        expect(f.sourceApi.ops, isNot(contains('logout')));
+        f.targetApi.refuse = false;
+        final occupied = f.review()!;
+        await independent();
+        await f.target.flushPendingChanges();
+        expect(occupied.confirm(consent: true), isNull);
+        expect(f.review(), isNull);
+        final fresh = f.targetVault._snapshot.matrixSession!;
+        expect(fresh['userId'], f.address);
+        expect(fresh['deviceId'], isNot(f.original['deviceId']));
+        expect(fresh['accessToken'], 'issued-for-target');
+        expect(f.targetApi.attempts, 2);
+        expect(f.targetApi.ops, isNot(contains('restore')));
+        expect(f.source.matrixClient!.signedIn, isTrue);
+        expect(f.sourceVault._snapshot.matrixSession, f.original);
+        expect(f.sourceApi.ops, isNot(contains('logout')));
+        expect(
+          f.target.reviewPrivateHolder(
+            deviceId: f.id,
+            kind: TransportKind.matrix,
+            mode: PrivateHolderMode.replace,
+          ),
+          isNull,
+        );
+      },
+    );
+
+    test(
+      'M45 Matrix ID review never replaces a pending or failed saved login',
+      () async {
+        final f = _MatrixHintDevices();
+        await f.start();
+        final old = f.review()!;
+        await f.target.flushPendingChanges();
+        final saved = {
+          'homeserver': f.server.url.toString(),
+          'userId': '@saved:fake.test',
+          'deviceId': 'LOCAL',
+          'accessToken': 'saved-here',
+        };
+        f.targetVault._snapshot = f.targetVault._snapshot.copyWith(
+          matrixSession: saved,
+        );
+        final hold = f.targetApi.holdRestore = Completer<void>();
+        final loading = f.target.initialize();
+        try {
+          await f.targetApi.restoreStarted.future.timeout(
+            const Duration(seconds: 5),
+          );
+          expect(old.confirm(consent: true), isNull);
+          expect(f.review(), isNull);
+          expect(f.target.canPrefillMatrixId, isFalse);
+        } finally {
+          hold.complete();
+        }
+        await loading;
+        await _waitForIroh(() => f.target.matrixClient!.canRetryRestore);
+        expect(f.target.matrixClient!.signedIn, isFalse);
+        expect(f.review(), isNull);
+        expect(f.target.canPrefillMatrixId, isFalse);
+        expect(f.targetApi.attempts, 0);
+        expect(f.targetVault._snapshot.matrixSession, saved);
+        expect(f.sourceVault._snapshot.matrixSession, f.original);
+      },
+    );
+
+    test('M45 Matrix ID review retires with its sharing permission', () async {
+      final f = _MatrixHintDevices();
+      await f.start();
+      final pending = f.review()!;
+      final stop = f.target.withdrawPrivateHolder(f.id);
+      expect(pending.confirm(consent: true), isNull);
+      expect(f.review(), isNull);
+      expect(await stop, isTrue);
+      expect(f.review(), isNull);
+      expect(f.targetApi.attempts, 0);
+      expect(f.sourceVault._snapshot.matrixSession, f.original);
+      expect(f.sourceApi.ops, isNot(contains('logout')));
+    });
+
+    testWidgets(
+      'M45 linked Matrix ID fills only the reviewed field in Devices',
+      (tester) async {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        final f = (await tester.runAsync(() async {
+          final devices = _MatrixHintDevices();
+          await devices.start();
+          return devices;
+        }))!;
+        await tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: DevicesPanel(
+                  controller: f.target,
+                  allowPrivateHolder: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        Future<void> open(String key) async {
+          final button = find.byKey(ValueKey(key));
+          await tester.ensureVisible(button);
+          await tester.pumpAndSettle();
+          await tester.tap(button);
+          await tester.pumpAndSettle();
+        }
+
+        await open('private-holder-${f.id}');
+        await open('holder-matrix-review');
+        expect(find.text(f.address), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.byType(TextField),
+          ),
+          findsNothing,
+        );
+        await open('holder-matrix-continue');
+        final form = find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        );
+        final fields = tester.widgetList<TextField>(form).toList();
+        expect(fields.map((field) => field.controller!.text), [
+          f.address,
+          '',
+          '',
+        ]);
+        expect(fields.last.obscureText, isTrue);
+        await tester.enterText(form.last, 'entered-here');
+        await tester.enterText(form.first, '@different:example.test');
+        expect(fields.last.controller!.text, isEmpty);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(f.targetApi.attempts, 0);
+        expect(f.targetVault._snapshot.matrixSession, isNull);
+        expect(f.sourceVault._snapshot.matrixSession, f.original);
+        expect(f.source.matrixClient!.signedIn, isTrue);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    test(
       'a reused Matrix adapter takes only its signed-in account wait',
       () async {
         const kind = TransportKind.matrix;
@@ -2182,6 +2484,461 @@ void registerForwardBrokerCases() {
         );
       },
     );
+
+    void privatePath({bool cancel = false, bool third = false}) => test(
+      cancel
+          ? 'M45 private path cancels a waiting carrier turn on withdrawal'
+          : third
+          ? 'M45 private path prefers two edges and proves all three on retry'
+          : 'M45 private path negotiates a single carry and charges the origin',
+      () async {
+        const kind = TransportKind.xmpp;
+        final server = FakeXmppServer()
+          ..addAccount('source', 'one')
+          ..addAccount('middle', 'two')
+          ..addAccount('extra', 'four')
+          ..addAccount('terminal', 'three');
+        final network = XmppNetwork(
+          connector: server.connect,
+          webSocketConnector: server.connectWebSocket,
+          webSocketLookup: null,
+        );
+        final f = _ForwardFixture();
+        await f.start(sibling: true, xmpp: network);
+        f.unblock();
+        final source = f.holder;
+        final middle = f.client;
+        final vault = _MemoryVaultStore();
+        Future<MessengerController> create(
+          String name, [
+          VaultStore? store,
+        ]) async {
+          final device = await _createController(
+            relayClient: f.relay,
+            displayName: name,
+            vaultStore: store,
+            nowProvider: () => f.now,
+            xmppNetwork: network,
+            transportRegistryFactory: f.network.registry,
+          );
+          addTearDown(device.dispose);
+          return device;
+        }
+
+        final terminal = await create('Terminal', vault);
+        final extra = third ? await create('Extra') : null;
+        final target = await create('Target');
+        await _pairControllers(source, target);
+        for (final linked in [terminal, ?extra]) {
+          final qr = await linked.startLinkAsNewDevice();
+          await source.startLinkFromQrCode(qr);
+          await _waitForIroh(
+            () => linked.linkCode != null && source.linkCode != null,
+          );
+          await linked.confirmLinkCode();
+          await source.confirmLinkCode();
+          await _waitForIroh(() => linked.linkState == LinkState.linked);
+        }
+        final devices = [source, middle, ?extra, terminal];
+        void pump() {
+          for (final device in devices) {
+            unawaited(device.pollNow());
+          }
+        }
+
+        await _waitForIroh(() {
+          pump();
+          return devices.every(
+            (d) => d.ownDevices.length == devices.length - 1,
+          );
+        }, reason: 'signed account list did not arrive');
+        String id(MessengerController d) => d.identity!.deviceId;
+        final via = [
+          for (final peer in source.ownDevices)
+            if (peer.deviceId != id(terminal))
+              devices.singleWhere((d) => id(d) == peer.deviceId),
+        ];
+        String path(List<MessengerController> hops) =>
+            [source, ...hops, terminal].map(id).join('/');
+        final key = path(via);
+        const quota = 250;
+        if (third) {
+          via.last.limiterBudgetForTesting = (transport, ordinary) =>
+              transport == kind
+              ? const LimiterBudget(name: 'local', quota: quota)
+              : ordinary;
+        }
+        Future<void> connect(
+          MessengerController d,
+          String name,
+          String password,
+        ) async {
+          await d.enableXmppCarrier(jid: '$name@xmpp.test', password: password);
+        }
+
+        await connect(source, 'source', 'one');
+        await connect(middle, 'middle', 'two');
+        if (extra != null) await connect(extra, 'extra', 'four');
+        await connect(terminal, 'terminal', 'three');
+        bool ready(MessengerController d) =>
+            d.xmppChannel?.state == XmppCarrierState.connected &&
+            d.ownDevices.every(
+              (peer) =>
+                  !d.isOwnDeviceUnconfirmed(peer) &&
+                  peer.carrierAddress(kind) != null &&
+                  peer.carrierAddress(kind) ==
+                      devices
+                          .singleWhere((other) => id(other) == peer.deviceId)
+                          .xmppChannel
+                          ?.localAddress &&
+                  peer.featureCapabilities.contains(
+                    ApplicationCapability.forwardForContactsV1,
+                  ),
+            );
+        await _waitForIroh(() {
+          pump();
+          return devices.every(ready);
+        }, reason: 'certified siblings did not exchange XMPP addresses');
+        bool known(MessengerController a, MessengerController b) =>
+            a.privatePathKnownForTesting(id(b), kind);
+        for (final device in devices) {
+          expect(device.privatePathsForTesting(), isEmpty);
+          for (final other in devices) {
+            expect(known(device, other), isFalse);
+          }
+        }
+        Future<void> choose(
+          MessengerController from,
+          MessengerController to, {
+          bool relay = false,
+        }) async {
+          f.now = f.now.add(const Duration(seconds: 1));
+          final review = from.reviewPrivateHolder(
+            deviceId: id(to),
+            kind: kind,
+            mode: relay ? PrivateHolderMode.relay : PrivateHolderMode.merge,
+          );
+          expect(review, isNotNull);
+          expect(
+            await from.confirmPrivateHolder(review!, consent: true),
+            isTrue,
+          );
+        }
+
+        // Keep ordinary device sync independent of the reviewed XMPP
+        // path, while private forwarding to this holder is XMPP only.
+        expect(await source.withdrawPrivateHolder(id(terminal)), isTrue);
+        bool offers(MessengerController from, MessengerController to) => to
+            .ownDevices
+            .singleWhere((c) => c.deviceId == id(from))
+            .featureCapabilities
+            .contains(ApplicationCapability.forwardForContactsV1);
+        await _waitForIroh(() {
+          pump();
+          return !offers(source, terminal);
+        }, reason: 'terminal retained the default holder grant');
+        for (final next in via) {
+          for (final d in devices) {
+            if (next != d) await choose(next, d);
+          }
+          await choose(terminal, next);
+          await choose(source, next);
+        }
+        await choose(terminal, source);
+        final enabled = source.supportsPrivatePathsForTesting;
+        bool mutual(MessengerController a, MessengerController b) =>
+            known(a, b) && known(b, a);
+        if (enabled) {
+          await _waitForIroh(() {
+            pump();
+            return via.every(
+              (m) => devices.every((d) => m == d || mutual(m, d)),
+            );
+          }, reason: 'confirmed carriers did not return private offers');
+        }
+        expect(source.privatePathsForTesting(), isEmpty);
+        await choose(source, terminal, relay: true);
+        await _waitForIroh(() {
+          pump();
+          return offers(source, terminal);
+        }, reason: 'terminal did not receive the reviewed carrier choice');
+        if (enabled) {
+          await _waitForIroh(() {
+            pump();
+            return mutual(source, terminal);
+          }, reason: 'terminal did not answer the reviewed relay');
+          Future<void> proven(List<MessengerController> hops) async {
+            final route = path(hops);
+            await _waitForIroh(
+              () {
+                pump();
+                return [
+                  source,
+                  ...hops,
+                  terminal,
+                ].every((d) => d.privatePathsForTesting()[route] == 'ready');
+              },
+              reason:
+                  'origin did not receive the signed reply via ${hops.length} intermediaries',
+            );
+            expect(source.privatePathsForTesting(), {route: 'ready'});
+          }
+
+          await proven([via.first]);
+          if (third) {
+            for (final hops in [
+              [via.last],
+              via,
+            ]) {
+              await source.probePrivatePathForTesting(id(terminal), kind);
+              expect(source.privatePathsForTesting().values, ['ready']);
+              f.now = f.now.add(const Duration(minutes: 2));
+              expect(source.privatePathsForTesting(), isEmpty);
+              await source.probePrivatePathForTesting(id(terminal), kind);
+              await proven(hops);
+            }
+          }
+        }
+        expect(known(source, target), isFalse);
+        expect(known(target, source), isFalse);
+        expect(
+          source.privatePathKnownForTesting(id(terminal), TransportKind.matrix),
+          isFalse,
+        );
+        final targetId = id(target);
+        if (!third && !cancel) {
+          // Inspect the authenticated payload itself. Ignoring an accidental
+          // offer on the receiving side would still disclose it on the wire.
+          final start = f.network.envelopes.length;
+          final peer = source.contacts.singleWhere(
+            (c) => c.deviceId == targetId,
+          );
+          await source.updateContactRoutingPreferences(
+            targetId,
+            peer.routing.copyWith(carryForContact: true),
+          );
+          Iterable<RelayEnvelope> profiles(String recipient, int after) => f
+              .network
+              .envelopes
+              .skip(after)
+              .where(
+                (row) =>
+                    row.senderDeviceId == id(source) &&
+                    row.recipientDeviceId == recipient &&
+                    row.kind == 'contact_exchange' &&
+                    row.protocolVersion == 2,
+              );
+          await _waitForIroh(
+            () => profiles(targetId, start).isNotEmpty,
+            reason: 'ordinary contact profile did not arrive',
+          );
+          Future<Map<String, dynamic>> opened(
+            MessengerController reader,
+            ContactRecord sender,
+            int after,
+          ) async {
+            final crypto = CryptoService(
+              identityProvider: () => reader.identity!,
+            );
+            for (final row in profiles(id(reader), after).toList().reversed) {
+              final body = await crypto.decryptMessage(
+                contact: sender,
+                envelope: row,
+              );
+              // Older peers also receive the signed bare invite.
+              if (!body.startsWith('{')) {
+                expect(body, isNot(contains('privatePathV1')));
+                continue;
+              }
+              return jsonDecode(body) as Map<String, dynamic>;
+            }
+            throw StateError('Expected an authenticated structured profile.');
+          }
+
+          final ordinary = await opened(
+            target,
+            target.contacts.singleWhere((c) => c.deviceId == id(source)),
+            start,
+          );
+          final own = await opened(
+            terminal,
+            terminal.ownDevices.singleWhere((c) => c.deviceId == id(source)),
+            0,
+          );
+          expect(ordinary, isNot(contains('privatePathV1')));
+          expect(own['privatePathV1'], enabled ? 1 : isNull);
+          expect(
+            ordinary['featureCapabilities'],
+            contains(ApplicationCapability.forwardForContactsV1.name),
+          );
+          expect(own['featureCapabilities'], isNot(contains('privatePathV1')));
+        }
+        f.relay.shouldFailStore = (_, _, _, _, _) => true;
+        for (final device in devices) {
+          f.network.blockedPairs.add((
+            device.identity!.irohEndpointId!,
+            target.identity!.irohEndpointId!,
+          ));
+        }
+        if (enabled) {
+          f.registry.noteRoundTrip(
+            id(terminal),
+            kind,
+            const Duration(milliseconds: 40),
+          );
+          f.registry
+              .statsFor(id(terminal), kind)!
+              .recordFailure(f.now, cooldown: const Duration(minutes: 5));
+          expect(f.registry.statsFor(id(terminal), kind)!.failureStreak, 1);
+          expect(source.limiterForTesting(kind)!.nearLimit, isFalse);
+        }
+        int frames(MessengerController device) => server.received
+            .where(
+              (stanza) =>
+                  stanza.name == 'message' &&
+                  stanza.attr('to') ==
+                      device.xmppCarrierConfig!.address.fullJid &&
+                  stanza.child('conest') != null,
+            )
+            .length;
+        final sent = [for (final d in devices) frames(d)];
+        final lastBudget = via.last.limiterForTesting(kind)!;
+        final charged = lastBudget.usedShare;
+        if (enabled && cancel) {
+          middle.noteServerSlowDownForTesting(
+            kind,
+            const Duration(seconds: 20),
+          );
+        }
+        await source.sendMessage(
+          contact: source.contacts.singleWhere((c) => c.deviceId == targetId),
+          body: 'private once',
+        );
+        bool pending(MessengerController d) => d.pendingForwardsForTesting.any(
+          (row) => row.toDeviceId == targetId,
+        );
+        final sentMessage = source
+            .messagesFor(targetId)
+            .singleWhere((message) => message.body == 'private once');
+        expect(sentMessage.state.awaitsRecipientAck, isTrue);
+        if (enabled && cancel) {
+          final budget = middle.limiterForTesting(kind)!;
+          await _waitForIroh(
+            () =>
+                budget.queueLength > 0 &&
+                middle.privatePathsForTesting()[key] == 'spent',
+            reason: 'second handoff did not wait for the account',
+          );
+          // Source is neither the queued turn's next hop nor its terminal.
+          // Losing it must still free that account slot immediately.
+          final withdrawal = middle.withdrawPrivateHolder(id(source));
+          expect(budget.queueLength, 0);
+          expect(middle.privatePathsForTesting(), isEmpty);
+          expect(await withdrawal, isTrue);
+          expect(frames(terminal), sent.last);
+          expect(terminal.privatePathsForTesting()[key], 'ready');
+          await terminal.flushPendingChanges();
+          await terminal.initialize(deferNetwork: true);
+          expect(terminal.privatePathsForTesting(), isEmpty);
+          expect(known(terminal, source), isFalse);
+          expect(devices.any(pending), isFalse);
+          expect(vault._snapshot.forwardUsage?.usageOf(id(source)), isNull);
+          expect(vault._snapshot.forwardUsage?.usageOf(id(middle)), isNull);
+          return;
+        }
+        await _waitForIroh(
+          () => pending(terminal) || pending(middle),
+          reason: 'terminal never reserved a sealed envelope',
+        );
+        expect(via.any(pending), isFalse);
+        final row = terminal.pendingForwardsForTesting.singleWhere(
+          (entry) => entry.toDeviceId == targetId,
+        );
+        expect(row.fromDeviceId, id(source));
+        expect(row.ownerBinding, startsWith('xmpp:'));
+        expect(row.envelope.senderDeviceId, id(source));
+        expect(row.envelope.recipientDeviceId, targetId);
+        expect(row.envelope.messageId, sentMessage.id);
+        await terminal.flushPendingChanges();
+        expect(vault._snapshot.forwardUsage!.usageOf(id(source))!.$1, 1);
+        for (final hop in via) {
+          expect(vault._snapshot.forwardUsage!.usageOf(id(hop)), isNull);
+        }
+        expect(frames(terminal), greaterThan(sent.last));
+        if (third && enabled) {
+          expect(via.last.carrierTransport(kind)!.limiter, same(lastBudget));
+          expect(
+            ((lastBudget.usedShare - charged) * quota).round(),
+            frames(terminal) - sent.last,
+          );
+        }
+        for (final device in devices) {
+          expect(
+            device.privatePathsForTesting(),
+            enabled ? {key: 'spent'} : isEmpty,
+          );
+        }
+        if (!third && !cancel) {
+          // Only the terminal regains a path. A handoff to either sibling
+          // cannot acknowledge the original text at the destination.
+          await _waitForIroh(
+            () => terminal.pendingForwardsForTesting.any(
+              (entry) => entry.toDeviceId == targetId && entry.attempts == 1,
+            ),
+          );
+          expect(
+            target.messagesFor(id(source)).where((m) => m.id == sentMessage.id),
+            isEmpty,
+          );
+          f.now = f.now.add(const Duration(seconds: 45));
+          f.network.blockedPairs.remove((
+            terminal.identity!.irohEndpointId!,
+            target.identity!.irohEndpointId!,
+          ));
+          await terminal.retryUnacknowledgedMessagesNow();
+          await _waitForIroh(
+            () =>
+                !pending(terminal) &&
+                target
+                    .messagesFor(id(source))
+                    .any(
+                      (m) =>
+                          !m.outbound &&
+                          m.id == sentMessage.id &&
+                          m.body == 'private once',
+                    ),
+            reason:
+                'original text did not reach its recipient through the terminal',
+          );
+          await _waitForIroh(
+            () =>
+                source
+                    .messagesFor(targetId)
+                    .singleWhere((m) => m.id == sentMessage.id)
+                    .state ==
+                DeliveryState.delivered,
+            reason: 'original sender did not receive a delivery receipt',
+          );
+          expect(vault._snapshot.forwardUsage!.usageOf(id(source))!.$1, 1);
+        }
+        if (enabled) {
+          for (final hop in via) {
+            expect(frames(hop), greaterThan(sent[devices.indexOf(hop)]));
+          }
+          expect(await source.withdrawPrivateHolder(id(middle)), isTrue);
+          expect(source.privatePathsForTesting(), isEmpty);
+          f.now = f.now.add(const Duration(minutes: 2));
+          expect(terminal.privatePathsForTesting(), isEmpty);
+          for (final hop in via) {
+            expect(hop.privatePathsForTesting(), isEmpty);
+          }
+        }
+      },
+    );
+
+    privatePath();
+    privatePath(cancel: true);
+    privatePath(third: true);
 
     void busySibling({required bool emptyLan, bool cooling = false}) => test(
       cooling

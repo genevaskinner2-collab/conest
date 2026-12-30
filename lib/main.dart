@@ -510,7 +510,9 @@ Future<void> _openLockedProfile(
     // a portable copy beside the app (the lab's, say) must not share them
     // with this machine's other Conest.
     dataRoot: () async => profile.dataRoot,
-    legacyAttachmentRoot: profile.mode == AppStorageMode.portable
+    legacyAttachmentRoot:
+        profile.mode == AppStorageMode.portable &&
+            _debugRequest?.windowsTransportTrial != true
         ? () async => Directory(
             p.join(
               (await getApplicationSupportDirectory()).path,

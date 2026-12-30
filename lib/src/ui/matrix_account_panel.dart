@@ -13,9 +13,14 @@ import 'route_visibility.dart';
 /// The Matrix account: password and browser sign-in, sign-out, recovery
 /// and session verification. Shown in Settings and on the Matrix-only home.
 class MatrixAccountPanel extends StatefulWidget {
-  const MatrixAccountPanel({super.key, required this.controller});
+  const MatrixAccountPanel({
+    super.key,
+    required this.controller,
+    this.initialUserId,
+  });
 
   final MessengerController controller;
+  final String? initialUserId;
 
   @override
   State<MatrixAccountPanel> createState() => _MatrixAccountPanelState();
@@ -95,6 +100,12 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
   void initState() {
     super.initState();
     _bind();
+    // A linked-device review may prefill this one new form. Rebinding
+    // after an account or profile change must never restore the suggestion.
+    final initial = widget.initialUserId;
+    if (initial != null && widget.controller.canPrefillMatrixId) {
+      _matrixUserController.text = initial;
+    }
     widget.controller.addListener(_changed);
   }
 

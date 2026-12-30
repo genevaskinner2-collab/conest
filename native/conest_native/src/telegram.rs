@@ -682,6 +682,21 @@ pub unsafe extern "C" fn conest_telegram_schedule_v1(
     }
 }
 
+/// Current group identity and settings for a reviewed Telegram post.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_telegram_reviewed_group_v1(
+    expected: i64,
+    found: i64,
+    kind: u8,
+    actual: u8,
+    role: u8,
+    evidence: u16,
+) -> u8 {
+    u8::from(conest_core::telegram::reviewed_group(
+        expected, found, kind, actual, role, evidence,
+    ))
+}
+
 /// Effective TDLib composer and reaction permissions.
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_telegram_posting_v1(
@@ -1377,6 +1392,19 @@ mod tests {
                 -1
             );
         }
+    }
+
+    #[test]
+    fn reviewed_group_validates_full_identifiers_and_evidence() {
+        let group = (1_i64 << 36) + 71;
+        let review = conest_telegram_reviewed_group_v1;
+        assert_eq!(review(group, group, 1, 1, 1, 3), 1);
+        assert_eq!(review(group, 71, 1, 1, 1, 3), 0);
+        assert_eq!(review(group, group, 2, 2, 3, 60), 0);
+        assert_eq!(review(group, group, 2, 2, 3, 124), 1);
+        assert_eq!(review(group, group, 3, 3, 3, 188), 0);
+        assert_eq!(review(group, group, 3, 3, 3, 444), 1);
+        assert_eq!(review(group, group, 3, 3, 3, u16::MAX), 0);
     }
 
     #[test]

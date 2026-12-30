@@ -7568,6 +7568,10 @@ class AppLocalizationsAr extends AppLocalizations {
       'سيؤدي هذا إلى إلغاء الرسائل والإيصالات المُدرجة في قائمة إعادة التوجيه. يمكنك السماح بحساب مجددًا لاحقًا.';
 
   @override
+  String get devicesMatrixIdHint =>
+      'تحقّق من معرّف Matrix على جهازك المرتبط. سيُملأ المعرّف فقط. سجّل الدخول على هذا الجهاز بشكل منفصل. سيبقى جهازك الآخر مسجّل الدخول.';
+
+  @override
   String get telegramInviteLink => 'رابط دعوة تيليغرام';
 
   @override

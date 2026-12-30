@@ -366,14 +366,16 @@ extension RetainedProviderController on MessengerController {
         identity!,
         target.mailbox,
       );
-      final window = ProviderCoordinator.plan(
+      final window = ProviderDeadline.start(
+        nowMs: () => _now().millisecondsSinceEpoch,
         sealedBytes: descriptor.length,
-        remainingMs: descriptor.expiresAtMs - _now().millisecondsSinceEpoch,
+        expiresAtMs: descriptor.expiresAtMs,
       );
       if (claims == null || window == null) return MailSubmission.skipped;
       late final ProviderSubmission submission;
       bool current() {
-        if (consent?.call() == false ||
+        if (!window.current ||
+            consent?.call() == false ||
             !identical(channel, account.incarnation) ||
             !claims.currentFor(account.mailbox) ||
             !identical(channel, _retainedEmailAccount) ||
@@ -392,7 +394,8 @@ extension RetainedProviderController on MessengerController {
         return live != null &&
             live.scope == target.scope &&
             live.mailbox == target.mailbox &&
-            live.message.state.awaitsRecipientAck;
+            live.message.state.awaitsRecipientAck &&
+            window.current;
       }
 
       bool allowed() =>
@@ -438,10 +441,7 @@ extension RetainedProviderController on MessengerController {
         return submission.send(block.ciphertext);
       }
 
-      final timer = Timer(
-        Duration(milliseconds: window.timeoutMs),
-        submission.cancel,
-      );
+      final timer = window.arm(submission.cancel);
       try {
         return await Future.any([
           issue(),

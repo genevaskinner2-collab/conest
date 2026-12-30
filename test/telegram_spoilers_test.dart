@@ -343,6 +343,23 @@ void main() {
       "rules":[{"do":"replace","from":"secret","to":"revealed"}]
     }''';
 
+    for (final id in [41, 42]) {
+      test(
+        'M30 outgoing rules refuse changed spoiler edits (id=$id)',
+        () async {
+          final draft = message(
+            id,
+          ).content.spoilers!.edit(['new ', 'secret', '!'])!;
+          expect(client.mods.install(plugin), isTrue);
+          await expectLater(
+            client.edit(10, id, draft.text, spoilerEdit: draft),
+            throwsA(isA<TelegramFilterBlocked>()),
+          );
+          expect(engine.edits, isEmpty);
+        },
+      );
+    }
+
     test(
       'a spoiler disables link previews and preserves an unrelated draft',
       () async {
@@ -478,6 +495,33 @@ void main() {
       expect(find.text(_raw), findsNothing);
       expect(engine.edits, isEmpty);
     });
+
+    testWidgets(
+      'M30 outgoing rules keep the spoiler editor open on a blocked change',
+      (tester) async {
+        client.saveDraft(client.bridgeLogin!, 10, 'Unsent');
+        await start(tester);
+        final bubble = control('message-42');
+        await tester.longPressAt(
+          tester.getTopLeft(bubble) + const Offset(20, 10),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(control('edit'));
+        await tester.pumpAndSettle();
+        await tester.enterText(control('spoiler-part-1'), 'secret');
+        expect(client.mods.install(plugin), isTrue);
+        await tester.tap(control('spoiler-save'));
+        await tester.pumpAndSettle();
+        expect(engine.edits, isEmpty);
+        expect(
+          find.text('A message filter blocked this draft.'),
+          findsOneWidget,
+        );
+        expect(control('spoiler-part-1'), findsOneWidget);
+        expect(client.draftOf(10)!.text, 'Unsent');
+        expect(find.text('revealed'), findsNothing);
+      },
+    );
 
     testWidgets(
       'segmented editor shifts ranges and preserves an unsent composer',

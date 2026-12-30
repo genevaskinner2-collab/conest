@@ -7454,6 +7454,10 @@ class AppLocalizationsId extends AppLocalizations {
       'Pesan dan tanda terima dalam antrean penerusan akan dibatalkan. Anda dapat mengizinkan akun lagi nanti.';
 
   @override
+  String get devicesMatrixIdHint =>
+      'Periksa ID Matrix dari perangkat tertaut Anda. Hanya ID yang akan diisi. Masuk secara terpisah di perangkat ini. Perangkat lain akan tetap masuk.';
+
+  @override
   String get telegramInviteLink => 'Tautan undangan Telegram';
 
   @override

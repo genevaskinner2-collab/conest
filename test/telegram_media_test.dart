@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -5,6 +6,7 @@ import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
 import 'package:conest/src/telegram/telegram_delivery.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
+import 'package:conest/src/telegram/telegram_rules.dart';
 import 'package:conest/src/telegram/telegram_search.dart';
 import 'package:conest/src/telegram/telegram_video.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -40,12 +42,16 @@ class _Engine extends FakeTdEngine {
   }
 
   bool wrongChat = false;
+  Completer<void>? permission;
 
   @override
   Future<Map<String, dynamic>> send(
     Map<String, Object?> request, {
     Duration timeout = const Duration(seconds: 60),
   }) async {
+    if (request['@type'] == 'getMessageProperties' && permission != null) {
+      await permission!.future;
+    }
     if (request['@type'] == 'editMessageCaption') {
       requests.add(request);
       final original = history[2]!.first;
@@ -183,6 +189,164 @@ void main() {
       await client.start();
       await Future<void>.delayed(Duration.zero);
       await client.loadOlder(2);
+    });
+
+    group('M30 outgoing rules', () {
+      const source = '''{
+        "id":"caption","name":"Caption","permissions":["editOutgoing","commands"],
+        "rules":[
+          {"do":"block","contains":"private:"},
+          {"do":"replace","from":"typo","to":"correct"},
+          {"do":"command","name":"hello","insert":"Good morning"}
+        ]
+      }''';
+
+      test('caption checks use the selected backend', () {
+        final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+        if (mode != null) expect(TelegramRules.native, mode == '1');
+      });
+
+      for (final photo in [false, true]) {
+        test(
+          'blocked captions preserve drafts before upload (photo=$photo)',
+          () async {
+            expect(client.mods.install(source), isTrue);
+            final draft = client.saveDraft(
+              client.bridgeLogin!,
+              2,
+              'Private: draft',
+            )!;
+            final before = engine.requests.length;
+            await expectLater(
+              client.sendFile(
+                2,
+                '/synthetic/file',
+                photo: photo ? (width: 100, height: 100) : null,
+                caption: draft.text,
+                draft: draft,
+              ),
+              throwsStateError,
+            );
+            expect(engine.requests, hasLength(before));
+            expect(client.draftOf(2), same(draft));
+            expect(draft.submitting, isFalse);
+          },
+        );
+      }
+
+      test(
+        'blocked caption edits do not ask for permission or prevent removal',
+        () async {
+          expect(client.mods.install(source), isTrue);
+          final before = engine.requests.length;
+          await expectLater(
+            client.edit(2, 8, 'Private: text'),
+            throwsStateError,
+          );
+          expect(engine.requests, hasLength(before));
+          await client.edit(2, 8, '');
+          expect((engine.requests.last['caption'] as Map)['text'], '');
+        },
+      );
+
+      test('a new rule can still stop a pending caption edit', () async {
+        final held = engine.permission = Completer<void>();
+        final pending = client.edit(2, 8, 'private: draft');
+        expect(client.mods.install(source), isTrue);
+        held.complete();
+        await expectLater(pending, throwsStateError);
+        expect(
+          engine.requests.where((r) => r['@type'] == 'editMessageCaption'),
+          isEmpty,
+        );
+      });
+
+      test('caption replacements apply once to uploads and edits', () async {
+        expect(client.mods.install(source), isTrue);
+        await client.edit(2, 8, 'my typo');
+        final edit = engine.requests.singleWhere(
+          (r) => r['@type'] == 'editMessageCaption',
+        );
+        expect((edit['caption'] as Map)['text'], 'my correct');
+        expect(edit['show_caption_above_media'], isTrue);
+        await client.sendFile(2, '/synthetic/file', caption: 'typo');
+        final send = engine.requests.singleWhere(
+          (r) => r['@type'] == 'sendMessage',
+        );
+        final content = send['input_message_content'] as Map;
+        expect((content['caption'] as Map)['text'], 'correct');
+      });
+
+      for (final bot in [true, false]) {
+        test('caption commands respect bot status (bot=$bot)', () async {
+          expect(client.mods.install(source), isTrue);
+          if (bot) client.botUsers.add(client.chats[2]!.userId);
+          await client.sendFile(
+            2,
+            '/synthetic/file',
+            caption: '/hello friends',
+          );
+          final send = engine.requests.singleWhere(
+            (r) => r['@type'] == 'sendMessage',
+          );
+          final content = send['input_message_content'] as Map;
+          expect(
+            (content['caption'] as Map)['text'],
+            bot ? '/hello friends' : 'Good morning friends',
+          );
+        });
+      }
+
+      test('a new replacement cannot change the approved upload', () async {
+        final draft = client.saveDraft(client.bridgeLogin!, 2, 'typo')!;
+        await expectLater(
+          client.sendFile(
+            2,
+            '/synthetic/file',
+            draft: draft,
+            caption: draft.text,
+            stillCurrent: () => client.mods.install(source),
+          ),
+          throwsA(isA<TelegramFilterBlocked>()),
+        );
+        expect(
+          engine.requests.where((r) => r['@type'] == 'sendMessage'),
+          isEmpty,
+        );
+        expect(client.draftOf(2), same(draft));
+        expect(draft.submitting, isFalse);
+      });
+
+      test('a changed caption after picker review cannot be sent', () async {
+        final approved = client.filteredEditOrCaption(client.chats[2]!, 'typo');
+        expect(client.mods.install(source), isTrue);
+        await expectLater(
+          client.sendFile(
+            2,
+            '/synthetic/file',
+            caption: 'typo',
+            reviewedCaption: approved,
+          ),
+          throwsA(isA<TelegramFilterBlocked>()),
+        );
+        expect(
+          engine.requests.where((r) => r['@type'] == 'sendMessage'),
+          isEmpty,
+        );
+      });
+
+      test(
+        'empty captions stay empty even when a plugin is installed',
+        () async {
+          expect(client.mods.install(source), isTrue);
+          await client.sendFile(2, '/synthetic/file');
+          final request = engine.requests.singleWhere(
+            (r) => r['@type'] == 'sendMessage',
+          );
+          final content = request['input_message_content'] as Map;
+          expect((content['caption'] as Map)['text'], '');
+        },
+      );
     });
 
     test(

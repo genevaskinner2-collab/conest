@@ -29,12 +29,44 @@ class _PageEngine extends FakeTdEngine {
   bool initial = true;
   String? failedInitialList;
   final pages = <Completer<Map<String, dynamic>>>[];
+  Completer<void>? detailsGate;
+  final settings = <String, Object?>{
+    '@type': 'chatNotificationSettings',
+    'use_default_mute_for': false,
+    'mute_for': 0,
+    'sound_id': '-71',
+  };
 
   @override
   Future<Map<String, dynamic>> send(
     Map<String, Object?> request, {
     Duration timeout = const Duration(seconds: 60),
   }) async {
+    switch (request['@type']) {
+      case 'getChat':
+        requests.add(request);
+        await detailsGate?.future;
+        return {
+          ...chats[request['chat_id']]!,
+          'notification_settings': settings,
+        };
+      case 'getUser':
+        requests.add(request);
+        return {
+          '@type': 'user',
+          'id': request['user_id'],
+          'first_name': 'Current',
+        };
+      case 'getUserFullInfo':
+        requests.add(request);
+        return {
+          '@type': 'userFullInfo',
+          'bio': {'text': 'A short profile'},
+        };
+      case 'setChatNotificationSettings':
+        requests.add(request);
+        return {'@type': 'ok'};
+    }
     if (request['@type'] == 'toggleChatIsMarkedAsUnread') {
       requests.add(request);
       return {'@type': 'ok'};
@@ -159,6 +191,269 @@ void main() {
         ),
       )
       .position;
+
+  final markRead = find.byKey(const ValueKey('telegram-list-mark-read'));
+  Iterable<Map<String, Object?>> receipts() =>
+      engine.requests.where((r) => r['@type'] == 'viewMessages');
+
+  void deliver(int id, {bool outgoing = false}) {
+    engine.emit({
+      '@type': 'updateNewMessage',
+      'message': FakeTdEngine.message(
+        chatId: 10,
+        id: id,
+        text: 'Message $id',
+        outgoing: outgoing,
+      ),
+    });
+  }
+
+  Future<void> organize(WidgetTester tester) async {
+    await tester.pumpAndSettle();
+    await tester.longPress(find.byKey(const ValueKey('telegram-chat-10')));
+    await tester.pumpAndSettle();
+  }
+
+  group('M30 chat details from the list', () {
+    final details = find.byKey(const ValueKey('telegram-list-details'));
+    final mute = find.byKey(const ValueKey('telegram-mute-options'));
+    Iterable<Map<String, Object?>> changes() => engine.requests.where(
+      (row) => row['@type'] == 'setChatNotificationSettings',
+    );
+    void noConversation() {
+      expect(receipts(), isEmpty);
+      expect(
+        engine.requests.where(
+          (r) => const {
+            'openChat',
+            'getChatHistory',
+            'sendMessage',
+          }.contains(r['@type']),
+        ),
+        isEmpty,
+      );
+    }
+
+    test('use the selected dialog backend', () {
+      final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+      if (mode != null) expect(TelegramDialogs.native, mode == '1');
+    });
+
+    testWidgets('inspect and mute without reading, keeping search and draft', (
+      tester,
+    ) async {
+      await show(tester);
+      final saved = client.saveDraft(client.bridgeLogin!, 10, 'Keep me');
+      final search = find.byKey(const ValueKey('telegram-search'));
+      await tester.enterText(search, 'Cur');
+      await organize(tester);
+      expect(details, findsOneWidget);
+      expect(engine.requests.where((r) => r['@type'] == 'getChat'), isEmpty);
+      await tester.tap(details);
+      await tester.pumpAndSettle();
+      expect(find.text('A short profile'), findsOneWidget);
+      expect(changes(), isEmpty);
+      expect(find.byKey(const ValueKey('telegram-edit-name')), findsNothing);
+      await tester.tap(mute);
+      await tester.pumpAndSettle();
+      final labels = AppLocalizations.of(tester.element(mute));
+      await tester.tap(find.text(labels.muteForHour).last);
+      await tester.pumpAndSettle();
+      expect(changes().single, {
+        '@type': 'setChatNotificationSettings',
+        'chat_id': 10,
+        'notification_settings': {...engine.settings, 'mute_for': 3600},
+      });
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(search).controller!.text, 'Cur');
+      expect(client.draftOf(10), same(saved));
+      expect(client.chats[10]!.unread, 3);
+      noConversation();
+    });
+
+    testWidgets('do not follow a replacement chat with the same id', (
+      tester,
+    ) async {
+      await show(tester);
+      await organize(tester);
+      expect(details, findsOneWidget);
+      engine.receive(10, 'Replacement');
+      await tester.pumpAndSettle();
+      await tester.tap(details);
+      await tester.pumpAndSettle();
+      expect(engine.requests.where((r) => r['@type'] == 'getChat'), isEmpty);
+      expect(mute, findsNothing);
+      expect(changes(), isEmpty);
+      noConversation();
+    });
+
+    testWidgets('retire a settings change on logout during refresh', (
+      tester,
+    ) async {
+      await show(tester);
+      await organize(tester);
+      expect(details, findsOneWidget);
+      await tester.tap(details);
+      await tester.pumpAndSettle();
+      expect(mute, findsOneWidget);
+      final labels = AppLocalizations.of(tester.element(mute));
+      final gate = engine.detailsGate = Completer<void>();
+      await tester.tap(mute);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(labels.muteForHour).last);
+      await tester.pump();
+      expect(
+        engine.requests.where((r) => r['@type'] == 'getChat'),
+        hasLength(2),
+      );
+      engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateClosed'},
+      });
+      await tester.pump();
+      expect(client.bridgeLogin, isNull);
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('A short profile'), findsNothing);
+      expect(changes(), isEmpty);
+      noConversation();
+    });
+
+    testWidgets('keep the existing stable list controls', (tester) async {
+      await show(tester, canary: false);
+      await organize(tester);
+      expect(details, findsNothing);
+      expect(find.byKey(const ValueKey('telegram-pin')), findsOneWidget);
+      expect(engine.requests.where((r) => r['@type'] == 'getChat'), isEmpty);
+      noConversation();
+    });
+  });
+
+  for (final group in [false, true]) {
+    testWidgets('M30 explicit list receipt waits for TDLib (group=$group)', (
+      tester,
+    ) async {
+      if (group) engine.addChat(10, 'Current', type: 'group', unread: 3);
+      engine.chats[10] = {
+        ...engine.chats[10]!,
+        'last_read_inbox_message_id': 17,
+        'is_marked_as_unread': true,
+        'unread_mention_count': 2,
+      };
+      await show(tester);
+      deliver(21);
+      await organize(tester);
+      expect(find.text('Mark as read'), findsOneWidget);
+      expect(receipts(), isEmpty);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(receipts(), isEmpty);
+      await organize(tester);
+      await tester.tap(markRead);
+      await tester.pumpAndSettle();
+      expect(receipts().single, {
+        '@type': 'viewMessages',
+        'chat_id': 10,
+        'message_ids': [21],
+        'source': {'@type': 'messageSourceChatList'},
+        'force_read': true,
+      });
+      final chat = client.chats[10]!;
+      expect(chat.unread, 3);
+      expect(chat.currentInboxMarker, 17);
+      expect(chat.markedUnread, isTrue);
+      expect(chat.unreadMentions, 2);
+      expect(
+        engine.requests.where(
+          (r) => const {
+            'openChat',
+            'getChatHistory',
+            'toggleChatIsMarkedAsUnread',
+          }.contains(r['@type']),
+        ),
+        isEmpty,
+      );
+      engine.emit({
+        '@type': 'updateChatReadInbox',
+        'chat_id': 10,
+        'last_read_inbox_message_id': 21,
+        'unread_count': 0,
+      });
+      await organize(tester);
+      expect(chat.unread, 0);
+      expect(chat.currentInboxMarker, 21);
+      expect(chat.markedUnread, isTrue);
+      expect(chat.unreadMentions, 2);
+      expect(markRead, findsNothing);
+      expect(receipts(), hasLength(1));
+    });
+  }
+
+  for (final reason in ['new', 'edited', 'marker', 'hidden', 'logout']) {
+    testWidgets('M30 explicit list receipt rejects a stale choice ($reason)', (
+      tester,
+    ) async {
+      engine.chats[10]!['last_read_inbox_message_id'] = 17;
+      await show(tester);
+      deliver(21);
+      await organize(tester);
+      expect(markRead, findsOneWidget);
+      switch (reason) {
+        case 'new':
+          deliver(22);
+        case 'edited':
+          engine.emit({
+            '@type': 'updateMessageContent',
+            'chat_id': 10,
+            'message_id': 21,
+            'new_content': FakeTdEngine.message(
+              id: 21,
+              chatId: 10,
+              text: 'Replacement',
+            )['content'],
+          });
+        case 'marker':
+          engine.emit({
+            '@type': 'updateChatReadInbox',
+            'chat_id': 10,
+            'last_read_inbox_message_id': 18,
+            'unread_count': 3,
+          });
+        case 'hidden':
+          client.mods.hiddenWords = ['message'];
+          client.refresh();
+        case 'logout':
+          client.retireSession();
+      }
+      await tester.pumpAndSettle();
+      await tester.tap(markRead);
+      await tester.pumpAndSettle();
+      expect(receipts(), isEmpty);
+    });
+  }
+
+  for (final reason in ['stable', 'outgoing', 'hidden', 'preview']) {
+    testWidgets('M30 explicit list receipt excludes $reason', (tester) async {
+      engine.chats[10]!['last_read_inbox_message_id'] = 17;
+      if (reason == 'preview') {
+        engine.chats[10]!['last_message'] = FakeTdEngine.message(
+          id: 21,
+          chatId: 10,
+        );
+      }
+      await show(tester, canary: reason != 'stable');
+      if (reason == 'hidden') client.mods.hiddenWords = ['message'];
+      if (reason != 'preview') deliver(21, outgoing: reason == 'outgoing');
+      await organize(tester);
+      expect(markRead, findsNothing);
+      expect(
+        find.byKey(const ValueKey('telegram-toggle-unread')),
+        findsOneWidget,
+      );
+      expect(receipts(), isEmpty);
+    });
+  }
 
   testWidgets(
     'M30 chat activity distinguishes mentions, reactions and manual unread reminders',

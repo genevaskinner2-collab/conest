@@ -6,6 +6,7 @@ import '../app_locales.dart';
 import '../messenger_controller.dart';
 import '../models.dart';
 import 'localized_labels.dart';
+import 'matrix_account_panel.dart';
 import 'route_visibility.dart';
 
 bool _visible(BuildContext context) =>
@@ -71,6 +72,10 @@ class _PrivateHolderButtonState extends State<PrivateHolderButton> {
         builder: (_, alive, _) => PrivateHolderDialog(
           editor: alive ? editor : null,
           active: () => active && mounted,
+          matrixLogin: (userId) => MatrixAccountPanel(
+            controller: source.controller,
+            initialUserId: userId,
+          ),
         ),
       ),
     );
@@ -101,10 +106,12 @@ class PrivateHolderDialog extends StatefulWidget {
     super.key,
     required this.editor,
     required this.active,
+    this.matrixLogin,
   });
 
   final PrivateHolderEditor? editor;
   final bool Function() active;
+  final Widget Function(String userId)? matrixLogin;
 
   @override
   State<PrivateHolderDialog> createState() => _PrivateHolderDialogState();
@@ -116,6 +123,9 @@ class _PrivateHolderDialogState extends State<PrivateHolderDialog> {
   PrivateHolderCommit? _commit;
   bool _busy = false;
   bool _failed = false;
+  bool _reviewId = false;
+  bool _reviewRetired = false;
+  Widget? _login;
   late final _opened = widget.editor;
 
   bool _current(PrivateHolderEditor editor) =>
@@ -132,6 +142,7 @@ class _PrivateHolderDialogState extends State<PrivateHolderDialog> {
   ) {
     if (!mounted ||
         _busy ||
+        _reviewId ||
         _commit != null ||
         !_visible(context) ||
         !_current(editor)) {
@@ -146,6 +157,35 @@ class _PrivateHolderDialogState extends State<PrivateHolderDialog> {
       _mode = mode;
       _commit = commit;
     });
+  }
+
+  void _matrix(PrivateHolderEditor editor, {required bool confirm}) {
+    final hint = editor.matrixLogin;
+    final buildForm = widget.matrixLogin;
+    if (!mounted ||
+        _busy ||
+        _reviewRetired ||
+        _login != null ||
+        _reviewId != confirm ||
+        _commit != null ||
+        hint == null ||
+        buildForm == null ||
+        !_visible(context) ||
+        !_current(editor)) {
+      return;
+    }
+    if (!confirm) {
+      setState(() => _reviewId = true);
+      return;
+    }
+    final id = hint.confirm(consent: true);
+    if (!mounted) return;
+    if (id == null || id != hint.userId || !_current(editor)) {
+      setState(() => _reviewRetired = true);
+      return;
+    }
+    final login = buildForm(id);
+    setState(() => _login = login);
   }
 
   Future<void> _confirm(PrivateHolderEditor editor) async {
@@ -232,18 +272,37 @@ class _PrivateHolderDialogState extends State<PrivateHolderDialog> {
     final l = l10nOf(context);
     final text = Theme.of(context).textTheme;
     final account = _account;
+    final canSuggestId =
+        editor.matrixLogin != null && widget.matrixLogin != null;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(editor.deviceName, style: text.titleMedium),
         const SizedBox(height: 8),
-        if (_commit == null) ...[
+        if (_reviewId) ...[
+          Text(
+            editor.matrixLogin!.userId,
+            textDirection: TextDirection.ltr,
+            style: text.titleSmall,
+          ),
+          const SizedBox(height: 8),
+          Text(l.devicesMatrixIdHint),
+        ] else if (_commit == null) ...[
           Text(l.devicesForwardScope),
           const SizedBox(height: 16),
-          Text(l.devicesForwardAccount, style: text.labelLarge),
-          if (editor.accounts.isEmpty) Text(l.uiUnavailable2C9C1F),
+          if (editor.accounts.isNotEmpty || !canSuggestId)
+            Text(l.devicesForwardAccount, style: text.labelLarge),
+          if (editor.accounts.isEmpty && !canSuggestId)
+            Text(l.uiUnavailable2C9C1F),
           for (final row in editor.accounts) _accountRow(editor, row),
+          if (canSuggestId)
+            OutlinedButton.icon(
+              key: const ValueKey('holder-matrix-review'),
+              onPressed: () => _matrix(editor, confirm: false),
+              icon: const Icon(Icons.login),
+              label: Text(l.uiSignInToMatrix652C8F),
+            ),
           if (editor.sharing)
             TextButton(
               key: const ValueKey('holder-withdraw'),
@@ -283,27 +342,48 @@ class _PrivateHolderDialogState extends State<PrivateHolderDialog> {
 
   Widget _dialog(PrivateHolderEditor? editor) {
     final l = l10nOf(context);
-    final ready = !_failed && editor != null && _current(editor);
+    final ready =
+        !_failed && !_reviewRetired && editor != null && _current(editor);
+    final login = _login;
+    if (login != null && !ready) {
+      // The account or link changed, including a successful local sign-in.
+      // Never show a replacement account through the previous review.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _visible(context)) Navigator.pop(context);
+      });
+    }
     return AlertDialog(
       scrollable: true,
-      title: Text(l.devicesForwardTitle),
+      title: Text(_reviewId ? l.uiSignInToMatrix652C8F : l.devicesForwardTitle),
       content: _busy
           ? const LinearProgressIndicator()
           : ready
-          ? _contents(editor)
+          ? login ?? _contents(editor)
           : Text(_failed ? l.devicesForwardFailed : l.devicesSyncRetired),
       actions: [
         TextButton(
           onPressed: _busy
               ? null
               : () {
-                  if (mounted && _visible(context)) Navigator.pop(context);
+                  if (!mounted || !_visible(context)) return;
+                  if (ready && _reviewId && login == null) {
+                    editor.matrixLogin?.confirm(consent: false);
+                  }
+                  Navigator.pop(context);
                 },
           child: Text(
-            ready && _commit != null ? l.actionCancel : l.actionClose,
+            ready && login == null && (_commit != null || _reviewId)
+                ? l.actionCancel
+                : l.actionClose,
           ),
         ),
-        if (!_busy && ready && _commit != null)
+        if (ready && _reviewId && login == null)
+          FilledButton(
+            key: const ValueKey('holder-matrix-continue'),
+            onPressed: () => _matrix(editor, confirm: true),
+            child: Text(l.actionContinue),
+          )
+        else if (!_busy && ready && _commit != null)
           FilledButton(
             key: const ValueKey('holder-confirm'),
             onPressed: () => _confirm(editor),

@@ -2010,6 +2010,7 @@
   "devicesForwardFailed": "无法保存更改。请检查设备和账号，然后重试。",
   "devicesForwardStop": "停止与此设备之间的所有转发",
   "devicesForwardStopHint": "这会取消排队转发的消息和回执。你可以稍后重新允许某个账号转发。",
+  "devicesMatrixIdHint": "请核对关联设备上的 Matrix ID。系统只会填入 ID。请在此设备上单独登录，另一台设备将保持登录状态。",
   "telegramInviteLink": "Telegram 邀请链接",
   "telegramPublicGroup": "公开群组",
   "telegramPrivateGroup": "私密群组",

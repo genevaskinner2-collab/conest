@@ -112,26 +112,14 @@ final class TelegramCommentReply {
         '@type': 'getSupergroup',
         'supergroup_id': thread._group,
       });
-      if (!current() ||
-          group['@type'] != 'supergroup' ||
-          tdDecimalInt(group['id']) != thread._group ||
-          group['is_channel'] != false ||
-          group['is_forum'] != false ||
-          group['is_broadcast_group'] != false ||
-          group['is_direct_messages_group'] != false ||
-          tdDecimalInt(group['paid_message_star_count']) != 0) {
-        return null;
-      }
-      final status = group['status'];
-      final role = TelegramRole.parse(status);
-      // A member's null message_sender_id means the sender can't be changed.
-      // Administrators must additionally prove they aren't anonymous.
-      if (status is! Map || role == TelegramRole.absent) return null;
-      if (role.administratorOrOwner) {
-        final rights = role == TelegramRole.owner ? status : status['rights'];
-        if (rights is! Map || rights['is_anonymous'] != false) return null;
-      }
-      target.applyRole(role.code, status['permissions'], publisher: false);
+      if (!current()) return null;
+      final authority = TelegramMembers.reviewedGroup(target, group);
+      if (authority == null) return null;
+      target.applyRole(
+        authority.role.code,
+        authority.permissions,
+        publisher: false,
+      );
       if (!target.canPost) return null;
       final props = await send({
         '@type': 'getMessageProperties',

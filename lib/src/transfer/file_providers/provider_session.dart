@@ -197,8 +197,8 @@ final class RetainedProviderSource {
   );
 }
 
-/// Disabled until integrated by the transfer scheduler. A session owns one
-/// object and at most one local receipt, never authority to delete remotely.
+/// One verified object in the retained transfer scheduler. Its local
+/// receipt cannot establish file delivery or authorize remote deletion.
 final class ProviderSession {
   ProviderSession({
     required ProviderDescriptor descriptor,
@@ -275,7 +275,11 @@ final class ProviderSession {
        _matches = matches,
        _permits = permits,
        _read = read,
-       _progress = resume?.progress ?? ProviderProgress.pending {
+       _phase = switch (resume?.progress) {
+         ProviderProgress.cancelled => ProviderReadPhase.cancelled,
+         ProviderProgress.received => ProviderReadPhase.received,
+         _ => ProviderReadPhase.pending,
+       } {
     if (resume != null && resume.binding != descriptor.binding) {
       throw const FormatException('Checkpoint belongs to another object');
     }
@@ -287,31 +291,62 @@ final class ProviderSession {
   final _VerifiedRead _read;
   final ProviderAccess _access;
   final int Function() _nowMs;
-  ProviderProgress _progress;
+  ProviderReadPhase _phase;
+  int _observedMs = 0;
   _ReadAttempt? _reading;
 
-  ProviderCheckpoint get checkpoint =>
-      (binding: descriptor.binding, progress: _progress);
+  ProviderCheckpoint get checkpoint => (
+    binding: descriptor.binding,
+    progress: switch (_phase) {
+      ProviderReadPhase.pending ||
+      ProviderReadPhase.reading => ProviderProgress.pending,
+      ProviderReadPhase.cancelled => ProviderProgress.cancelled,
+      ProviderReadPhase.received => ProviderProgress.received,
+    },
+  );
 
-  bool get _allowed {
+  bool _advance(ProviderReadEvent event, {int? deadline, int? at}) {
+    final now = deadline == null ? 0 : at ?? _nowMs();
+    final previous = _observedMs;
+    // Keep an observed expiry even if the system clock later goes back.
+    if (now > previous) _observedMs = now;
+    final next = ProviderCoordinator.advanceRead(
+      _phase,
+      event,
+      observedMs: deadline == null ? 0 : previous,
+      nowMs: now,
+      deadlineMs: deadline ?? 0,
+    );
+    if (next == null) return false;
+    _phase = next;
+    return true;
+  }
+
+  bool _allowed(int deadline, ProviderReadEvent action) {
     final d = descriptor;
+    final check = action == ProviderReadEvent.receipt
+        ? ProviderReadEvent.receipt
+        : ProviderReadEvent.check;
+    // The host may synchronously cancel or cross a deadline during policy.
+    // Recheck on return before publishing either bytes or a local receipt.
     return _matches() &&
-        _nowMs() < d.expiresAtMs &&
+        _advance(check, deadline: deadline) &&
         _access.recipientId == d.recipientId &&
         _access.authenticates(d) &&
         (d.groupId == null ||
             _access.isMember(d.groupId!, d.membershipId!, d.recipientId)) &&
-        _permits();
+        _permits() &&
+        _advance(action, deadline: deadline);
   }
 
-  String? get receipt => _progress == ProviderProgress.received && _allowed
+  String? get receipt =>
+      _phase == ProviderReadPhase.received &&
+          _allowed(descriptor.expiresAtMs, ProviderReadEvent.receipt)
       ? descriptor.binding
       : null;
 
   void cancel() {
-    if (_progress != ProviderProgress.pending) return;
-    _progress = ProviderProgress.cancelled;
-    _reading?.cancel();
+    if (_advance(ProviderReadEvent.cancel)) _reading?.cancel();
   }
 
   /// Call cancel on revocation. A provider that ignores cancellation cannot
@@ -319,36 +354,45 @@ final class ProviderSession {
   Future<Uint8List?> fetch() => _fetch(null);
 
   Future<Uint8List?> _fetch(List<({int length, String digest})>? parts) async {
-    if (_progress != ProviderProgress.pending || _reading != null) return null;
     // Claim the read before consulting policy. A synchronous check can
     // cancel this session or try to schedule the same object again.
+    if (!_advance(ProviderReadEvent.claim)) return null;
     final attempt = _reading = _ReadAttempt(parts);
     final stop = attempt.stop;
-    bool current() => !stop.isCompleted && _allowed && !stop.isCompleted;
     Timer? timer;
     try {
-      if (!current()) return null;
-      final remaining = descriptor.expiresAtMs - _nowMs();
+      final opened = _nowMs();
+      final expires = descriptor.expiresAtMs;
+      if (!_advance(ProviderReadEvent.check, deadline: expires, at: opened)) {
+        return null;
+      }
       final window = ProviderCoordinator.plan(
         sealedBytes: descriptor.length,
-        remainingMs: remaining,
+        remainingMs: expires - opened,
       );
-      if (window == null || stop.isCompleted) return null;
+      if (window == null) return null;
+      final deadline = opened + window.timeoutMs;
+      bool current([ProviderReadEvent action = ProviderReadEvent.check]) =>
+          identical(attempt, _reading) &&
+          !stop.isCompleted &&
+          _allowed(deadline, action) &&
+          !stop.isCompleted;
+      if (!current()) return null;
       // Offer expiry retires the session. A stalled transport only ends
       // this attempt, leaving the trusted checkpoint pending for restart.
       timer = Timer(
-        Duration(milliseconds: window.timeoutMs),
-        remaining <= window.timeoutMs ? cancel : attempt.cancel,
+        Duration(milliseconds: deadline - _observedMs),
+        deadline == expires ? cancel : attempt.cancel,
       );
       final bytes = await Future.any<Uint8List?>([
         _read(attempt, current),
         stop.future.then<Uint8List?>((_) => null),
       ]);
-      if (bytes == null || !current()) return null;
-      _progress = ProviderProgress.received;
+      if (bytes == null || !current(ProviderReadEvent.commit)) return null;
       return bytes;
     } finally {
       timer?.cancel();
+      _advance(ProviderReadEvent.release);
       _reading = null;
     }
   }

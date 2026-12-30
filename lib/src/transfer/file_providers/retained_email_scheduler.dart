@@ -194,9 +194,10 @@ extension RetainedEmailScheduler on MessengerController {
         !_retainedContactAllowed(contact)) {
       return null;
     }
-    final window = ProviderCoordinator.plan(
+    final window = ProviderDeadline.start(
+      nowMs: () => _now().millisecondsSinceEpoch,
       sealedBytes: source.sizeBytes + 16,
-      remainingMs: expiresAtMs - _now().millisecondsSinceEpoch,
+      expiresAtMs: expiresAtMs,
     );
     if (window == null) return null;
     final generation = _contactApprovalGeneration;
@@ -222,7 +223,7 @@ extension RetainedEmailScheduler on MessengerController {
           identical(_selected[this], attempt) &&
           identical(generation, _contactApprovalGeneration) &&
           identical(channel, _retainedEmailAccount) &&
-          expiresAtMs > _now().millisecondsSinceEpoch &&
+          window.current &&
           peer != null &&
           _retainedContactAllowed(peer) &&
           _retainedPolicyAllows(peer, kind, source.sizeBytes) &&
@@ -237,10 +238,7 @@ extension RetainedEmailScheduler on MessengerController {
       if (identical(_selected[this], attempt)) _selected[this] = null;
       return null;
     }
-    final timer = Timer(
-      Duration(milliseconds: window.timeoutMs),
-      attempt.cancel,
-    );
+    final timer = window.arm(attempt.cancel);
     attempt._release = () {
       timer.cancel();
       turn.cancel();

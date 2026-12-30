@@ -5,7 +5,7 @@ import 'dart:typed_data';
 import '../../storage.dart' show ProviderClaim, ProviderReservations;
 import '../../xmpp/xmpp_xml.dart';
 import 'provider.dart';
-import 'provider_coordinator.dart';
+import 'provider_deadline.dart';
 import 'provider_digest.dart';
 import 'xmpp_slot_owner.dart';
 
@@ -79,6 +79,7 @@ final class XmppSlotRequest {
   final bool Function(ProviderDescriptor) allowed;
   final bool Function(String origin) allowsOrigin;
   bool _started = false;
+  late final ProviderDeadline _deadline;
   ProviderReservations? _reservations;
   String? _scope;
   final _stop = Completer<void>();
@@ -96,8 +97,9 @@ final class XmppSlotRequest {
 
   bool get _active =>
       !_cancelled &&
+      _deadline.current &&
       allowed(descriptor) &&
-      nowMs() < descriptor.expiresAtMs &&
+      _deadline.current &&
       !_cancelled;
 
   /// Only a live, vault-bound account may submit a retained copy. Use a
@@ -156,7 +158,6 @@ final class XmppSlotRequest {
     if (_started) return null;
     _started = true;
     final length = sealed.length;
-    final remaining = descriptor.expiresAtMs - nowMs();
     if (descriptor.providerId != 'xmpp' ||
         descriptor.groupId != null ||
         service.isEmpty ||
@@ -164,17 +165,18 @@ final class XmppSlotRequest {
         service.contains(RegExp(r'[\x00-\x20\x7f]')) ||
         length != descriptor.length ||
         length > advertisedLimit ||
-        remaining <= 0 ||
         _cancelled) {
       return null;
     }
 
-    final window = ProviderCoordinator.plan(
+    final window = ProviderDeadline.start(
+      nowMs: nowMs,
       sealedBytes: length,
-      remainingMs: remaining,
+      expiresAtMs: descriptor.expiresAtMs,
     );
     if (window == null) return null;
-    final deadline = Timer(Duration(milliseconds: window.timeoutMs), cancel);
+    _deadline = window;
+    final deadline = window.arm(cancel);
     try {
       if (!_active) return null;
       // Never reopen the source or read mutable caller bytes after a wait.

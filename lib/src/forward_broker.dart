@@ -52,6 +52,8 @@ final class _ForwardBytes implements Sink<List<int>> {
 }
 
 class _ForwardBroker {
+  late final paths = _PrivatePathBook();
+
   // Retry copies share one immutable envelope. Cache its length alone,
   // never a dispatch decision or an owning reference to its payload.
   final _wireSizes = Expando<int>();
@@ -498,6 +500,7 @@ extension _ForwardRequests on MessengerController {
   }) {
     // All unspent turns belong to the old decision. Independent durable
     // work can retry only by obtaining a new turn on its original route.
+    if (MeshOwner.isPrivatePathNative) _forwards.paths.retire(removed);
     _transportRegistry?.withdrawQueuedHolders(
       removed,
       destinations: destinations,

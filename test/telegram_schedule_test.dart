@@ -1,9 +1,13 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:conest/l10n/app_localizations.dart';
+import 'package:conest/src/messenger_controller.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
+import 'package:conest/src/telegram/telegram_bridge.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
 import 'package:conest/src/telegram/telegram_schedule.dart';
+import 'package:conest/src/telegram/telegram_service.dart';
+import 'package:conest/src/ui/telegram_chats_screen.dart';
 import 'package:conest/src/ui/telegram_schedule.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -41,6 +45,7 @@ class _Engine extends FakeTdEngine {
   }
   List<Map<String, dynamic>> scheduled = [_row(7)];
   bool allowed = true;
+  bool uncertain = false;
   Completer<void>? wait;
   final edits = <Map<String, Object?>>[];
   @override
@@ -63,11 +68,40 @@ class _Engine extends FakeTdEngine {
         };
       case 'editMessageSchedulingState':
         edits.add(request);
+        if (uncertain) throw TimeoutException('Private diagnostic');
+        if (request['scheduling_state'] == null) {
+          scheduled.removeWhere((row) => row['id'] == request['message_id']);
+        }
         return {'@type': 'ok'};
       default:
         return super.send(request, timeout: timeout);
     }
   }
+}
+
+class _Service extends Fake implements TelegramService {
+  _Service(this.client);
+  @override
+  final TelegramClient client;
+  @override
+  final bridge = TelegramBridgeSettings();
+  @override
+  bool get bridgeAvailable => false;
+  @override
+  bool ownsClient(TelegramClient value) =>
+      identical(value, client) && client.bridgeLogin != null;
+  @override
+  void addListener(VoidCallback listener) => client.addListener(listener);
+  @override
+  void removeListener(VoidCallback listener) => client.removeListener(listener);
+}
+
+class _Owner extends Fake implements MessengerController {
+  _Owner(TelegramClient client) : telegram = _Service(client);
+  @override
+  final _Service telegram;
+  @override
+  Null get identity => null;
 }
 
 void main() {
@@ -173,6 +207,118 @@ void main() {
       },
     );
 
+    test(
+      'Send now excludes messages with content outside the review',
+      () async {
+        final sample = _row(1);
+        final text = sample['content'] as Map;
+        engine.scheduled = [
+          sample,
+          {
+            ..._row(2),
+            'reply_to': {'@type': 'messageReplyToMessage', 'message_id': 9},
+          },
+          {
+            ..._row(3),
+            'content': {
+              ...text,
+              'link_preview': {'url': 'https://example.invalid'},
+            },
+          },
+          {
+            ..._row(4),
+            'content': {
+              ...text,
+              'text': {
+                ...text['text'] as Map,
+                'entities': [
+                  {
+                    'offset': 0,
+                    'length': 8,
+                    'type': {'@type': 'textEntityTypeSpoiler'},
+                  },
+                ],
+              },
+            },
+          },
+          _row(5, repeat: 86400),
+          {..._row(6), 'paid_message_star_count': 7},
+          {..._row(7), 'media_album_id': 4},
+          {
+            ..._row(8),
+            'sender_id': {'@type': 'messageSenderUser', 'user_id': 5},
+          },
+          _row(9, seconds: _now - 20),
+        ];
+        final rows = await schedule.load();
+        expect(rows.where((row) => row.canSendNow).single.message.id, 1);
+        for (final row in rows.where((row) => !row.canSendNow)) {
+          expect(
+            await schedule.sendNow(row, stillCurrent: current),
+            TelegramScheduleResult.unavailable,
+          );
+        }
+        expect(engine.edits, isEmpty);
+      },
+    );
+
+    for (final event in [
+      'permission',
+      'role',
+      'text',
+      'reply',
+      'schedule',
+      'retired',
+      'covered',
+      'removed',
+    ]) {
+      test(
+        'Send now rechecks $event and consumes the review exactly once',
+        () async {
+          final row = (await schedule.load()).single;
+          var visible = true;
+          final wait = engine.wait = Completer<void>();
+          final pending = schedule.sendNow(row, stillCurrent: () => visible);
+          switch (event) {
+            case 'permission':
+              engine.allowed = false;
+            case 'role':
+              client.chats[2]!.canPost = false;
+            case 'text':
+              engine.scheduled = [_row(7, text: 'Replacement')];
+            case 'reply':
+              engine.scheduled = [
+                {
+                  ..._row(7),
+                  'reply_to': {
+                    '@type': 'messageReplyToMessage',
+                    'chat_id': 3,
+                    'message_id': 99,
+                  },
+                },
+              ];
+            case 'schedule':
+              engine.scheduled = [_row(7, seconds: _now + 7200)];
+            case 'retired':
+              client.retireSession();
+            case 'covered':
+              visible = false;
+            case 'removed':
+              engine.scheduled = [];
+          }
+          wait.complete();
+          expect(await pending, TelegramScheduleResult.unavailable);
+          engine.scheduled = [_row(7)];
+          engine.allowed = true;
+          expect(
+            await schedule.sendNow(row, stillCurrent: current),
+            TelegramScheduleResult.unavailable,
+          );
+          expect(engine.edits, isEmpty);
+        },
+      );
+    }
+
     for (final event in [
       'role',
       'content',
@@ -226,6 +372,107 @@ void main() {
         }
       },
     );
+  });
+
+  group('M30 scheduled Send now', () {
+    Finder key(String value) => find.byKey(ValueKey('telegram-$value'));
+    final now = key('scheduled-send-now-7');
+    final confirm = key('confirm-send-now');
+    final composer = key('composer');
+    Future<void> open(WidgetTester tester, {bool canary = true}) async {
+      await start();
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: TelegramChatScreen(
+            controller: _Owner(client),
+            chatId: 2,
+            canaryFeatures: canary,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(composer, 'Keep my draft');
+      await tester.tap(key('chat-menu'));
+      await tester.pumpAndSettle();
+      await tester.tap(key('schedule-list'));
+      await tester.pumpAndSettle();
+      expect(find.text('Reminder'), findsOneWidget);
+      expect(find.byTooltip('Reschedule'), findsOneWidget);
+    }
+
+    testWidgets('only a renewed explicit review releases the selected text', (
+      tester,
+    ) async {
+      await open(tester);
+      expect(now, findsOneWidget);
+      await tester.tap(now);
+      await tester.pumpAndSettle();
+      expect(find.text('Peer'), findsOneWidget);
+      expect(find.text('Reminder'), findsOneWidget);
+      final stale = tester.widget<FilledButton>(confirm).onPressed!;
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      await tester.tap(now);
+      await tester.pumpAndSettle();
+      stale();
+      await tester.pumpAndSettle();
+      expect(engine.edits, isEmpty);
+      final action = tester.widget<FilledButton>(confirm).onPressed!;
+      action();
+      action();
+      await tester.pumpAndSettle();
+      expect(engine.edits.single, {
+        '@type': 'editMessageSchedulingState',
+        'chat_id': 2,
+        'message_id': 7,
+        'scheduling_state': null,
+      });
+      expect(find.text('No scheduled messages'), findsOneWidget);
+      expect(
+        engine.requests.where(
+          (r) => const {
+            'sendMessage',
+            'deleteMessages',
+            'resendMessages',
+          }.contains(r['@type']),
+        ),
+        isEmpty,
+      );
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(composer).controller!.text,
+        'Keep my draft',
+      );
+    });
+
+    testWidgets('unknown delivery never replays or exposes the diagnostic', (
+      tester,
+    ) async {
+      await open(tester);
+      engine.uncertain = true;
+      expect(now, findsOneWidget);
+      await tester.tap(now);
+      await tester.pumpAndSettle();
+      final action = tester.widget<FilledButton>(confirm).onPressed!;
+      action();
+      await tester.pumpAndSettle();
+      action();
+      await tester.pumpAndSettle();
+      expect(engine.edits, hasLength(1));
+      expect(find.textContaining('Private diagnostic'), findsNothing);
+      expect(find.textContaining('Delivery is unconfirmed'), findsOneWidget);
+      expect(find.text('Reminder'), findsOneWidget);
+    });
+
+    testWidgets('regular schedule remains reschedule-only', (tester) async {
+      await open(tester, canary: false);
+      expect(now, findsNothing);
+      expect(engine.edits, isEmpty);
+    });
   });
 
   testWidgets('M30 scheduled messages retire with the login', (tester) async {

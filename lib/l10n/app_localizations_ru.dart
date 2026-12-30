@@ -7596,6 +7596,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Сообщения и подтверждения доставки в очереди на пересылку будут отменены. Позже можно снова разрешить пересылку для аккаунта.';
 
   @override
+  String get devicesMatrixIdHint =>
+      'Проверьте Matrix ID со связанного устройства. Подставится только идентификатор. Войдите в аккаунт на этом устройстве отдельно. На другом устройстве сеанс останется активным.';
+
+  @override
   String get telegramInviteLink => 'Ссылка-приглашение в Telegram';
 
   @override

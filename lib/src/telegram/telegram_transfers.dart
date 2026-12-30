@@ -6,10 +6,30 @@ final class _TelegramTransfers extends MapBase<int, TgFile> {
   final _active = <int, TgFile>{};
   final _idle = <int, TgFile>{};
   final _pending = <int, TgFile>{};
+  final _stopping = <int, Object>{};
   bool _overflow = false;
 
   Iterable<TgFile> get active => _active.values;
   bool busy(int id) => _pending.containsKey(id) || _active.containsKey(id);
+
+  bool stopping(int id) => _stopping.containsKey(id);
+
+  Object beginStop(TgFile file) {
+    if (file.id <= 0 ||
+        file.id > 0x7fffffff ||
+        !file.downloading ||
+        file.downloaded ||
+        stopping(file.id)) {
+      throw StateError('Telegram transfer unavailable.');
+    }
+    return _stopping[file.id] = Object();
+  }
+
+  bool finishStop(int id, Object request) {
+    if (!identical(_stopping[id], request)) return false;
+    _stopping.remove(id);
+    return true;
+  }
 
   TgFile begin(TgFile file) {
     if (busy(file.id) ||
@@ -58,6 +78,8 @@ final class _TelegramTransfers extends MapBase<int, TgFile> {
       }
       _active[key] = value;
     } else {
+      // A file can start again before the old stop request returns.
+      _stopping.remove(key);
       _active.remove(key);
       _idle[key] = value;
     }
@@ -69,10 +91,14 @@ final class _TelegramTransfers extends MapBase<int, TgFile> {
   @override
   Iterable<int> get keys => _active.keys.followedBy(_idle.keys);
   @override
-  TgFile? remove(Object? key) => _active.remove(key) ?? _idle.remove(key);
+  TgFile? remove(Object? key) {
+    _stopping.remove(key);
+    return _active.remove(key) ?? _idle.remove(key);
+  }
 
   @override
   void clear() {
+    _stopping.clear();
     _pending.clear();
     _active.clear();
     _idle.clear();

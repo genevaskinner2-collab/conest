@@ -66,7 +66,7 @@ final class _MailCopyRequest {
     required this.expiresAt,
     required this.binding,
     required this.recipient,
-    required this.current,
+    required this.window,
   });
   final _InboundAttachmentState? inbound;
   final _OutboundAttachmentState? outbound;
@@ -77,7 +77,8 @@ final class _MailCopyRequest {
   final int expiresAt;
   final String binding;
   final String recipient;
-  final bool Function() current;
+  final ProviderMailWindow? Function() window;
+  bool current() => window() != null;
   AttachmentDescriptor get file => inbound?.descriptor ?? outbound!.descriptor;
   String get message => inbound?.messageId ?? outbound!.messageId;
   SignedRetainedEmail? notice;
@@ -147,18 +148,41 @@ final class _PacedPersonalRead implements ObjectImap {
 
 extension RetainedPersonalEmail on MessengerController {
   static const _kind = TransportKind.deltaChat;
-  static const _lifetimeMs = 15 * 60 * 1000;
   static final _pending = Expando<Map<String, _MailCopyRequest>>();
   static final _review = Expando<RetainedEmailReview>();
   static final _attempted = Expando<bool>();
 
-  bool _mailFile(AttachmentDescriptor file) =>
-      file.protocolVersion == 2 &&
-      file.chunkHashes.isEmpty &&
-      file.chunkCount == 1 &&
-      file.chunkSize == MessengerController._attachmentChunkSize &&
-      file.sizeBytes > 0 &&
-      file.sizeBytes <= file.chunkSize;
+  /// Read live host facts only. Reuse an occupied slot for the exact
+  /// request, never for a replacement with the same transfer ID.
+  ProviderMailWindow? _mailWindow({
+    _InboundAttachmentState? inbound,
+    _OutboundAttachmentState? outbound,
+    _MailCopyRequest? copy,
+    int elapsedMs = 0,
+    int? remainingMs,
+  }) {
+    final file = inbound?.descriptor ?? outbound!.descriptor;
+    if (file.protocolVersion != 2 ||
+        file.chunkHashes.isNotEmpty ||
+        file.chunkCount != 1 ||
+        file.chunkSize != MessengerController._attachmentChunkSize) {
+      return null;
+    }
+    final pending = _pending[this];
+    final slot = pending?[file.id];
+    if (slot != null && !identical(slot, copy)) return null;
+    return ProviderCoordinator.mailWindow(
+      receiver: inbound != null,
+      requested: outbound != null || slot != null,
+      announced: copy?.notice != null,
+      active: copy?.reading == true || outbound?.retainedSubmission != null,
+      attempted: outbound != null && _attempted[outbound] == true,
+      plainBytes: file.sizeBytes,
+      otherRequests: (pending?.length ?? 0) - (slot == null ? 0 : 1),
+      elapsedMs: elapsedMs,
+      remainingMs: remainingMs,
+    );
+  }
 
   bool _mayRequestMail(_InboundAttachmentState state) =>
       state.awaitingAcceptance &&
@@ -169,8 +193,7 @@ extension RetainedPersonalEmail on MessengerController {
       !state.automaticAdmission &&
       state.debugTest == null &&
       state.retainedProvider == null &&
-      state.blobs == null &&
-      _mailFile(state.descriptor);
+      state.blobs == null;
 
   bool _maySendMail(_OutboundAttachmentState state) =>
       !state.paused &&
@@ -182,8 +205,7 @@ extension RetainedPersonalEmail on MessengerController {
       state.retainedTrial == null &&
       !_outboundDebugAttachmentTests.containsKey(state.descriptor.id) &&
       _isActiveOutbound(state.peerDeviceId, state.descriptor.id) &&
-      _attachmentRecipientCurrent(state.recipient) &&
-      _mailFile(state.descriptor);
+      _attachmentRecipientCurrent(state.recipient);
 
   bool _mailSelection(
     EmailCarrierChannel channel,
@@ -206,7 +228,7 @@ extension RetainedPersonalEmail on MessengerController {
     _InboundAttachmentState? inbound,
     _OutboundAttachmentState? outbound,
     required String token,
-    required int expiresAt,
+    int? expiresAt,
   }) {
     final me = identity;
     final channel = _retainedEmailAccount;
@@ -216,13 +238,24 @@ extension RetainedPersonalEmail on MessengerController {
     final peer = _contactByDeviceId(peerId);
     final row = _messageById(peerId, message);
     final start = _now().millisecondsSinceEpoch;
+    final admission = _mailWindow(
+      inbound: inbound,
+      outbound: outbound,
+      remainingMs: expiresAt == null ? null : expiresAt - start,
+    );
+    if (admission == null ||
+        admission.action !=
+            (inbound != null
+                ? ProviderMailAction.request
+                : ProviderMailAction.send)) {
+      return null;
+    }
+    final deadline = start + admission.remainingMs;
     if (me == null ||
         channel == null ||
         peer == null ||
         !_mailSelection(channel, peer, file.sizeBytes) ||
         !MailCopyMessage.validObject(token) ||
-        expiresAt <= start ||
-        expiresAt - start > _lifetimeMs ||
         row == null ||
         row.deleted ||
         row.untrusted ||
@@ -233,10 +266,7 @@ extension RetainedPersonalEmail on MessengerController {
         row.recipientDeviceId != (inbound != null ? me.deviceId : peerId) ||
         (inbound != null
             ? !_mayRequestMail(inbound) || row.state != DeliveryState.pending
-            : !_maySendMail(outbound!) ||
-                  outbound.retainedSubmission != null ||
-                  _attempted[outbound] == true ||
-                  !row.state.awaitsRecipientAck)) {
+            : !_maySendMail(outbound!) || !row.state.awaitsRecipientAck)) {
       return null;
     }
     final address = peer.carrierAddress(_kind);
@@ -254,12 +284,9 @@ extension RetainedPersonalEmail on MessengerController {
     final pause = inbound?.pauseTurn ?? outbound!.pauseTurn;
     final peerPause = outbound?.peerPauseTurn;
     late final _MailCopyRequest request;
-    bool current() {
+    bool authorized() {
       final live = _contactByDeviceId(peerId);
-      final now = _now().millisecondsSinceEpoch;
-      if (now < start ||
-          now >= expiresAt ||
-          !identical(profile, _contactApprovalGeneration) ||
+      if (!identical(profile, _contactApprovalGeneration) ||
           !identical(network, _blockNetwork) ||
           !identical(selection, channel.personalMailSelection) ||
           channel.localAddress != local ||
@@ -293,7 +320,7 @@ extension RetainedPersonalEmail on MessengerController {
       peer: peer,
       otherMailbox: other.mail,
       token: token,
-      expiresAt: expiresAt,
+      expiresAt: deadline,
       recipient: inbound != null ? me.deviceId : peerId,
       binding: _historyStamp([
         'retained-personal-mail-v1',
@@ -304,7 +331,17 @@ extension RetainedPersonalEmail on MessengerController {
         message,
         file.toJson(),
       ]),
-      current: current,
+      window: () {
+        if (!authorized()) return null;
+        final now = _now().millisecondsSinceEpoch;
+        return _mailWindow(
+          inbound: inbound,
+          outbound: outbound,
+          copy: request,
+          elapsedMs: now - start,
+          remainingMs: deadline - now,
+        );
+      },
     );
   }
 
@@ -358,21 +395,15 @@ extension RetainedPersonalEmail on MessengerController {
 
   bool _retainMailCopy(_MailCopyRequest copy) {
     final pending = _pending[this] ??= {};
-    if (pending.length >= 16 ||
-        pending.containsKey(copy.file.id) ||
-        !copy.current()) {
-      return false;
-    }
+    final window = copy.window();
+    if (window == null || pending.containsKey(copy.file.id)) return false;
     pending[copy.file.id] = copy;
-    copy.expiry = Timer(
-      Duration(milliseconds: copy.expiresAt - _now().millisecondsSinceEpoch),
-      () {
-        _forgetMailCopy(copy);
-        final review = _review[this];
-        if (identical(review?._copy, copy)) review?.cancel();
-        if (!_disposed) notifyListeners();
-      },
-    );
+    copy.expiry = Timer(Duration(milliseconds: window.remainingMs), () {
+      _forgetMailCopy(copy);
+      final review = _review[this];
+      if (identical(review?._copy, copy)) review?.cancel();
+      if (!_disposed) notifyListeners();
+    });
     return true;
   }
 
@@ -512,20 +543,16 @@ extension RetainedPersonalEmail on MessengerController {
     }
     final copy = _pending[this]?[id];
     if (copy != null) {
-      if (copy.reading || !copy.current()) return null;
-      final outbound = copy.outbound;
-      if (outbound != null) {
-        return outbound.retainedSubmission == null &&
-                _attempted[outbound] != true
-            ? RetainedEmailAction.send
-            : null;
-      }
-      return copy.notice == null ? null : RetainedEmailAction.download;
+      return switch (copy.window()?.action) {
+        ProviderMailAction.send => RetainedEmailAction.send,
+        ProviderMailAction.download => RetainedEmailAction.download,
+        _ => null,
+      };
     }
     final state = _inboundAttachments[id];
     if (state == null ||
         !_mayRequestMail(state) ||
-        (_pending[this]?.length ?? 0) >= 16) {
+        _mailWindow(inbound: state)?.action != ProviderMailAction.request) {
       return null;
     }
     final channel = _retainedEmailAccount;
@@ -548,7 +575,6 @@ extension RetainedPersonalEmail on MessengerController {
         ? _bindMailRequest(
             inbound: _inboundAttachments[id]!,
             token: MailCopyMessage.newObject(),
-            expiresAt: _now().millisecondsSinceEpoch + _lifetimeMs,
           )
         : _pending[this]?[id];
     if (copy == null) return null;
@@ -562,27 +588,27 @@ extension RetainedPersonalEmail on MessengerController {
             : identical(_pending[this]?[id], copy));
 
     Future<bool> submit() async {
-      final plan = ProviderCoordinator.plan(
+      if (copy.window() == null) return false;
+      final deadline = ProviderDeadline.start(
+        nowMs: () => _now().millisecondsSinceEpoch,
         sealedBytes: copy.file.sizeBytes + 16,
-        remainingMs: copy.expiresAt - _now().millisecondsSinceEpoch,
+        expiresAtMs: copy.expiresAt,
       );
-      if (plan == null) return false;
-      final timer = Timer(
-        Duration(milliseconds: plan.timeoutMs),
-        review.cancel,
-      );
+      if (deadline == null) return false;
+      bool authorized() => current() && deadline.current;
+      final timer = deadline.arm(review.cancel);
       try {
         switch (action) {
           case RetainedEmailAction.request:
             if (!_retainMailCopy(copy)) return false;
             review._withdraw = () => _forgetMailCopy(copy);
-            if (!await _signalPersonalCopy(copy, current)) return false;
+            if (!await _signalPersonalCopy(copy, authorized)) return false;
             review._withdraw = null;
             return true;
           case RetainedEmailAction.send:
-            return await _sendPersonalCopy(copy, review, current);
+            return await _sendPersonalCopy(copy, review, authorized);
           case RetainedEmailAction.download:
-            return await _acceptPersonalCopy(copy, review, current);
+            return await _acceptPersonalCopy(copy, review, authorized);
         }
       } finally {
         timer.cancel();
@@ -606,9 +632,7 @@ extension RetainedPersonalEmail on MessengerController {
     bool Function() current,
   ) async {
     final state = copy.outbound!;
-    if (!current() ||
-        state.retainedSubmission != null ||
-        _attempted[state] == true) {
+    if (!current() || copy.window()?.action != ProviderMailAction.send) {
       return false;
     }
     final turn = review._turn = _privateCarrierTurn(_kind, current);

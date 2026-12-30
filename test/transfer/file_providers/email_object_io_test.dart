@@ -852,6 +852,26 @@ void _submissionTests() {
 
   setUp(() => prepare(_object(membership: null)));
 
+  for (final shift in [-1, 60000]) {
+    test(
+      'a $shift ms clock change during encoding cannot reserve SMTP',
+      () async {
+        prepare(_object(membership: null, expiry: 120000));
+        final gate = mail.encodeGate = Completer<void>();
+        final pending = session().send(mail.piece);
+        try {
+          await mail.encoding.future.timeout(const Duration(seconds: 5));
+          now += shift;
+        } finally {
+          gate.complete();
+        }
+        expect(await pending, MailSubmission.skipped);
+        expect(mail.journal.committed, isEmpty);
+        expect(mail.journal.submissions, 0);
+      },
+    );
+  }
+
   test(
     'one handoff, no replay of acceptance or duplicate on restart',
     () async {

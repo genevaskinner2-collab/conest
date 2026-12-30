@@ -13,6 +13,7 @@ class _Engine extends FakeTdEngine {
   _Engine() : super(loggedIn: true) {
     addChat(2, 'Peer')['notification_settings'] = settings;
     addChat(3, 'Channel', type: 'channel');
+    addChat(4, 'Group', type: 'group')['notification_settings'] = settings;
   }
   final settings = <String, Object?>{
     '@type': 'chatNotificationSettings',
@@ -155,6 +156,29 @@ void main() {
       expect(shown.description, 'Announcements');
       expect(engine.edits, isEmpty);
     });
+
+    test(
+      'a different basic group cannot inherit reviewed notification changes',
+      () async {
+        final profile = TelegramProfile(
+          client,
+          client.bridgeLogin!,
+          chat: client.chats[4]!,
+        );
+        final shown = await profile.load();
+        expect(shown.muted, isFalse);
+        engine.chats[4]!['type'] = {
+          '@type': 'chatTypeBasicGroup',
+          'basic_group_id': 44,
+        };
+        await expectLater(
+          profile.mute(shown, TelegramMute.hour, stillCurrent: current),
+          throwsStateError,
+        );
+        expect(engine.edits, isEmpty);
+        await expectLater(profile.load(), throwsStateError);
+      },
+    );
 
     test(
       'own name preserves surname and bio edits reject changed text',

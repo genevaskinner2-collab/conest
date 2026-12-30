@@ -1,5 +1,41 @@
 use conest_core::mesh::{BindingDelta, BudgetSlot, BudgetUse, Mode, Permission};
 
+/// Two packed words carry a fixed-size authenticated route and the local
+/// transaction state. The route and permission masks are independent.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_private_path_v1(
+    flags: i64,
+    slots: i64,
+    elapsed_us: i64,
+    bytes: i64,
+) -> i64 {
+    use conest_core::mesh::{PathAction, PrivatePath};
+    let (0..=0x1ff_ffff, Ok(slots)) = (flags, u32::try_from(slots)) else {
+        return 0;
+    };
+    let path = PrivatePath {
+        members: slots as u16,
+        authorized: (slots >> 16) as u16,
+        phase: (flags & 3) as u8,
+        state: ((flags >> 2) & 3) as u8,
+        hops: ((flags >> 4) & 3) as u8,
+        carrier: ((flags >> 6) & 3) as u8,
+        local: ((flags >> 8) & 15) as u8,
+        sender: ((flags >> 12) & 15) as u8,
+        witnesses: ((flags >> 16) & 7) as u8,
+        retained: (flags >> 19) as u8,
+    };
+    match path.decide(elapsed_us, bytes) {
+        PathAction::Refuse => 0,
+        PathAction::Probe => 1,
+        PathAction::Answer => 2,
+        PathAction::Return => 3,
+        PathAction::Ready => 4,
+        PathAction::Carry => 5,
+        PathAction::Admit => 6,
+    }
+}
+
 /// A local handoff receives only occupancy counts and verified facts.
 /// Resource names and all connector handles remain inside the app.
 #[unsafe(no_mangle)]
@@ -572,6 +608,31 @@ pub unsafe extern "C" fn conest_mesh_bytes_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_path_abi_rejects_noncanonical_words_and_reuse() {
+        use super::conest_mesh_private_path_v1 as step;
+        const SLOTS: i64 = 0x0007_0210;
+        // A -> B -> C. At B, A asks, C answers, A spends.
+        const PROBE: i64 = 0x1_0120;
+        const REPLY: i64 = 0xb_2125;
+        const CARRY: i64 = 0xb_012a;
+        assert_eq!(step(PROBE, SLOTS, 0, 1), 1);
+        assert_eq!(step(REPLY, SLOTS, 0, 1), 3);
+        assert_eq!(step(CARRY, SLOTS, 0, 1), 5);
+        for flags in [
+            PROBE | (1 << 25),
+            -1,
+            PROBE | (32 << 19),
+            REPLY | 8,
+            CARRY | 4,
+        ] {
+            assert_eq!(step(flags, SLOTS, 0, 1), 0);
+        }
+        for slots in [SLOTS | (1 << 32), SLOTS | (1 << 12), SLOTS ^ (1 << 16), -1] {
+            assert_eq!(step(PROBE, slots, 0, 1), 0);
+        }
+    }
 
     #[test]
     fn radio_actions_reject_invalid_counts_and_uncertain_owners() {

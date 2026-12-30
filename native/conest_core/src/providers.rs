@@ -6,6 +6,190 @@ const MAX_SEALED_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_IN_FLIGHT: u64 = 8;
 const MAX_ATTEMPT_MS: u64 = 60_000;
 
+/// One verified provider object. Only Pending, Cancelled and Received are
+/// durable. A live read owns the slot before the host calls user policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ReadPhase {
+    Pending,
+    Reading,
+    Cancelled,
+    Received,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadEvent {
+    Claim,
+    Release,
+    Cancel,
+    Check,
+    Commit,
+    Receipt,
+}
+
+impl ReadPhase {
+    /// The host supplies the exact current account, recipient, membership,
+    /// grant and digest checks. A successful check alone cannot commit or
+    /// revive anything. Reads end at the earlier of plan() and offer expiry.
+    /// After commit the local receipt remains subject to offer expiry.
+    pub fn advance(
+        self,
+        event: ReadEvent,
+        observed_ms: u64,
+        now_ms: u64,
+        deadline_ms: u64,
+    ) -> Option<Self> {
+        use ReadEvent::*;
+        use ReadPhase::*;
+        let current = observed_ms <= now_ms && now_ms < deadline_ms;
+        match (self, event) {
+            (Pending, Claim) => Some(Reading),
+            (Reading, Release) => Some(Pending),
+            (Pending | Reading, Cancel) => Some(Cancelled),
+            (Reading, Check) if current => Some(Reading),
+            (Reading, Commit) if current => Some(Received),
+            (Received, Receipt) if current => Some(Received),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn read_slot_is_exclusive_and_cancellation_survives_late_work() {
+    use ReadEvent::*;
+    use ReadPhase::*;
+    let active = Pending.advance(Claim, 0, 0, 0).unwrap();
+    assert_eq!(active.advance(Claim, 0, 0, 0), None);
+    assert_eq!(active.advance(Receipt, 5, 6, 8), None);
+    assert_eq!(active.advance(Release, 0, 0, 0), Some(Pending));
+    for phase in [Pending, active] {
+        let denied = phase.advance(Cancel, 0, 0, 0).unwrap();
+        assert_eq!(denied, Cancelled);
+        for event in [Claim, Check, Release, Commit, Receipt, Cancel] {
+            assert_eq!(denied.advance(event, 1, 2, 3), None);
+        }
+    }
+}
+
+#[test]
+fn recheck_time_before_each_read_and_each_receipt() {
+    use ReadEvent::*;
+    use ReadPhase::*;
+    let bound = plan(3, 100_000, 1).unwrap().timeout_ms as u64;
+    assert_eq!(Reading.advance(Check, 0, 0, bound), Some(Reading));
+    let done = Reading.advance(Commit, 2, bound - 1, bound).unwrap();
+    assert_eq!(
+        done.advance(Receipt, bound, bound + 1, 100_000),
+        Some(Received)
+    );
+    for event in [Claim, Check, Release, Commit, Cancel] {
+        assert_eq!(done.advance(event, 1, 2, 3), None);
+    }
+    for (phase, event) in [(Reading, Check), (Reading, Commit), (done, Receipt)] {
+        for (observed, now) in [(5, 4), (0, bound), (0, u64::MAX)] {
+            assert_eq!(phase.advance(event, observed, now, bound), None);
+        }
+    }
+}
+
+/// One optional copy of an already authenticated direct file. The host
+/// owns the account, pairing, address and the durable Claim. This decision
+/// can admit a review, never a mailbox action on its own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum MailAction {
+    Wait,
+    Request,
+    Send,
+    Download,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MailCopy {
+    pub receiver: bool,
+    pub requested: bool,
+    pub announced: bool,
+    pub active: bool,
+    pub attempted: bool,
+}
+
+impl MailCopy {
+    /// Only a new recipient request starts the clock. Waiting, submitting
+    /// and reading must all fit inside the original request's lifetime.
+    /// A charged attempt can still finish, but cannot invite another send.
+    pub fn review(
+        self,
+        plain_bytes: u64,
+        other_requests: u64,
+        elapsed_ms: u64,
+        deadline_left_ms: Option<u64>,
+    ) -> Option<(MailAction, u32)> {
+        const LIFETIME_MS: u64 = 15 * 60 * 1000;
+        if !(1..=131_072).contains(&plain_bytes) || other_requests >= 16 {
+            return None;
+        }
+        let left = match deadline_left_ms {
+            Some(left) if left > 0 && elapsed_ms.saturating_add(left) <= LIFETIME_MS => left,
+            None if !self.requested && elapsed_ms == 0 => LIFETIME_MS,
+            _ => return None,
+        };
+        use MailAction::*;
+        let action = match (
+            self.receiver,
+            self.requested,
+            self.announced,
+            self.active,
+            self.attempted,
+        ) {
+            (true, false, false, false, false) => Request,
+            (true, true, false, false, false) => Wait,
+            (true, true, true, false, false) => Download,
+            (true, true, true, true, false) => Wait,
+            (false, true, false, false, false) => Send,
+            (false, true, false, _, _) => Wait,
+            _ => return None,
+        };
+        Some((action, left as u32))
+    }
+}
+
+#[test]
+fn mail_review_never_renews_a_request_or_reopens_a_handoff() {
+    use MailAction::*;
+    let mut copy = MailCopy {
+        receiver: true,
+        requested: false,
+        announced: false,
+        active: false,
+        attempted: false,
+    };
+    assert_eq!(copy.review(131_072, 15, 0, None), Some((Request, 900_000)));
+    assert_eq!(copy.review(1, 16, 0, None), None);
+    for size in [0, 131_073, u64::MAX] {
+        assert_eq!(copy.review(size, 0, 0, None), None);
+    }
+    copy.requested = true;
+    assert_eq!(copy.review(1, 0, 0, None), None);
+    assert_eq!(copy.review(1, 0, 899_999, Some(1)), Some((Wait, 1)));
+    for (elapsed, left) in [(0, 0), (0, 900_001), (1, 900_000), (u64::MAX, 1)] {
+        assert_eq!(copy.review(1, 0, elapsed, Some(left)), None);
+    }
+    copy.announced = true;
+    assert_eq!(copy.review(1, 0, 10, Some(5)), Some((Download, 5)));
+    copy.active = true;
+    assert_eq!(copy.review(1, 0, 10, Some(5)), Some((Wait, 5)));
+    copy.active = false;
+    copy.receiver = false;
+    assert_eq!(copy.review(1, 0, 10, Some(5)), None);
+    copy.announced = false;
+    assert_eq!(copy.review(1, 0, 10, Some(5)), Some((Send, 5)));
+    for (active, attempted) in [(true, false), (true, true), (false, true)] {
+        copy.active = active;
+        copy.attempted = attempted;
+        assert_eq!(copy.review(1, 0, 10, Some(5)), Some((Wait, 5)));
+    }
+}
+
 /// Renewal of a read window, separate from the health of its live leases.
 /// A server-wide pause prevents new reads through every alias. The timer
 /// is useful only if the grant can still be valid when the pause ends.
@@ -663,6 +847,28 @@ pub fn plan(sealed_bytes: u64, remaining_ms: u64, available_slots: u64) -> Optio
         pieces: pieces as u8,
         timeout_ms: remaining_ms.min(MAX_ATTEMPT_MS) as u32,
     })
+}
+
+/// One SMTP or XMPP command keeps the original plan through preparation,
+/// pacing, submission and acknowledgement. Zero retires this attempt.
+pub fn attempt_left(opened_ms: u64, observed_ms: u64, now_ms: u64, timeout_ms: u64) -> u32 {
+    if opened_ms > observed_ms || observed_ms > now_ms || timeout_ms > MAX_ATTEMPT_MS {
+        return 0;
+    }
+    timeout_ms.saturating_sub(now_ms - opened_ms) as u32
+}
+
+#[test]
+fn handoff_never_renews_a_plan_or_adds_to_the_absolute_clock() {
+    let budget = u64::from(plan(1, 200_000, 1).unwrap().timeout_ms);
+    assert_eq!(attempt_left(1000, 1000, 1000, budget), 60_000);
+    assert_eq!(attempt_left(1000, 60_998, 60_999, budget), 1);
+    assert_eq!(attempt_left(1000, 60_998, 61_000, budget), 0);
+    assert_eq!(attempt_left(1000, 2000, 1999, budget), 0);
+    assert_eq!(attempt_left(1000, 999, 1001, budget), 0);
+    assert_eq!(attempt_left(1000, 1000, 1001, budget + 1), 0);
+    assert_eq!(attempt_left(1000, 1000, u64::MAX, budget), 0);
+    assert_eq!(attempt_left(u64::MAX - 1, u64::MAX, u64::MAX, 2), 1);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

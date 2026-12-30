@@ -698,6 +698,27 @@ extension PrivateHolderChoices on MessengerController {
   }
 
   @visibleForTesting
+  bool get supportsPrivatePathsForTesting => MeshOwner.isPrivatePathNative;
+
+  @visibleForTesting
+  Future<void> probePrivatePathForTesting(
+    String terminal,
+    TransportKind kind,
+  ) => _probePrivatePath(terminal, kind);
+
+  @visibleForTesting
+  bool privatePathKnownForTesting(String device, TransportKind kind) {
+    final peer = _contactByDeviceId(device);
+    return peer != null && _privatePathKnown(peer, kind);
+  }
+
+  @visibleForTesting
+  Map<String, String> privatePathsForTesting() => {
+    for (final lease in _prunePrivatePaths(_now().toUtc()).routes.values)
+      if (lease.live()) lease.proof.members.join('/'): lease.state.name,
+  };
+
+  @visibleForTesting
   void clearOwnDeviceRoleForTesting(String deviceId) {
     final peer = ownDevices.singleWhere((c) => c.deviceId == deviceId);
     _replaceContactRecord(peer.copyWith(ownDevice: false));
@@ -1034,6 +1055,7 @@ extension PrivateHolderChoices on MessengerController {
         return false;
       }
       broker.holderWrites.remove(id);
+      _retirePrivatePaths(id);
       if (conestActive &&
           live.canSendOutbound &&
           !isOwnDeviceUnconfirmed(live)) {
@@ -1041,6 +1063,7 @@ extension PrivateHolderChoices on MessengerController {
           _sendReciprocalContactExchange(
             live,
             recipientKnowsIdentity: true,
+            requestPeerCapabilities: _privatePathOffer(live) != null,
           ).then<void>((_) {}).catchError((Object _) {}),
         );
       }
@@ -1060,6 +1083,13 @@ typedef PrivateHolderAccount = ({
 });
 typedef PrivateHolderCommit = Future<bool> Function();
 
+/// One optional form suggestion. The authenticated sibling address already
+/// contains this ID. No server, provider session or password is exported.
+typedef PrivateMatrixLoginHint = ({
+  String userId,
+  String? Function({required bool consent}) confirm,
+});
+
 /// A point-in-time view for Settings. It contains display names and local
 /// actions only. The controller retains all checks and account ownership.
 final class PrivateHolderEditor {
@@ -1071,6 +1101,7 @@ final class PrivateHolderEditor {
     required this.current,
     required this.prepare,
     required this.withdraw,
+    this.matrixLogin,
   });
 
   final String deviceName;
@@ -1080,18 +1111,97 @@ final class PrivateHolderEditor {
   final bool Function() current;
   final PrivateHolderCommit? Function(TransportKind, PrivateHolderMode) prepare;
   final PrivateHolderCommit withdraw;
+  final PrivateMatrixLoginHint? matrixLogin;
 }
 
 extension PrivateHolderPreferences on MessengerController {
+  static final _matrixDisplayId = RegExp(
+    r'^@[a-zA-Z0-9._+=/-]+:[a-zA-Z0-9.-]+(:[0-9]{1,5})?$',
+  );
+
   // Never fall back to raw provider configuration, a status message,
   // transport secret or URL when a display address is unavailable.
   String? _holderAccountName(TransportKind kind) {
     final name = _snapshot._carrierOwner(kind);
     if (name == null || name.length > 255) return null;
     final valid = kind == TransportKind.matrix
-        ? RegExp(r'^@[a-zA-Z0-9._+=/-]+:[a-zA-Z0-9.-]+(:[0-9]{1,5})?$')
+        ? _matrixDisplayId
         : RegExp(r'^[a-zA-Z0-9._+=-]+@[a-zA-Z0-9.-]+$');
     return valid.hasMatch(name) ? name : null;
+  }
+
+  /// Never fill a form over a saved login, a pending provider request or
+  /// a separate personal account. A refused first login can be tried again.
+  bool get canPrefillMatrixId {
+    final client = _matrixClient;
+    return !_historyInactive &&
+        _contactApprovalOwner != null &&
+        _matrixBindingCurrent(_matrixTransport) &&
+        _matrixAllowed &&
+        _snapshot.matrixSession == null &&
+        _matrixTransport?.session == null &&
+        _matrixInteractiveChange == null &&
+        client?.personalMatrixAccount != true &&
+        client?.switchingAccount != true &&
+        client?.hasInactiveAccounts != true &&
+        client?.userId == null &&
+        client?.primaryUserId == null &&
+        (client == null || client.state == MatrixClientState.signedOut);
+  }
+
+  /// This action only prefills an empty device's normal sign-in form.
+  PrivateMatrixLoginHint? _matrixLoginHint(
+    ContactRecord peer,
+    ContactRecord? Function() linked,
+  ) {
+    final me = identity;
+    final advertised = MatrixAddress.decode(peer.matrixAddress);
+    final published = peer.matrixAddressAt;
+    if (me == null ||
+        advertised == null ||
+        published == null ||
+        !_matrixDisplayId.hasMatch(advertised.userId) ||
+        advertised.deviceId == _matrixDeviceIdFor(me)) {
+      return null;
+    }
+    final account = matrixAccountGuard();
+    final client = _matrixClient;
+    final changed = _matrixAccountChange;
+    final permitted = _forwardPermission(peer);
+    if (permitted == null) return null;
+    final started = _now();
+    bool current() {
+      final elapsed = _now().difference(started);
+      final settings = identity?.connectivity;
+      if (elapsed.isNegative ||
+          elapsed >= const Duration(minutes: 2) ||
+          !account() ||
+          !permitted() ||
+          settings == null ||
+          !canPrefillMatrixId ||
+          !identical(changed, _matrixAccountChange) ||
+          !identical(client, _matrixClient)) {
+        return false;
+      }
+      final live = linked();
+      return live != null &&
+          live.matrixAddress == peer.matrixAddress &&
+          live.matrixAddressAt == published &&
+          live.trustedAt == peer.trustedAt &&
+          live.routing.effectivePolicy(TransportKind.matrix, settings) !=
+              TransportPolicy.disabled;
+    }
+
+    if (!current()) return null;
+    var used = false;
+    return (
+      userId: advertised.userId,
+      confirm: ({required bool consent}) {
+        if (used) return null;
+        used = true;
+        return consent && current() ? advertised.userId : null;
+      },
+    );
   }
 
   bool _holderAccountReady(ContactRecord peer, TransportKind kind) {
@@ -1229,6 +1339,7 @@ extension PrivateHolderPreferences on MessengerController {
           .trim(),
       accounts: List.unmodifiable(options),
       sharing: !choice.denied,
+      matrixLogin: _matrixLoginHint(peer, linked),
       changes: this,
       current: current,
       prepare: (kind, mode) {

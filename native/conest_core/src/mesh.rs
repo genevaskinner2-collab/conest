@@ -3,6 +3,98 @@
 
 pub const CAPACITY: u8 = 16;
 
+/// One private route between explicitly consenting account devices.
+/// The middle devices challenge the terminal independently before any
+/// sealed request travels. No network identifiers enter this policy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathAction {
+    Refuse,
+    Probe,
+    Answer,
+    Return,
+    Ready,
+    Carry,
+    Admit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PrivatePath {
+    /// Nibbles in origin to terminal order in the current signed list.
+    pub members: u16,
+    /// Local authority for this exact instance, independently of the wire.
+    pub authorized: u16,
+    pub local: u8,
+    pub sender: u8,
+    pub hops: u8,
+    pub carrier: u8,
+    pub phase: u8,
+    pub state: u8,
+    pub witnesses: u8,
+    pub retained: u8,
+}
+
+impl PrivatePath {
+    pub fn decide(self, elapsed_us: i64, size: i64) -> PathAction {
+        use PathAction::*;
+        // A direct holder continues to use the original one-hop request.
+        if !(2..=3).contains(&self.hops)
+            || self.carrier >= 3
+            || !(0..120_000_000).contains(&elapsed_us)
+            || !(1..=if self.phase == 2 { 96 * 1024 } else { 4096 }).contains(&size)
+            || self.retained > 32
+            || (self.state == 0 && self.retained == 32)
+            || (self.state != 0 && self.retained == 0)
+        {
+            return Refuse;
+        }
+        let mut path = self.members;
+        let mut seen = 0u16;
+        let mut local = None;
+        for i in 0..=self.hops {
+            let slot = (path & 15) as u8;
+            let bit = 1u16 << slot;
+            if seen & bit != 0 || self.authorized & bit == 0 {
+                return Refuse;
+            }
+            if slot == self.local {
+                local = Some(i);
+            }
+            seen |= bit;
+            path >>= 4;
+        }
+        let Some(at) = local else { return Refuse };
+        if path != 0 || self.phase != self.state {
+            return Refuse;
+        }
+        // Only the origin can inject a new probe or spend its own answer.
+        // Each reply has to travel back over the same adjacent devices.
+        let previous = match self.phase {
+            0 | 2 => at.saturating_sub(1),
+            1 if at < self.hops => at + 1,
+            _ => return Refuse,
+        };
+        let expected = if self.phase == 0 {
+            at.max(1)
+        } else {
+            self.hops + 1
+        };
+        if self.witnesses != expected
+            || (self.members >> (4 * previous)) & 15 != u16::from(self.sender)
+        {
+            return Refuse;
+        }
+        match self.phase {
+            0 if at == self.hops => Answer,
+            0 => Probe,
+            1 if at == 0 => Ready,
+            1 => Return,
+            2 if at == self.hops => Admit,
+            2 => Carry,
+            _ => Refuse,
+        }
+    }
+}
+
 /// One local physical resource, regardless of which protocol opens it.
 /// A pending open counts as held until its connector and close complete.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -813,6 +905,94 @@ impl FrameWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_path_asks_each_device_and_consumes_one_reverse_answer() {
+        use PathAction::*;
+        for hops in [2u8, 3] {
+            for position in 0..=hops {
+                let path = PrivatePath {
+                    members: if hops == 2 { 0x210 } else { 0x3210 },
+                    authorized: 0b1111,
+                    local: position,
+                    sender: position.saturating_sub(1),
+                    hops,
+                    carrier: 0,
+                    phase: 0,
+                    state: 0,
+                    witnesses: position.max(1),
+                    retained: 0,
+                };
+                assert_eq!(
+                    path.decide(0, 4096),
+                    if position == hops { Answer } else { Probe }
+                );
+                let reply = PrivatePath {
+                    sender: position + 1,
+                    witnesses: hops + 1,
+                    phase: 1,
+                    state: 1,
+                    retained: 32,
+                    ..path
+                };
+                assert_eq!(
+                    reply.decide(119_999_999, 4096),
+                    if position == hops {
+                        Refuse
+                    } else if position == 0 {
+                        Ready
+                    } else {
+                        Return
+                    }
+                );
+                let carry = PrivatePath {
+                    phase: 2,
+                    state: 2,
+                    sender: path.sender,
+                    ..reply
+                };
+                assert_eq!(
+                    carry.decide(10, 96 * 1024),
+                    if position == hops { Admit } else { Carry }
+                );
+                for step in [path, reply, carry] {
+                    for missing in 0..=hops {
+                        assert_eq!(
+                            PrivatePath {
+                                authorized: 15 ^ (1 << missing),
+                                ..step
+                            }
+                            .decide(0, 1),
+                            Refuse
+                        );
+                    }
+                    for bad in [
+                        PrivatePath {
+                            members: step.members & !0xf0,
+                            ..step
+                        },
+                        PrivatePath { sender: 15, ..step },
+                        PrivatePath { local: 15, ..step },
+                        PrivatePath { carrier: 3, ..step },
+                        PrivatePath { state: 3, ..step },
+                        PrivatePath {
+                            witnesses: 0,
+                            ..step
+                        },
+                        PrivatePath {
+                            retained: 33,
+                            ..step
+                        },
+                    ] {
+                        assert_eq!(bad.decide(0, 1), Refuse);
+                    }
+                    for (age, size) in [(-1, 1), (120_000_000, 1), (0, 0), (0, 96 * 1024 + 1)] {
+                        assert_eq!(step.decide(age, size), Refuse);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn radio_handoff_needs_the_current_owner_and_a_confirmed_close() {

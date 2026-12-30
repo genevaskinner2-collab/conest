@@ -55,7 +55,17 @@ class WindowsStrictTest(unittest.TestCase):
             if bad_script:
                 (root / "windows_strict.ps1").write_bytes(b"changed")
             helper = root / "adapter"
-            helper.write_text('#!/bin/bash\nprintf "%s\\n" "$APPROVAL"\n')
+            helper.write_text(r"""#!/bin/bash
+case "$*" in
+  preflight) printf '%s\n' "$APPROVAL" ;;
+  "verify-windows lab-windows")
+    echo verified >>trace
+    echo UNTRUSTED-ENDPOINT
+    echo UNTRUSTED-ENDPOINT >&2
+    exit "${ATTEST_STATUS:-0}" ;;
+  *) exit 92 ;;
+esac
+""")
             helper.chmod(0o700)
             env = dict(PATH=os.environ["PATH"], CONEST_LAB_ACCOUNT_HELPER=str(helper),
                        CONEST_LAB_GATE="1", CONEST_WINDOWS_TRIAL_PIN=PIN, APPROVAL=PIN)
@@ -66,6 +76,53 @@ class WindowsStrictTest(unittest.TestCase):
             self.assertNotIn(PIN, result.stdout + result.stderr)
             trace = root / "trace"
             return result.returncode, trace.read_text().splitlines() if trace.exists() else []
+
+    def test_routine_requires_explicit_gate_and_run_id(self):
+        for env in (dict(CONEST_LAB_WINDOWS_ROUTINE="other"),
+                    dict(CONEST_LAB_WINDOWS_ROUTINE="1"),
+                    dict(CONEST_LAB_WINDOWS_ROUTINE="1", CONEST_LAB_RUN_ID="other"),
+                    dict(CONEST_LAB_WINDOWS_ROUTINE="1", CONEST_LAB_RUN_ID="20261230T010203Z-321-0",
+                         CONEST_LAB_GATE="0")):
+            with self.subTest(fields=tuple(env)):
+                status, calls = self.exercise(env)
+                self.assertNotEqual(status, 0)
+                self.assertFalse(calls)
+
+    def test_routine_matches_the_live_task_after_the_invite(self):
+        script = function("start_windows") + r"""
+RUN=burst POWER=balanced LINGER=1 DEADLINE=60 IDLE=0 WAIT=0 contacts_each=2 relay_arg=()
+win() {
+  if [[ "$1" == type* ]]; then
+    echo read >>trace
+    case "$INVITE" in
+      unreadable) return 1 ;;
+      empty) return 0 ;;
+      oversized) printf '%016385d' 1 ;;
+      *) echo invite ;;
+    esac
+  fi
+}
+carrier_args() { echo --debug-existing-accounts-only; }
+start_strict_windows() { echo launch >>trace; }
+wait_for() { echo ready >>trace; [[ "$INVITE" != missing ]]; }
+start_windows ""
+echo paired >>trace
+"""
+        for mode, invite, code, tail in (
+            ("0", "valid", "0", ["launch", "ready", "read", "paired"]),
+            ("1", "valid", "0", ["launch", "ready", "read", "verified", "paired"]),
+            ("1", "valid", "1", ["launch", "ready", "read", "verified"]),
+            ("1", "missing", "0", ["launch", "ready"]),
+            ("1", "empty", "0", ["launch", "ready", "read"]),
+            ("1", "unreadable", "0", ["launch", "ready", "read"]),
+            ("1", "oversized", "0", ["launch", "ready", "read"]),
+        ):
+            with self.subTest(mode=mode, invite=invite, exit=code):
+                fields = dict(CONEST_LAB_WINDOWS_ROUTINE=mode, CONEST_LAB_RUN_ID="20261230T010203Z-321-0",
+                              INVITE=invite, ATTEST_STATUS=code)
+                status, calls = self.exercise(fields, script)
+                self.assertEqual(status == 0, "paired" in tail)
+                self.assertEqual(calls[1:], tail)
 
     def test_denies_invalid_endpoint_or_gate_approval_before_ssh(self):
         for bad in [{"CONEST_WINDOWS_TRIAL_PIN": ""}, {"APPROVAL": ""},

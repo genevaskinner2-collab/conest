@@ -12110,6 +12110,12 @@ abstract class AppLocalizations {
   /// **'This cancels queued forwards and return receipts. You can allow an account again later.'**
   String get devicesForwardStopHint;
 
+  /// Review before using the Matrix ID already shared by a linked device in the sign-in form.
+  ///
+  /// In en, this message translates to:
+  /// **'Check the Matrix ID from your linked device. Only the ID will be filled in. Sign in separately on this device. Your other device stays signed in.'**
+  String get devicesMatrixIdHint;
+
   /// Invitation review in the Telegram chat picker. Telegram invite link
   ///
   /// In en, this message translates to:

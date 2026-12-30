@@ -8,21 +8,21 @@ class _AlbumVault extends _MemoryVaultStore {
 }
 
 void _registerConversationCacheControllerTests() {
-  for (final scenario in [
-    'caption',
-    'empty',
-    'group twin',
-    'duplicate ID',
-    'duplicate empty',
-    'settled',
-    'reused file ID',
-    'replacement',
-    'wrong author',
-  ]) {
+  void restored(String scenario, String action) {
+    final remote = action == 'wire';
+    final restart = action == 'restart';
+    final panel = action.startsWith('panel');
+    final outgoing = action == 'outgoing panel' || action == 'outgoing resume';
     test(
-      'a restored file cancellation preserves $scenario ownership',
+      remote
+          ? 'a restored file cancellation preserves $scenario ownership'
+          : outgoing
+          ? 'a restored outgoing transfer ${action.split(' ').last} preserves $scenario ownership'
+          : restart || panel
+          ? 'a restored partial transfer $action preserves $scenario ownership'
+          : 'a restored manual file action $action preserves $scenario ownership',
       () async {
-        final vault = _MemoryVaultStore();
+        final vault = _FailingVaultStore();
         final relay = _FakeRelayClient();
         final first = await _createController(
           relayClient: relay,
@@ -65,13 +65,22 @@ void _registerConversationCacheControllerTests() {
           'group twin',
           'duplicate ID',
         ].contains(scenario);
+        final sending = outgoing && scenario != 'incoming twin';
         final primary = ChatMessage(
           id: parent,
           conversationId: conversation,
-          senderDeviceId: scenario == 'wrong author' ? 'different-author' : id,
-          recipientDeviceId: me,
+          senderDeviceId: scenario == 'wrong author'
+              ? 'different-author'
+              : sending
+              ? me
+              : id,
+          recipientDeviceId: scenario == 'wrong recipient'
+              ? 'another-device'
+              : sending
+              ? id
+              : me,
           body: captioned ? 'the caption' : '',
-          outbound: false,
+          outbound: sending,
           state: scenario == 'settled'
               ? DeliveryState.delivered
               : DeliveryState.pending,
@@ -84,6 +93,47 @@ void _registerConversationCacheControllerTests() {
           albumId: tag,
         );
         final twin = primary.copyWith(body: 'other', attachment: other);
+        final root = _tempDirRemovedAfterTest('conest_manual_offer_');
+        final foreign = scenario == 'foreign partial';
+        final corrupt = scenario == 'wrong length';
+        final paused = scenario == 'paused';
+        final waiting = scenario == 'failed acceptance';
+        final relative = p.join(
+          'partial',
+          '${attachmentStorageKey(foreign ? other.id : offered.id)}.part',
+        );
+        final partial = File(p.join(root.path, relative));
+        final original = scenario == 'original source';
+        final spool = p.join(
+          'spool',
+          '${attachmentStorageKey(scenario == 'foreign spool' ? other.id : offered.id)}.bin',
+        );
+        final source = File(
+          p.join(root.path, original ? 'selected.bin' : spool),
+        );
+        var offers = 0;
+        if (outgoing) {
+          await source.parent.create(recursive: true);
+          await source.writeAsBytes([1, 2, 3], flush: true);
+          relay.shouldFailStore = (_, _, _, _, envelope) {
+            if (envelope.kind != 'attachment_offer') return false;
+            offers++;
+            return true;
+          };
+        }
+        var requests = 0;
+        if (restart) {
+          await partial.parent.create(recursive: true);
+          await partial.writeAsBytes(
+            foreign || corrupt ? [9, 8, 7, 6] : [1, 2, 3],
+            flush: true,
+          );
+          relay.shouldFailStore = (_, _, _, _, envelope) {
+            if (envelope.kind != 'attachment_chunk_request') return false;
+            requests++;
+            return true;
+          };
+        }
         vault._snapshot = vault._snapshot.copyWith(
           conversations: [
             if (scenario == 'group twin')
@@ -105,37 +155,281 @@ void _registerConversationCacheControllerTests() {
               id: offered.id,
               attachment: offered,
               peerDeviceIds: [id],
-              state: TransferState.pending,
+              state: action == 'outgoing panel'
+                  ? TransferState.paused
+                  : outgoing
+                  ? TransferState.queued
+                  : waiting
+                  ? TransferState.waitingForStorage
+                  : paused
+                  ? TransferState.paused
+                  : restart
+                  ? TransferState.transferring
+                  : TransferState.pending,
+              relativePath: restart
+                  ? relative
+                  : outgoing && !original
+                  ? spool
+                  : '',
               completedChunks: const [],
               createdAt: at,
               updatedAt: at,
-              direction: TransferDirection.inbound,
+              direction: outgoing
+                  ? TransferDirection.outbound
+                  : TransferDirection.inbound,
               messageId: parent,
-              sourceKind: TransferSourceKind.partialFile,
+              sourceKind: original
+                  ? TransferSourceKind.originalPath
+                  : outgoing
+                  ? TransferSourceKind.privateSpool
+                  : TransferSourceKind.partialFile,
+              sourcePath: original ? source.path : null,
+              recipientBinding: scenario == 'expired recipient'
+                  ? 'device:expired'
+                  : null,
+              chatDeviceId: scenario == 'stale own device' ? id : null,
             ),
           ],
         );
+        var allocations = 0;
+        var hold = false;
+        const room = StorageCapacity(freeBytes: 800000, totalBytes: 1000000);
+        final started = Completer<void>();
+        final resume = Completer<StorageCapacity>();
         final receiver = await _createController(
           relayClient: relay,
           displayName: 'Receiver',
           vaultStore: vault,
           createIdentity: false,
+          attachmentRootProvider: () async => root,
+          storageCapacityProvider: (_) async {
+            allocations++;
+            if (!hold) return room;
+            hold = false;
+            started.complete();
+            return resume.future;
+          },
         );
         addTearDown(receiver.dispose);
+        final single = ['caption', 'empty', 'group twin'].contains(scenario);
+        if (outgoing) {
+          final allowed = single || original;
+          final expired = scenario == 'expired recipient';
+          if (action == 'outgoing resume') {
+            await receiver.retryUnacknowledgedMessagesNow();
+            if (allowed) {
+              await _waitForIroh(
+                () => offers > 0,
+                reason: 'The exact outgoing file must be offered again.',
+              );
+            } else {
+              expect(offers, 0);
+            }
+            expect(receiver.attachmentAvailableLocally(offered.id), allowed);
+          } else {
+            await receiver.cancelAttachmentById(offered.id);
+          }
+          await receiver.saveForUpdate();
+          final chats = vault._snapshot.conversations;
+          final direct = chats.singleWhere(
+            (c) => c.kind == ConversationKind.direct && c.peerDeviceId == id,
+          );
+          if (scenario == 'group twin') {
+            final group = chats.singleWhere(
+              (c) => c.kind == ConversationKind.group && c.id == id,
+            );
+            expect(group.messages.single.state, twin.state);
+          }
+          if (scenario.startsWith('duplicate')) {
+            expect(direct.messages.last.state, twin.state);
+          }
+          final row = direct.messages.first;
+          expect(
+            row.attachment?.fileHashBase64,
+            primary.attachment!.fileHashBase64,
+          );
+          if (!allowed || action == 'outgoing panel') {
+            expect(
+              row.state,
+              allowed || expired
+                  ? DeliveryState.canceled
+                  : scenario == 'wrong author'
+                  ? DeliveryState.failed
+                  : primary.state,
+            );
+          }
+          if (expired || (!original && allowed && action == 'outgoing panel')) {
+            expect(await source.exists(), isFalse);
+          } else {
+            expect(await source.readAsBytes(), [1, 2, 3]);
+          }
+          if (!allowed) expect(offers, 0);
+          return;
+        }
+        if (restart) {
+          expect(
+            receiver.attachmentAwaitingAcceptance(offered.id),
+            !single && !paused,
+          );
+          if (single) {
+            await _waitForIroh(
+              () => requests > 0,
+              reason: 'The exact journal must resume.',
+            );
+          } else {
+            await receiver.retryUnacknowledgedMessagesNow();
+            await receiver.flushPendingChanges();
+            expect(requests, 0);
+          }
+          if (corrupt) {
+            expect(await partial.exists(), isFalse);
+          } else {
+            expect(
+              await partial.readAsBytes(),
+              foreign ? [9, 8, 7, 6] : [1, 2, 3],
+            );
+          }
+          if (waiting) {
+            final before = allocations;
+            await receiver.acceptIncomingAttachment(offered.id);
+            expect(receiver.attachmentAwaitingAcceptance(offered.id), isFalse);
+            expect(allocations, before);
+            expect(await partial.readAsBytes(), [1, 2, 3]);
+          }
+          await receiver.saveForUpdate();
+          final saved = vault._snapshot.transferSessions.singleWhere(
+            (s) => s.id == offered.id,
+          );
+          expect(saved.relativePath, foreign || corrupt ? '' : relative);
+          return;
+        }
         expect(receiver.attachmentAwaitingAcceptance(offered.id), isTrue);
-        final cancel = await crypto.encryptPayloadEnvelope(
-          kind: 'attachment_cancel',
-          messageId: 'cancel-on-restore',
-          conversationId: conversation,
-          senderDeviceId: id,
-          senderAccountId: peer.accountId,
-          recipientDeviceId: me,
-          contact: sender.contacts.single,
-          plaintext: jsonEncode({'attachmentId': offered.id}),
-        );
-        await receiver.processEnvelopesForTesting([
-          cancel,
-        ], failOnProcessingError: true);
+        if (panel) {
+          if (action == 'panel failed save') {
+            vault.failNextSave = true;
+            await expectLater(
+              receiver.cancelTransfer(offered.id),
+              throwsA(isA<FileSystemException>()),
+            );
+            await receiver.flushPendingChanges();
+          } else {
+            await receiver.cancelTransfer(offered.id);
+            await receiver.saveForUpdate();
+          }
+          final chats = vault._snapshot.conversations;
+          final direct = chats.singleWhere(
+            (c) => c.kind == ConversationKind.direct && c.peerDeviceId == id,
+          );
+          if (scenario == 'group twin') {
+            final group = chats.singleWhere(
+              (c) => c.kind == ConversationKind.group && c.id == id,
+            );
+            expect(group.messages.single.state, twin.state);
+          }
+          final duplicate = scenario.startsWith('duplicate');
+          if (duplicate) expect(direct.messages.last.state, twin.state);
+          expect(
+            direct.messages.first.attachment?.fileHashBase64,
+            primary.attachment!.fileHashBase64,
+          );
+          expect(
+            direct.messages.first.state,
+            single || duplicate ? DeliveryState.canceled : primary.state,
+          );
+          final retired = vault._snapshot.transferSessions.singleWhere(
+            (s) => s.id == offered.id,
+          );
+          expect(retired.state, TransferState.canceled);
+          return;
+        }
+        if (action == 'retry failed save') {
+          final before = allocations;
+          vault.failNextSave = true;
+          await receiver.acceptIncomingAttachment(offered.id);
+          expect(vault.failNextSave, isFalse);
+          expect(receiver.attachmentAwaitingAcceptance(offered.id), isTrue);
+          expect(receiver.attachmentAcceptanceInProgress(offered.id), isFalse);
+          final partial = root
+              .listSync(recursive: true)
+              .whereType<File>()
+              .singleWhere((f) => f.path.endsWith('.part'));
+          await partial.writeAsBytes([1, 2, 3], flush: true);
+          await receiver.acceptIncomingAttachment(offered.id);
+          expect(receiver.attachmentAwaitingAcceptance(offered.id), isFalse);
+          expect(allocations - before, 1);
+          expect(await partial.readAsBytes(), [1, 2, 3]);
+          await receiver.saveForUpdate();
+          final resumed = vault._snapshot.transferSessions.singleWhere(
+            (s) => s.id == offered.id,
+          );
+          expect(resumed.relativePath, isNotEmpty);
+          expect(resumed.state, isNot(TransferState.waitingForStorage));
+          expect(resumed.lastError, isNull);
+          return;
+        }
+        if (action == 'accept') {
+          final before = allocations;
+          await receiver.acceptIncomingAttachment(offered.id);
+          expect(allocations - before, single ? 1 : 0);
+          expect(receiver.attachmentAwaitingAcceptance(offered.id), !single);
+          expect(receiver.attachmentAcceptanceInProgress(offered.id), isFalse);
+          await receiver.saveForUpdate();
+          final saved = vault._snapshot.transferSessions.singleWhere(
+            (s) => s.id == offered.id,
+          );
+          expect(saved.relativePath.isNotEmpty, single);
+          return;
+        }
+        if (action.startsWith('interrupt')) {
+          hold = true;
+          final pending = receiver.acceptIncomingAttachment(offered.id);
+          try {
+            await started.future.timeout(const Duration(seconds: 5));
+            expect(receiver.attachmentAcceptanceInProgress(offered.id), isTrue);
+            if (action == 'interrupt by decline') {
+              await receiver.rejectIncomingAttachment(offered.id);
+            } else {
+              await receiver.removeContact(id, notifyPeer: false);
+            }
+          } finally {
+            resume.complete(room);
+            await pending;
+          }
+          expect(receiver.attachmentAcceptanceInProgress(offered.id), isFalse);
+          expect(
+            root
+                .listSync(recursive: true)
+                .whereType<File>()
+                .where((f) => f.path.endsWith('.part')),
+            isEmpty,
+          );
+          await receiver.saveForUpdate();
+          expect(
+            vault._snapshot.transferSessions.where(
+              (s) => s.id == offered.id && s.relativePath.isNotEmpty,
+            ),
+            isEmpty,
+          );
+          return;
+        }
+        if (remote) {
+          final cancel = await crypto.encryptPayloadEnvelope(
+            kind: 'attachment_cancel',
+            messageId: 'cancel-on-restore',
+            conversationId: conversation,
+            senderDeviceId: id,
+            senderAccountId: peer.accountId,
+            recipientDeviceId: me,
+            contact: sender.contacts.single,
+            plaintext: jsonEncode({'attachmentId': offered.id}),
+          );
+          await receiver.processEnvelopesForTesting([
+            cancel,
+          ], failOnProcessingError: true);
+        } else {
+          await receiver.rejectIncomingAttachment(offered.id);
+          expect(receiver.attachmentAwaitingAcceptance(offered.id), isFalse);
+        }
         await receiver.saveForUpdate();
         expect(
           vault._snapshot.transferSessions.where((s) => s.id == offered.id),
@@ -160,7 +454,11 @@ void _registerConversationCacheControllerTests() {
             other.id,
           );
         }
-        if (scenario == 'empty') {
+        if (!remote && single) {
+          expect(direct.messages, isEmpty);
+        } else if (!remote && scenario.startsWith('duplicate')) {
+          expect(direct.messages.single.body, 'other');
+        } else if (scenario == 'empty') {
           expect(direct.messages, isEmpty);
         } else if (scenario == 'duplicate empty') {
           expect(direct.messages.single.body, 'other');
@@ -180,6 +478,52 @@ void _registerConversationCacheControllerTests() {
         }
       },
     );
+  }
+
+  for (final scenario in [
+    'caption',
+    'empty',
+    'group twin',
+    'duplicate ID',
+    'duplicate empty',
+    'settled',
+    'reused file ID',
+    'replacement',
+    'wrong author',
+    'stale own device',
+  ]) {
+    if (scenario != 'stale own device') restored(scenario, 'wire');
+    restored(scenario, 'accept');
+    restored(scenario, 'reject');
+    restored(scenario, 'panel');
+    restored(scenario, 'restart');
+  }
+  restored('foreign partial', 'restart');
+  restored('wrong length', 'restart');
+  restored('paused', 'restart');
+  restored('failed acceptance', 'restart');
+  restored('wrong author', 'panel failed save');
+  restored('caption', 'interrupt by decline');
+  restored('caption', 'interrupt by contact removal');
+  restored('caption', 'retry failed save');
+  for (final scenario in [
+    'caption',
+    'empty',
+    'group twin',
+    'duplicate ID',
+    'duplicate empty',
+    'settled',
+    'reused file ID',
+    'replacement',
+    'incoming twin',
+    'foreign spool',
+    'wrong recipient',
+    'wrong author',
+    'original source',
+    'expired recipient',
+  ]) {
+    restored(scenario, 'outgoing panel');
+    restored(scenario, 'outgoing resume');
   }
 
   test('saved album validates the displayed run before any deletion', () async {

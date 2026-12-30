@@ -97,6 +97,20 @@ enum SessionCarrier { xmpp, matrix, email }
 
 enum RadioAction { refuse, open, wait, release, handoff, quarantine }
 
+enum PrivatePathAction {
+  refuse,
+  probe,
+  answer,
+  relayAnswer,
+  ready,
+  carry,
+  admit,
+}
+
+enum PrivatePathPhase { probe, answer, carry }
+
+enum PrivatePathState { absent, waiting, ready, spent }
+
 enum ForwardSide { destination, request, reply }
 
 /// Per-network account slots are opaque LRU ordinals. No address, login,
@@ -130,6 +144,7 @@ abstract final class MeshOwner {
   static bool get isFrameNative => _native?.frame != null;
   static bool get isReachNative => _native?.reach != null;
   static bool get isRadioSessionNative => _native?.radio != null;
+  static bool get isPrivatePathNative => _native?.path != null;
   static bool get isWithdrawalNative => _native?.withdraw != null;
   static bool get isIngressNative => _native?.ingress != null;
   static bool get isPeerNative => _native?.peer != null;
@@ -150,6 +165,7 @@ abstract final class MeshOwner {
     _Forward? forward,
     _Frame? frame,
     _Reach? reach,
+    _Reach? path,
     _Frame? radio,
     _Owner? withdraw,
     _Budget? ingress,
@@ -429,6 +445,20 @@ abstract final class MeshOwner {
               radio(21, 1, 1) != RadioAction.refuse.index)) {
         throw StateError('Radio session ABI mismatch');
       }
+      const pathName = 'conest_mesh_private_path_v1';
+      final pathStep = library.providesSymbol(pathName)
+          ? library.lookupFunction<_ReachNative, _Reach>(pathName, isLeaf: true)
+          : null;
+      if (pathStep != null &&
+          (pathStep(0x10120, 0x70210, 0, 1) != PrivatePathAction.probe.index ||
+              pathStep(0xb2125, 0x70210, 0, 1) !=
+                  PrivatePathAction.relayAnswer.index ||
+              pathStep(0xb012a, 0x70210, 0, 1) !=
+                  PrivatePathAction.carry.index ||
+              pathStep(0xb012a, 0x50210, 0, 1) !=
+                  PrivatePathAction.refuse.index)) {
+        throw StateError('Private route ABI mismatch');
+      }
       return (
         budget: budget,
         owner: owner,
@@ -445,6 +475,7 @@ abstract final class MeshOwner {
         forward: forward,
         frame: frame,
         reach: reach,
+        path: pathStep,
         radio: radio,
         withdraw: withdraw,
         ingress: ingress,
@@ -452,6 +483,58 @@ abstract final class MeshOwner {
       );
     }
     return null;
+  }
+
+  /// Older engines retain direct forwarding. Only a matching portable
+  /// policy can admit a new negotiated path between account devices.
+  static PrivatePathAction privatePath({
+    required List<int> members,
+    required int authorized,
+    required int local,
+    required int sender,
+    required SessionCarrier carrier,
+    required PrivatePathPhase phase,
+    required PrivatePathState state,
+    required int witnesses,
+    required int retained,
+    required Duration elapsed,
+    required int bytes,
+  }) {
+    final check = _native?.path;
+    if (check == null ||
+        members.isEmpty ||
+        members.length > 4 ||
+        authorized < 0 ||
+        authorized > 65535 ||
+        local < 0 ||
+        local >= capacity ||
+        sender < 0 ||
+        sender >= capacity ||
+        witnesses < 0 ||
+        witnesses > 7 ||
+        retained < 0 ||
+        retained > 63) {
+      return PrivatePathAction.refuse;
+    }
+    var slots = authorized << 16;
+    for (var i = 0; i < members.length; i++) {
+      final member = members[i];
+      if (member < 0 || member >= capacity) return PrivatePathAction.refuse;
+      slots |= member << (4 * i);
+    }
+    final flags =
+        phase.index |
+        (state.index << 2) |
+        ((members.length - 1) << 4) |
+        (carrier.index << 6) |
+        (local << 8) |
+        (sender << 12) |
+        (witnesses << 16) |
+        (retained << 19);
+    final result = check(flags, slots, elapsed.inMicroseconds, bytes);
+    return result < 0 || result >= PrivatePathAction.values.length
+        ? PrivatePathAction.refuse
+        : PrivatePathAction.values[result];
   }
 
   /// Own an opening or live resource until the same holder finishes

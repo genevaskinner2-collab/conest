@@ -279,6 +279,9 @@ part 'conversation_trace.dart';
 part 'conversation_group_incoming.dart';
 part 'conversation_direct_incoming.dart';
 part 'conversation_attachment_offer.dart';
+part 'conversation_attachment_manual.dart';
+part 'conversation_attachment_restore.dart';
+part 'conversation_attachment_send.dart';
 part 'conversation_outgoing.dart';
 part 'conversation_dispatch.dart';
 part 'conversation_edits.dart';
@@ -296,6 +299,7 @@ part 'conversation_route_tests.dart';
 part 'delta_attachments_controller.dart';
 part 'forward_broker.dart';
 part 'own_mesh/holder_controller.dart';
+part 'own_mesh/private_path.dart';
 part 'own_mesh/account_instances.dart';
 part 'group_accounts_controller.dart';
 part 'group_call/group_call_controller.dart';
@@ -11251,12 +11255,11 @@ class MessengerController extends ChangeNotifier {
   ) async {
     final inventory = await _prepareAttachmentInventory(current);
     if (inventory == null || !current()) return;
-    final root = inventory.root;
-    final partialDir = inventory.partial;
+    final recovery = _TransferRecovery(this, inventory, current);
 
     final retainedSessions = <TransferSession>[];
     var restoredSessionsChanged = false;
-    for (var session in _snapshot.transferSessions) {
+    for (final session in _snapshot.transferSessions) {
       if (!current()) return;
       if (session.state == TransferState.canceled) {
         retainedSessions.add(session);
@@ -11289,229 +11292,15 @@ class MessengerController extends ChangeNotifier {
           session.attachment.fileHashBase64.isEmpty) {
         continue;
       }
-      if (session.direction == TransferDirection.outbound) {
-        final row = _messageById(peerId, session.messageId);
-        // A linked chat may contain another device's outgoing message.
-        // Leave its durable copy intact. This device cannot resume its
-        // send, including on legacy snapshots without a recipient pin.
-        if (row != null &&
-            row.outbound &&
-            row.senderDeviceId != identity?.deviceId &&
-            session.state != TransferState.completed) {
-          _locallyAvailableAttachments.remove(session.id);
-          if (row.attachment?.id == session.id &&
-              row.state.awaitsRecipientAck) {
-            _updateMessageState(
-              peerId,
-              session.messageId,
-              DeliveryState.failed,
-            );
-            restoredSessionsChanged = true;
-          }
-          if (session.state != TransferState.failed) {
-            session = session.copyWith(
-              state: TransferState.failed,
-              lastError: 'This transfer belongs to another device.',
-              updatedAt: _now().toUtc(),
-            );
-            restoredSessionsChanged = true;
-          }
-          retainedSessions.add(session);
-          continue;
-        }
-        if (session.recipientBinding == null &&
-            session.state != TransferState.completed &&
-            session.peerDeviceIds.length == 1 &&
-            contact.canComposeOutbound &&
-            row != null && row.outbound && !row.deleted &&
-            row.recipientDeviceId == contact.deviceId &&
-            row.attachment?.id == session.id &&
-            row.attachment?.fileHashBase64 == session.attachment.fileHashBase64) {
-          // A legacy send has no historical key binding. Keep its original
-          // resume rules, then pin this first verified contact for later runs.
-          session = session.copyWith(
-            recipientBinding: _transferRecipientBinding(contact),
-          );
-          restoredSessionsChanged = true;
-        }
-        if (!_transferRecipientMatches(session, contact)) {
-          // A replacement may reuse an address. Never release an earlier
-          // transfer or its retained relay copy to the replacement.
-          if (_messageById(peerId, session.messageId)?.attachment?.id ==
-              session.id) {
-            _updateMessageState(peerId, session.messageId, DeliveryState.canceled);
-          }
-          retainedSessions.add(session.copyWith(state: TransferState.canceled));
-          restoredSessionsChanged = true;
-          await _reclaimRetiredSpool(session, current, directory: root);
-          if (!current()) return;
-          continue;
-        }
-        var sourcePath = session.sourceKind == TransferSourceKind.originalPath
-            ? session.sourcePath
-            : p.join(root.path, session.relativePath);
-        var promoted = false;
-        if (sourcePath == null || !await File(sourcePath).exists()) {
-          if (!current()) return;
-          sourcePath = null;
-          if (session.sourceKind == TransferSourceKind.privateSpool &&
-              _locallyAvailableAttachments.remove(session.id)) {
-            sourcePath = await _verifiedPromotedSpool(root, session, contact);
-            if (!current()) return;
-            promoted = sourcePath != null;
-          }
-        }
-        if (sourcePath == null) {
-          final error = session.relayBlobOffer == null
-              ? 'Prepared attachment data is unavailable. Select and resend the file.'
-              : 'Prepared file missing. Tap Retry to restore the relay copy.';
-          _updateMessageState(peerId, session.messageId, DeliveryState.failed);
-          retainedSessions.add(
-            session.copyWith(
-              state: TransferState.failed,
-              updatedAt: _now().toUtc(),
-              lastError: error,
-            ),
-          );
-          restoredSessionsChanged = true;
-          appendDebugLog('Could not restore outbound ${session.id}: $error');
-          continue;
-        }
-        final stat = await File(sourcePath).stat();
-        if (!current()) return;
-        if (stat.size != session.attachment.sizeBytes ||
-            (session.sourceKind == TransferSourceKind.originalPath &&
-                session.sourceModifiedAt != null &&
-                stat.modified != session.sourceModifiedAt)) {
-          const error =
-              'The attachment source changed. Select and resend the file.';
-          _updateMessageState(peerId, session.messageId, DeliveryState.failed);
-          retainedSessions.add(
-            session.copyWith(
-              state: TransferState.failed,
-              updatedAt: _now().toUtc(),
-              lastError: error,
-            ),
-          );
-          restoredSessionsChanged = true;
-          appendDebugLog('Could not restore outbound ${session.id}: $error');
-          continue;
-        }
-        final outboundState = _OutboundAttachmentState(
-          recipient: contact,
-          messageId: session.messageId,
-          sourcePath: sourcePath,
-          promoted: promoted,
-          sourceKind: session.sourceKind,
-          descriptor: session.attachment,
-          requiresLan: session.requiresLan,
-          lanOnly: session.lanOnly,
-        );
-        final legacyPaused =
-            session.state == TransferState.paused &&
-            !session.pausedByMe &&
-            !session.pausedByPeer;
-        outboundState
-          ..pausedByMe = session.pausedByMe || legacyPaused
-          ..pausedByPeer = session.pausedByPeer;
-        _outboundAttachments[session.id] = outboundState;
-        _locallyAvailableAttachments.add(session.id);
-        if (!outboundState.paused) {
-          _enqueueOutbound(contact, session.id);
-        }
-        if (promoted && session.state == TransferState.failed) {
-          retainedSessions.add(
-            session.copyWith(
-              state: outboundState.paused
-                  ? TransferState.paused
-                  : TransferState.reconnecting,
-              clearLastError: true,
-            ),
-          );
-          restoredSessionsChanged = true;
-        } else {
-          retainedSessions.add(session);
-        }
-      } else {
-        var restoredSession = session;
-        var partialPath = session.relativePath.isEmpty
-            ? null
-            : p.join(root.path, session.relativePath);
-        final recovery = _restoreFileCheckpoint(session);
-        final recover = recovery == FileRecovery.verify;
-        if (recovery == FileRecovery.restart) {
-          partialPath = null;
-          restoredSession = _restartFileCheckpoint(session);
-          restoredSessionsChanged = true;
-        }
-        // The journal can also be waiting for a fresh download after
-        // detecting corruption. Cache presence alone must never expose it.
-        _locallyAvailableAttachments.remove(session.id);
-        if (!recover && partialPath != null) {
-          final partial = File(partialPath);
-          if (!await partial.exists() ||
-              await partial.length() != session.attachment.sizeBytes) {
-            final normalizedPartial = p.normalize(partial.path);
-            final normalizedPartialRoot =
-                '${p.normalize(partialDir.path)}${p.separator}';
-            if (normalizedPartial.startsWith(normalizedPartialRoot)) {
-              try {
-                if (await partial.exists() && current()) await partial.delete();
-              } catch (_) {}
-            }
-            if (!current()) return;
-            partialPath = null;
-            restoredSession = session.copyWith(
-              state: TransferState.pending,
-              relativePath: '',
-              completedChunks: const <int>[],
-              bytesTransferred: 0,
-              updatedAt: _now().toUtc(),
-              lastError:
-                  'Previous partial download data was unavailable. Tap Download to restart.',
-            );
-            restoredSessionsChanged = true;
-            appendDebugLog(
-              'Reset inbound ${session.id}: partial data was missing or invalid.',
-            );
-          }
-        }
-        if (!current()) return;
-        final restoredAwaitingAcceptance = partialPath == null;
-        final inboundState = _InboundAttachmentState(
-          messageId: session.messageId,
-          peerDeviceId: peerId,
-          descriptor: session.attachment,
-          partialPath: partialPath,
-          awaitingAcceptance: restoredAwaitingAcceptance,
-          automaticAdmission: !restoredAwaitingAcceptance &&
-              restoredSession.automaticAdmission,
-          accepted: !restoredAwaitingAcceptance,
-          receivedChunks: restoredSession.completedChunks,
-          chatDeviceId: session.chatDeviceId,
-          now: _now,
-        );
-        final legacyPaused =
-            session.state == TransferState.paused &&
-            !session.pausedByMe &&
-            !session.pausedByPeer;
-        inboundState
-          ..recoverCheckpoint = recover
-          ..pausedByMe = session.pausedByMe || legacyPaused
-          ..pausedByPeer = session.pausedByPeer;
-        _inboundAttachments[session.id] = inboundState;
-        _applyDownloadCost(inboundState);
-        final offer = restoredSession.relayBlobOffer;
-        if (!recover && offer != null && offer['attachmentId'] == session.id) {
-          _attachRelaySources(contact, inboundState, offer, restoring: true);
-        }
-        retainedSessions.add(restoredSession);
-        if (!recover && partialPath != null && !inboundState.paused) {
-          _scheduleAttachmentRetry(session.id);
-          _startInboundRequestWindow(inboundState, contact);
-          _lookForOtherSources(inboundState);
-        }
-      }
+      final pending = session.direction == TransferDirection.outbound
+          ? recovery.restoreOutgoing(session, contact)
+          : recovery.restore(session, contact);
+      final restored = pending is Future<TransferSession?>
+          ? await pending
+          : pending;
+      if (restored == null || !current()) return;
+      retainedSessions.add(restored);
+      if (!identical(restored, session)) restoredSessionsChanged = true;
     }
     if (!current()) return;
     if (restoredSessionsChanged ||
@@ -17110,166 +16899,13 @@ class MessengerController extends ChangeNotifier {
   Future<void> acceptIncomingAttachment(
     String attachmentId, {
     bool ignoreStorageReserve = false,
-  }) async {
-    final state = _inboundAttachments[attachmentId];
-    if (state == null ||
-        !state.awaitingAcceptance ||
-        _acceptingIncomingAttachmentIds.contains(attachmentId)) {
-      return;
-    }
-    final turn = _acceptingIncomingAttachmentIds;
-    final owner = state.fromOwnDevice
-        ? _historyOwner(state.peerDeviceId, account: identity?.accountId)
-        : null;
-    bool current() => !_disposed &&
-        identical(turn, _acceptingIncomingAttachmentIds) &&
-        identical(_inboundAttachments[attachmentId], state);
-    bool mayAccept() {
-      if (!current()) return false;
-      if (!state.fromOwnDevice) return true;
-      final original = _messageById(state.chatId, state.messageId);
-      return owner != null &&
-          owner == _historyOwner(state.peerDeviceId, account: owner.account) &&
-          _ownSyncAllowsChat(state.chatId) &&
-          original != null && !original.deleted &&
-          original.attachment?.id == attachmentId &&
-          original.attachment?.fileHashBase64 == state.descriptor.fileHashBase64 &&
-          current();
-    }
-    if (!mayAccept() || !turn.add(attachmentId)) return;
-    final automatic = state.automaticAdmission;
-    final previous = state.partialPath;
-    appendDebugLog('Accepting incoming attachment $attachmentId.');
-    notifyListeners();
-    try {
-      // The user explicitly permits continuing a held partial on this link.
-      // Reopening through the normal allocation path would truncate it.
-      if (!mayAccept()) return;
-      if (state.partialPath != null) {
-        final session = _transferSessionById(attachmentId);
-        final peer = _contactByDeviceId(state.peerDeviceId);
-        if (session == null || peer == null || !peer.canSendOutbound) return;
-        state
-          ..automaticAdmission = false
-          ..accepted = true
-          ..awaitingAcceptance = false;
-        _upsertTransferSession(session.copyWith(automaticAdmission: false));
-        await _saveSnapshotSilently(notify: false);
-        if (!mayAccept()) return;
-        _scheduleAttachmentRetry(attachmentId);
-        _startInboundRequestWindow(state, peer);
-        _reschedulePolling();
-        return;
-      }
-      final preparation = await _createInboundPartialFile(
-        state.descriptor,
-        ignoreStorageReserve: ignoreStorageReserve,
-        mayPrepare: state.fromOwnDevice ? mayAccept : null,
-        current: current,
-      );
-      if (!mayAccept()) return;
-      final partialPath = preparation.path;
-      if (partialPath == null) {
-        _setTransferSessionState(
-          attachmentId,
-          TransferState.waitingForStorage,
-          error: preparation.error,
-          storageReserveBlocked: preparation.reserveBlocked,
-        );
-        return;
-      }
-      final contact = _contactByDeviceId(state.peerDeviceId);
-      if (contact == null) {
-        _setTransferSessionState(
-          attachmentId,
-          TransferState.failed,
-          error: 'The attachment sender is no longer a contact.',
-        );
-        return;
-      }
-      state
-        ..partialPath = partialPath
-        ..accepted = true
-        ..awaitingAcceptance = false;
-      final requiresDirect =
-          state.descriptor.sizeBytes > maxAttachmentSizeBytes;
-      final routeAvailable =
-          !requiresDirect || _hasUsableLargeDirectTransport(contact);
-      final session = _transferSessionById(attachmentId);
-      if (session != null) {
-        _upsertTransferSession(
-          session.copyWith(
-            state: routeAvailable
-                ? TransferState.transferring
-                : TransferState.waitingForLan,
-            relativePath: p.join('partial', p.basename(partialPath)),
-            updatedAt: _now().toUtc(),
-            clearLastError: true,
-          ),
-        );
-        // The accepted partial path must be durable before any block can be
-        // written. A restart between these operations can then resume safely.
-        await _saveSnapshotSilently(notify: false);
-      }
-      if (!mayAccept()) return;
-      appendDebugLog(
-        'Incoming attachment $attachmentId accepted; '
-        'route=${routeAvailable ? "available" : "waiting-for-direct"}.',
-      );
-      // Rebuild the bubble before touching the network. Previously this was
-      // after Future.wait(request window), which made Download appear inert
-      // whenever a route was slow or unavailable.
-      notifyListeners();
-      if (routeAvailable && mayAccept()) {
-        _scheduleAttachmentRetry(attachmentId);
-        _startInboundRequestWindow(state, contact);
-        _lookForOtherSources(state);
-        _reschedulePolling();
-      }
-    } catch (error, stackTrace) {
-      if (!current()) return;
-      appendDebugLog(
-        'Could not accept incoming attachment $attachmentId: $error\n'
-        '$stackTrace',
-      );
-      // A failed acceptance save must not discard an existing bitmap or
-      // force the next attempt to recreate a file containing verified data.
-      state
-        ..accepted = false
-        ..awaitingAcceptance = true
-        ..automaticAdmission = automatic
-        ..partialPath ??= previous;
-      final existing = _transferSessionById(attachmentId);
-      if (existing != null && existing.automaticAdmission != automatic) {
-        _upsertTransferSession(existing.copyWith(automaticAdmission: automatic));
-      }
-      _setTransferSessionState(
-        attachmentId,
-        TransferState.waitingForStorage,
-        error: 'Could not prepare this download. Check storage and try again.',
-      );
-      _setTransientStatus(
-        'Could not prepare ${state.descriptor.fileName} for download.',
-      );
-    } finally {
-      turn.remove(attachmentId);
-      if (current()) notifyListeners();
-    }
-  }
+  }) => _approveIncomingFile(
+    attachmentId,
+    ignoreStorageReserve: ignoreStorageReserve,
+  );
 
-  Future<void> rejectIncomingAttachment(String attachmentId) async {
-    final state = _inboundAttachments[attachmentId];
-    if (state == null) return;
-    await state.closeFile();
-    final contact = _contactByDeviceId(state.peerDeviceId);
-    if (contact != null) {
-      unawaited(_sendAttachmentCancel(contact, attachmentId));
-    }
-    _deleteMessage(state.peerDeviceId, state.messageId);
-    await _deleteAttachmentArtifacts(attachmentId);
-    _removeTransferSession(attachmentId);
-    await _saveSnapshotSilently(notify: true);
-  }
+  Future<void> rejectIncomingAttachment(String attachmentId) =>
+      _declineIncomingFile(attachmentId);
 
   /// Resolves the on-disk cache path for a completed attachment so the
   /// Copy-path UI affordance can hand it off to the OS clipboard.
@@ -19290,60 +18926,15 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  /// nightly.11: cancel an outbound transfer by attachmentId. Walks the
-  /// outbound state, sends an attachment_cancel envelope to the peer,
-  /// clears local state and flips the parent message to canceled. Used
-  /// by the context-menu Cancel action where we only have the
-  /// attachment id, not the (contact, message) pair.
-  Future<void> cancelAttachmentById(String attachmentId) async {
-    final state = _outboundAttachments[attachmentId];
-    if (state == null) {
-      final missing = _missingRelayTransfer(attachmentId);
-      if (missing == null) return;
-      final peer = missing.peerDeviceIds.single;
-      _settleMissingRelayTransfer(attachmentId, peer, DeliveryState.canceled);
-      final contact = _contactByDeviceId(peer);
-      if (contact != null &&
-          _transferRecipientMatches(missing, contact) &&
-          missing.relayBlobOffer?['peerSigningKey'] == contact.signingPublicKeyBase64) {
-        unawaited(_sendAttachmentCancel(contact, attachmentId));
-      }
-      await _saveSnapshotSilently(notify: false);
-      return;
-    }
-    final contact = _contactByDeviceId(state.peerDeviceId);
-    if (contact == null) return;
-    unawaited(_sendAttachmentCancel(contact, attachmentId));
-    _dropLeftBlobs(attachmentId);
-    _clearOutboundAttempt(contact.deviceId, state.messageId);
-    _outboundRetryTimers.remove(attachmentId)?.cancel();
-    _outboundAttachments.remove(attachmentId);
-    _clearActiveOutbound(contact.deviceId, attachmentId);
-    _outboundQueueByContact[contact.deviceId]?.remove(attachmentId);
-    _setTransferSessionState(attachmentId, TransferState.canceled);
-    _updateMessageState(
-      contact.deviceId,
-      state.messageId,
-      DeliveryState.canceled,
-    );
-    _pumpOutboundQueue(contact);
-    notifyListeners();
-    await state.closeFile();
-    await _deleteAttachmentArtifacts(attachmentId);
-    await _saveSnapshotSilently(notify: false);
-  }
+  /// Withdraw the current send for this attachment, including a retained
+  /// relay transfer whose private spool is no longer available.
+  Future<void> cancelAttachmentById(String attachmentId) =>
+      _cancelOutgoingFile(attachmentId);
 
   Future<void> cancelTransfer(String attachmentId) async {
     final session = _transferSessionById(attachmentId);
     if (session?.state == TransferState.preparing) {
-      _canceledTransferPreparations.add(attachmentId);
-      _setTransferSessionState(attachmentId, TransferState.canceled);
-      final peerId = session!.peerDeviceIds.firstOrNull;
-      if (peerId != null && session.messageId.isNotEmpty) {
-        _updateMessageState(peerId, session.messageId, DeliveryState.canceled);
-      }
-      notifyListeners();
-      await _saveSnapshotSilently(notify: true);
+      await _cancelOutgoingFile(attachmentId, preparing: true);
       return;
     }
     if (_outboundAttachments.containsKey(attachmentId) ||
@@ -19351,24 +18942,7 @@ class MessengerController extends ChangeNotifier {
       await cancelAttachmentById(attachmentId);
       return;
     }
-    final state = _inboundAttachments.remove(attachmentId);
-    if (state == null) return;
-    state.retryTimer?.cancel();
-    await state.closeFile();
-    final contact = _contactByDeviceId(state.peerDeviceId);
-    if (contact != null) {
-      unawaited(_sendAttachmentCancel(contact, attachmentId));
-    }
-    _setTransferSessionState(attachmentId, TransferState.canceled);
-    if (!state.fromOwnDevice) {
-      _updateMessageState(
-        state.peerDeviceId,
-        state.messageId,
-        DeliveryState.canceled,
-      );
-    }
-    await _deleteAttachmentArtifacts(attachmentId);
-    await _saveSnapshotSilently(notify: true);
+    await _cancelIncomingFile(attachmentId);
   }
 
   /// User-initiated retry of a Failed attachment. Resets the auto-retry
@@ -22065,10 +21639,10 @@ class MessengerController extends ChangeNotifier {
       unawaited(_sendAttachmentCancel(requester, attachmentId));
       return;
     }
-    // Honor the bilateral pause: silently drop the chunk request so the
-    // receiver's retry timer just keeps idling. When the paused side
-    // resumes, the next chunk request flows through here normally.
+    // A faster block route can overtake a peer's resume on another
+    // carrier. Never serve during either pause.
     if (state.paused) {
+      _holdPausedBlock(state, requester, index, irohBinarySupported, payload);
       return;
     }
     final pauseTurn = state.pauseTurn;
@@ -23878,7 +23452,10 @@ class MessengerController extends ChangeNotifier {
       outbound.pausedByPeer = paused;
       if (paused) outbound.retireRetainedMail();
       if (!paused) _wakeBlobWaiters();
-      if (wasPausedByPeer && !paused) _resumeOutboundQueue(outbound, sender);
+      if (wasPausedByPeer && !paused) {
+        _resumeOutboundQueue(outbound, sender);
+        _resumePausedBlocks(outbound, sender);
+      }
     }
     if (inbound != null && inbound.peerDeviceId == sender.deviceId) {
       inbound.pausedByPeer = paused;

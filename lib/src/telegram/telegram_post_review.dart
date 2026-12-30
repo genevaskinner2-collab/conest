@@ -91,41 +91,13 @@ abstract base class _TelegramPostReview {
           : {'@type': 'getSupergroup', 'supergroup_id': _chat.supergroupId},
     );
     if (!active()) return false;
-    if (basic) {
-      if (group['@type'] != 'basicGroup' ||
-          tdDecimalInt(group['id']) != _chat.basicGroupId ||
-          group['is_active'] != true ||
-          tdDecimalInt(group['upgraded_to_supergroup_id']) != 0) {
-        return false;
-      }
-    } else if (group['@type'] != 'supergroup' ||
-        tdDecimalInt(group['id']) != _chat.supergroupId ||
-        group['is_channel'] != channel ||
-        group['is_forum'] != false ||
-        group['is_broadcast_group'] != false ||
-        group['is_direct_messages_group'] != false ||
-        tdDecimalInt(group['paid_message_star_count']) != 0 ||
-        channel &&
-            (group['sign_messages'] != false ||
-                group['show_message_sender'] != false)) {
-      return false;
-    }
-    final status = group['status'];
-    final role = TelegramRole.parse(status);
-    if (status is! Map || role == TelegramRole.absent) return false;
-    final rights = role == TelegramRole.owner ? status : status['rights'];
-    if (!channel &&
-        !basic &&
-        role.administratorOrOwner &&
-        (rights is! Map || rights['is_anonymous'] != false)) {
-      return false;
-    }
-
+    final authority = TelegramMembers.reviewedGroup(_chat, group);
+    if (authority == null) return false;
     return _verifyChat(
       active,
-      role: role,
-      permissions: status['permissions'],
-      publisher: rights is Map && rights['can_post_messages'] == true,
+      role: authority.role,
+      permissions: authority.permissions,
+      publisher: authority.publisher,
     );
   }
 

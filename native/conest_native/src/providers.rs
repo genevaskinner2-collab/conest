@@ -1,5 +1,142 @@
 use conest_core::providers::{Submission, plan};
 
+/// Milliseconds left in a previously admitted command, or zero to stop.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_attempt_v1(
+    opened_ms: i64,
+    observed_ms: i64,
+    now_ms: i64,
+    timeout_ms: i64,
+) -> i64 {
+    if opened_ms < 0 || observed_ms < 0 || now_ms < 0 || timeout_ms < 0 {
+        return 0;
+    }
+    i64::from(conest_core::providers::attempt_left(
+        opened_ms as u64,
+        observed_ms as u64,
+        now_ms as u64,
+        timeout_ms as u64,
+    ))
+}
+
+#[test]
+fn invalid_handoff_timestamps_cannot_open_an_attempt() {
+    let left = conest_provider_attempt_v1;
+    assert_eq!(left(2, 3, 5, 6), 3);
+    assert_eq!(left(-1, 1, 1, 4), 0);
+    assert_eq!(left(0, -1, 1, 4), 0);
+    assert_eq!(left(0, 0, -1, 4), 0);
+    assert_eq!(left(0, 0, 0, -1), 0);
+    assert_eq!(left(1, 1, 1, i64::MAX), 0);
+    assert_eq!(left(i64::MAX - 1, i64::MAX, i64::MAX, 2), 1);
+}
+
+/// Zero rejects the event. Otherwise return the next phase plus one.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_session_v1(
+    phase: i64,
+    event: i64,
+    observed_ms: i64,
+    now_ms: i64,
+    deadline_ms: i64,
+) -> i64 {
+    use conest_core::providers::{ReadEvent::*, ReadPhase::*};
+    let phase = match phase {
+        0 => Pending,
+        1 => Reading,
+        2 => Cancelled,
+        3 => Received,
+        _ => return 0,
+    };
+    let event = match event {
+        0 => Claim,
+        1 => Release,
+        2 => Cancel,
+        3 => Check,
+        4 => Commit,
+        5 => Receipt,
+        _ => return 0,
+    };
+    if observed_ms < 0 || now_ms < 0 || deadline_ms < 0 {
+        return 0;
+    }
+    phase
+        .advance(event, observed_ms as u64, now_ms as u64, deadline_ms as u64)
+        .map_or(0, |next| next as i64 + 1)
+}
+
+#[test]
+fn session_events_validate_the_wire_range_before_narrowing() {
+    let step = conest_provider_session_v1;
+    assert_eq!(step(0, 0, 0, 0, 0), 2);
+    assert_eq!(step(1, 1, 0, 0, 0), 1);
+    assert_eq!(step(1, 2, 0, 0, 0), 3);
+    assert_eq!(step(1, 3, 0, 0, 1), 2);
+    assert_eq!(step(1, 4, 0, 1, 2), 4);
+    assert_eq!(step(3, 5, 1, 1, 2), 4);
+    for bad in [-1, 6, 257, i64::MAX] {
+        assert_eq!(step(bad, 4, 0, 1, 2), 0);
+        assert_eq!(step(1, bad, 0, 1, 2), 0);
+    }
+    assert_eq!(step(1, 4, 0, 1, -1), 0);
+    assert_eq!(step(1, 4, -1, 1, 2), 0);
+    assert_eq!(step(1, 4, 0, -1, 2), 0);
+    assert_eq!(step(1, 4, 0, 2, 2), 0);
+    assert_eq!(step(3, 5, 2, 1, 3), 0);
+}
+
+/// Low two bits encode the next review, upper bits the time left in ms.
+/// Zero means invalid or revoked. A live wait never authorizes another call.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_mail_v1(
+    flags: i64,
+    plain_bytes: i64,
+    other_requests: i64,
+    elapsed_ms: i64,
+    remaining_ms: i64,
+) -> i64 {
+    if !(0..=63).contains(&flags)
+        || plain_bytes <= 0
+        || other_requests < 0
+        || elapsed_ms < 0
+        || remaining_ms < 0
+        || (flags & 32 == 0 && remaining_ms != 0)
+    {
+        return 0;
+    }
+    let copy = conest_core::providers::MailCopy {
+        receiver: flags & 1 != 0,
+        requested: flags & 2 != 0,
+        announced: flags & 4 != 0,
+        active: flags & 8 != 0,
+        attempted: flags & 16 != 0,
+    };
+    copy.review(
+        plain_bytes as u64,
+        other_requests as u64,
+        elapsed_ms as u64,
+        (flags & 32 != 0).then_some(remaining_ms as u64),
+    )
+    .map_or(0, |(action, left)| (i64::from(left) << 2) | action as i64)
+}
+
+#[test]
+fn mail_review_rejects_bad_inputs_and_unrequested_sends() {
+    let review = conest_provider_mail_v1;
+    assert_eq!(review(1, 131_072, 15, 0, 0), (900_000 << 2) | 1);
+    assert_eq!(review(34, 1, 0, 1, 1), 6);
+    assert_eq!(review(39, 1, 0, 1, 1), 7);
+    assert_eq!(review(50, 1, 0, 1, 1), 4);
+    for flags in [-1, 0, 1, 2, 3, 32, 36, 64, 290, i64::MAX] {
+        assert_eq!(review(flags, 1, 0, 0, 1), 0);
+    }
+    assert_eq!(review(34, -1, 0, 0, 1), 0);
+    assert_eq!(review(34, 1, -1, 0, 1), 0);
+    assert_eq!(review(34, 1, 0, -1, 1), 0);
+    assert_eq!(review(34, 1, 0, 0, -1), 0);
+    assert_eq!(review(34, 1, 0, 0, 0), 0);
+}
+
 /// The caller pins the read secret, server and recipient. The grant's
 /// remaining lifetime is optional for legacy relay announcements only.
 #[unsafe(no_mangle)]

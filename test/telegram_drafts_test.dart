@@ -635,6 +635,103 @@ void main() {
     await leave(tester);
   });
 
+  const prevent = '''{
+    "id":"prevent","name":"Prevent","permissions":["editOutgoing"],
+    "rules":[
+      {"do":"block","contains":"private:"},
+      {"do":"replace","from":"typo","to":"correct"}
+    ]
+  }''';
+
+  for (final when in ['before', 'during']) {
+    testWidgets(
+      'M30 outgoing rules installed $when picking a file protect the caption',
+      (tester) async {
+        await start(tester);
+        await open(tester);
+        final gate = Completer<void>();
+        var launches = 0;
+        const channel = MethodChannel('miguelruivo.flutter.plugins.filepicker');
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          (call) async {
+            launches++;
+            await gate.future;
+            return [
+              {'name': 'demo.txt', 'path': '/synthetic/demo.txt', 'size': 1},
+            ];
+          },
+        );
+        final caption = when == 'before' ? 'private: draft' : 'typo';
+        await tester.enterText(field, caption);
+        if (when == 'before') expect(client.mods.install(prevent), isTrue);
+        await tester.tap(find.byIcon(Icons.attach_file));
+        await tester.pump();
+        if (when == 'during') expect(client.mods.install(prevent), isTrue);
+        gate.complete();
+        await tester.pumpAndSettle();
+        expect(launches, when == 'before' ? 0 : 1);
+        expect(engine.attempts, 0);
+        expect(draft(tester), caption);
+        expect(client.draftOf(10)!.text, caption);
+        expect(
+          find.textContaining('A message filter blocked this draft.'),
+          findsOneWidget,
+        );
+        await leave(tester);
+      },
+    );
+  }
+
+  testWidgets(
+    'M30 outgoing rules apply to an edit while restoring an ordinary draft',
+    (tester) async {
+      await start(tester);
+      await open(tester);
+      await tester.enterText(field, 'My own draft');
+      await choose(tester, edit: true);
+      expect(client.mods.install(prevent), isTrue);
+      await tester.enterText(field, 'a typo');
+      await tester.tap(send);
+      await tester.pumpAndSettle();
+      final edit = engine.requests.singleWhere(
+        (r) => r['@type'] == 'editMessageText',
+      );
+      final input = edit['input_message_content'] as Map;
+      expect((input['text'] as Map)['text'], 'a correct');
+      expect(draft(tester), 'My own draft');
+      expect(client.draftOf(10)!.text, 'My own draft');
+      await leave(tester);
+    },
+  );
+
+  testWidgets(
+    'M30 outgoing rules keep a blocked edit and the original composer draft separate',
+    (tester) async {
+      await start(tester);
+      await open(tester);
+      await tester.enterText(field, 'My own draft');
+      await choose(tester, edit: true);
+      expect(client.mods.install(prevent), isTrue);
+      await tester.enterText(field, 'private: edit');
+      await tester.tap(send);
+      await tester.pumpAndSettle();
+      expect(
+        engine.requests.where((r) => r['@type'] == 'editMessageText'),
+        isEmpty,
+      );
+      expect(draft(tester), 'private: edit');
+      expect(client.draftOf(10)!.text, 'My own draft');
+      expect(
+        find.textContaining('A message filter blocked this draft.'),
+        findsOneWidget,
+      );
+      await tester.tap(find.byIcon(Icons.close));
+      await tester.pumpAndSettle();
+      expect(draft(tester), 'My own draft');
+    },
+  );
+
   testWidgets(
     'M30 a denied edit preserves both the input and separate unsent draft',
     (tester) async {

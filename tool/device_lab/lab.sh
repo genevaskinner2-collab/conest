@@ -288,6 +288,12 @@ check_windows_pin() {
 }
 
 account_preflight() {
+  case "${CONEST_LAB_WINDOWS_ROUTINE-0}:$EXISTING_ACCOUNTS_ONLY" in
+    0:*) ;;
+    1:1) [[ "${CONEST_LAB_GATE:-0}" = 1 &&
+       "${CONEST_LAB_RUN_ID:-}" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9]+$ ]] || return 1 ;;
+    *) return 1 ;;
+  esac
   case "${CONEST_LAB_ANDROID_SECONDARY-0}:$EXISTING_ACCOUNTS_ONLY" in
     0:0) return 0 ;;
     0:1) ;;
@@ -1005,8 +1011,13 @@ start_windows() { # group title or "", invites…
   else
     start_legacy_windows "$launch"
   fi
-  wait_for "the Windows invite" "win \"if exist \\\"$win_report.invite\\\" (exit 0) else (exit 1)\"" 300
-  invite_windows=$(win "type \"$win_report.invite\"" | tr -d '\r\n')
+  wait_for "the Windows invite" "win \"if exist \\\"$win_report.invite\\\" (exit 0) else (exit 1)\"" 300 || return 1
+  invite_windows=$(win "type \"$win_report.invite\"" | tr -d '\r\n') || return 1
+  if [[ "${CONEST_LAB_WINDOWS_ROUTINE:-0}" = 1 ]]; then
+    # Match the live task, candidate listeners and this run's invite before pairing.
+    [[ "$EXISTING_ACCOUNTS_ONLY" = 1 && -n "$invite_windows" && ${#invite_windows} -le 16384 ]] || return 1
+    "$CONEST_LAB_ACCOUNT_HELPER" verify-windows lab-windows </dev/null >/dev/null 2>&1 || return 1
+  fi
   echo "Windows started."
 }
 

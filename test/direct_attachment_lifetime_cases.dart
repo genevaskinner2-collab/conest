@@ -171,10 +171,11 @@ void registerDirectAttachmentLifetimeCases() {
       final original = peer.pairingRequestId!;
       final me = bob.identity!;
       final target = alice.savedMessagesContact!;
-      final acceptance = await CryptoService(identityProvider: () => me)
-          .encryptPayloadEnvelope(
+      final crypto = CryptoService(identityProvider: () => me);
+      Future<RelayEnvelope> request({required bool response}) =>
+          crypto.encryptPayloadEnvelope(
             kind: 'contact_exchange',
-            messageId: 'approved',
+            messageId: response ? 'approved' : 'profile',
             conversationId: 'contact-exchange-${target.deviceId}',
             senderAccountId: me.accountId,
             senderDeviceId: me.deviceId,
@@ -183,13 +184,21 @@ void registerDirectAttachmentLifetimeCases() {
             plaintext: jsonEncode({
               'exchangeVersion': 2,
               'invitePayload': invite,
-              'pairingResponse': 'accepted',
+              if (response) 'pairingResponse': 'accepted',
               'pairingRequestId': 'paired-again',
               'retiredPairingRequestIds': [original],
             }),
           );
+      // Explicit replies are tied to the request we actually made.
       await alice.processEnvelopesForTesting([
-        acceptance,
+        await request(response: true),
+      ], failOnProcessingError: true);
+      expect(alice.contacts.single.pairingRequestId, original);
+      expect(alice.contacts.single.canSendOutbound, isFalse);
+      expect(adapter.entered.isCompleted, isFalse);
+      // The authenticated profile carries the peer's current request ID.
+      await alice.processEnvelopesForTesting([
+        await request(response: false),
       ], failOnProcessingError: true);
       final accepted = alice.contacts.single;
       expect(accepted.pairingRequestId, 'paired-again');

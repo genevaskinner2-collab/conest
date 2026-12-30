@@ -213,7 +213,7 @@ class DiscordCarrierChannel
 
   DiscordCarrierState _state = DiscordCarrierState.stopped;
   String? _lastError;
-  BotCarrierSession<DiscordApi>? _session;
+  final _owner = BotCarrierOwner<DiscordApi>();
   String? _after;
   final Random _random = Random.secure();
 
@@ -221,7 +221,7 @@ class DiscordCarrierChannel
   String? get lastError => _lastError;
 
   @override
-  String? get localAddress => config.address;
+  String? get localAddress => _owner.blocked ? null : config.address;
 
   @override
   String get routeLabel => 'Discord bot ${config.username}';
@@ -235,32 +235,38 @@ class DiscordCarrierChannel
 
   @override
   void start() {
-    if (_session != null) return;
-    final session = _session = BotCarrierSession(
-      api: _open(),
-      label: 'Discord',
-      spacing: sendSpacing,
-      wait: _wait,
+    _owner.start(
+      service: BotService.discord,
+      id: isDiscordId(config.botId) ? config.botId : null,
+      create: () => BotCarrierSession(
+        api: _open(),
+        label: 'Discord',
+        spacing: sendSpacing,
+        wait: _wait,
+      ),
+      dispose: (api) => api.close(),
+      connecting: () => _set(DiscordCarrierState.connecting),
+      unavailable: () =>
+          _set(DiscordCarrierState.failed, 'The Discord bot is unavailable.'),
+      started: (session) {
+        _idle = Duration.zero;
+        _recentSend = false;
+        _after = null;
+        _set(DiscordCarrierState.connecting);
+        if (session.active) unawaited(_poll(session));
+      },
     );
-    _idle = Duration.zero;
-    _recentSend = false;
-    _after = null;
-    _set(DiscordCarrierState.connecting);
-    if (session.active) unawaited(_poll(session));
   }
 
   void _close() {
-    final previous = _session;
-    _session = null;
     _wake = null;
-    previous?.close();
-    previous?.api.close();
+    _owner.close();
   }
 
   @override
   Future<void> stop() async {
     _close();
-    _set(DiscordCarrierState.stopped);
+    if (!_owner.busy) _set(DiscordCarrierState.stopped);
   }
 
   @override
@@ -304,6 +310,7 @@ class DiscordCarrierChannel
         if (!session.active) return;
         if (error.unauthorized || error.forbidden || error.code == 404) {
           _close();
+          if (_owner.busy) return;
           _set(
             DiscordCarrierState.failed,
             error.unauthorized
@@ -398,7 +405,7 @@ class DiscordCarrierChannel
 
   @override
   Future<void> sendFrame(String address, Uint8List frame) {
-    final session = _session;
+    final session = _owner.session;
     if (session == null) throw StateError('Discord is not running.');
     final target = parseDiscordAddress(address);
     if (target == null) throw ArgumentError('Not a Discord bot address.');

@@ -942,6 +942,48 @@ pub fn schedule(rows: &[[i64; 3]], now: i64, out: &mut [u32]) -> Option<usize> {
     Some(order.len())
 }
 
+/// Validate a freshly fetched group before a reviewed post or discussion
+/// reply. Kinds are basic group, supergroup and channel. Each evidence bit
+/// requires an explicit TDLib value, never a guess about a missing field.
+/// The current chat permissions are applied separately by posting_v2.
+pub fn reviewed_group(
+    expected: i64,
+    found: i64,
+    kind: u8,
+    actual: u8,
+    role: u8,
+    evidence: u16,
+) -> bool {
+    const ACTIVE: u16 = 1;
+    const NOT_UPGRADED: u16 = 2;
+    const NOT_FORUM: u16 = 4;
+    const NOT_BROADCAST_GROUP: u16 = 8;
+    const NOT_DIRECT_GROUP: u16 = 16;
+    const FREE: u16 = 32;
+    const VISIBLE_ADMIN: u16 = 64;
+    const UNSIGNED: u16 = 128;
+    const HIDDEN_SENDER: u16 = 256;
+    const ORDINARY: u16 = NOT_FORUM | NOT_BROADCAST_GROUP | NOT_DIRECT_GROUP | FREE;
+    if expected <= 0
+        || expected != found
+        || kind != actual
+        || !(1..=4).contains(&role)
+        || evidence > 0x1ff
+    {
+        return false;
+    }
+    let required = match kind {
+        1 => ACTIVE | NOT_UPGRADED,
+        // A group administrator or creator must post under their own identity.
+        2 if role >= 3 => ORDINARY | VISIBLE_ADMIN,
+        2 => ORDINARY,
+        // Channel posts must not expose the reviewed account or a signature.
+        3 => ORDINARY | UNSIGNED | HIDDEN_SENDER,
+        _ => return false,
+    };
+    evidence & required == required
+}
+
 /// Fold chat defaults, the current actor's role and personal restrictions.
 /// Low bits are basic, photo, video, document, voice, audio, sticker. Bit 7
 /// permits reactions independently of posting. Role 5 is the non-admin
@@ -2711,6 +2753,30 @@ mod dialog_tests {
             assert_eq!(schedule(&[rows[0], invalid], 80, &mut out), None);
         }
         assert_eq!(schedule(&rows, 80, &mut out[..8]), None);
+    }
+
+    #[test]
+    fn reviewed_group_requires_positive_evidence_for_each_destination() {
+        for role in 0..=5 {
+            for kind in 0..=4 {
+                for evidence in 0..=1023 {
+                    let ordinary = evidence & 60 == 60;
+                    let accepted = (1..=4).contains(&role)
+                        && evidence < 512
+                        && match kind {
+                            1 => evidence & 3 == 3,
+                            2 => ordinary && (role < 3 || evidence & 64 != 0),
+                            3 => ordinary && evidence & 384 == 384,
+                            _ => false,
+                        };
+                    assert_eq!(reviewed_group(71, 71, kind, kind, role, evidence), accepted);
+                }
+            }
+        }
+        assert!(!reviewed_group(0, 0, 2, 2, 1, 511));
+        assert!(!reviewed_group(-1, -1, 2, 2, 1, 511));
+        assert!(!reviewed_group(7, 8, 2, 2, 1, 511));
+        assert!(!reviewed_group(7, 7, 2, 3, 1, 511));
     }
 
     #[test]

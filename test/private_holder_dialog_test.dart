@@ -18,12 +18,15 @@ class _View {
   bool fail = false;
   Completer<bool>? gate;
   PrivateHolderMode? selected;
+  PrivateMatrixLoginHint? matrixLogin;
+  final forms = <String>[];
 
   PrivateHolderEditor get editor => PrivateHolderEditor(
     deviceName: 'Kitchen tablet',
     sharing: true,
     changes: updates,
     current: () => current,
+    matrixLogin: matrixLogin,
     accounts: [
       (
         kind: TransportKind.xmpp,
@@ -61,8 +64,14 @@ class _View {
             builder: (context) => TextButton(
               onPressed: () => showDialog<void>(
                 context: context,
-                builder: (_) =>
-                    PrivateHolderDialog(editor: edit, active: () => active),
+                builder: (_) => PrivateHolderDialog(
+                  editor: edit,
+                  active: () => active,
+                  matrixLogin: (userId) {
+                    forms.add(userId);
+                    return const Text('Provider form');
+                  },
+                ),
               ),
               child: const Text('Open'),
             ),
@@ -87,11 +96,101 @@ Future<void> _tap(WidgetTester tester, String id) async {
 }
 
 void main() {
+  const matrixId = '@alice:example.test';
+  for (final locale in AppLocalizations.supportedLocales) {
+    testWidgets(
+      'M45 linked Matrix ID requires review in ${locale.languageCode}',
+      (tester) async {
+        tester.view.physicalSize = const Size(340, 620);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final decisions = <bool>[];
+        final view = _View()
+          ..matrixLogin = (
+            userId: matrixId,
+            confirm: ({required bool consent}) {
+              decisions.add(consent);
+              return consent ? matrixId : null;
+            },
+          );
+        await view.open(tester, language: locale.languageCode);
+        expect(find.text(matrixId), findsNothing);
+        await _tap(tester, 'matrix-review');
+        final labels = AppLocalizations.of(
+          tester.element(find.byType(PrivateHolderDialog)),
+        );
+        expect(find.text(labels.devicesMatrixIdHint), findsOneWidget);
+        expect(find.text('Kitchen tablet'), findsOneWidget);
+        expect(
+          tester.widget<Text>(find.text(matrixId)).textDirection,
+          TextDirection.ltr,
+        );
+        expect(view.forms, isEmpty);
+        expect(decisions, isEmpty);
+        final confirm = tester
+            .widget<FilledButton>(_key('matrix-continue'))
+            .onPressed!;
+        await _tap(tester, 'matrix-continue');
+        confirm();
+        expect(decisions, [true]);
+        expect(view.forms, [matrixId]);
+        expect(find.text('Provider form'), findsOneWidget);
+        expect(view.commits, 0);
+        expect(view.stops, 0);
+        view.current = false;
+        view.updates.notifyListeners();
+        await tester.pumpAndSettle();
+        expect(find.text('Provider form'), findsNothing);
+        expect(find.byType(PrivateHolderDialog), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  for (final change in ['cancel', 'expired', 'changed', 'retired']) {
+    testWidgets('M45 linked Matrix $change review cannot open a form', (
+      tester,
+    ) async {
+      final decisions = <bool>[];
+      final view = _View()
+        ..matrixLogin = (
+          userId: matrixId,
+          confirm: ({required bool consent}) {
+            decisions.add(consent);
+            return change == 'changed' ? '@different:example.test' : null;
+          },
+        );
+      await view.open(tester);
+      await _tap(tester, 'matrix-review');
+      final confirm = tester
+          .widget<FilledButton>(_key('matrix-continue'))
+          .onPressed!;
+      if (change == 'cancel') {
+        await tester.tap(find.text('Cancel'));
+      } else {
+        if (change == 'retired') {
+          view.active = false;
+          view.updates.notifyListeners();
+        }
+        confirm();
+      }
+      await tester.pumpAndSettle();
+      confirm();
+      expect(decisions, change == 'retired' ? <bool>[] : [change != 'cancel']);
+      expect(view.forms, isEmpty);
+      expect(find.text(matrixId), findsNothing);
+      expect(_key('matrix-continue'), findsNothing);
+      expect(view.commits, 0);
+      expect(view.stops, 0);
+    });
+  }
+
   testWidgets('a linked account needs a separate review before forwarding', (
     tester,
   ) async {
     final view = _View();
     await view.open(tester);
+    expect(_key('matrix-review'), findsNothing);
     await _tap(tester, 'account-xmpp');
     expect(_key('xmpp-replace'), findsNothing);
     await _tap(tester, 'xmpp-relay');

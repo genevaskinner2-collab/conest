@@ -47,6 +47,13 @@ extension _ConversationExchange on MessengerController {
     final matrix = fields.profile ? _ownMatrixAddressFor(contact, me) : null;
 
     final advertised = _capabilityNamesFor(contact);
+    final privatePath =
+        recipientKnowsIdentity &&
+            pairingResponse == null &&
+            fields.profile &&
+            fields.capabilities
+        ? _privatePathOffer(contact)
+        : null;
     if (!fields.capabilities) {
       advertised.removeWhere(
         (name) =>
@@ -77,6 +84,13 @@ extension _ConversationExchange on MessengerController {
           peer.ownDevice != contact.ownDevice ||
           (fields.profile &&
               peer.ownDevice &&
+              !identical(
+                peer.routing.privateHolder,
+                contact.routing.privateHolder,
+              )) ||
+          (privatePath != null && !privatePath.current()) ||
+          (fields.profile &&
+              peer.ownDevice &&
               (_contactTrial || _historyIdTrial) &&
               !listEquals(advertised, _capabilityNamesFor(peer))) ||
           (fields.profile &&
@@ -93,6 +107,7 @@ extension _ConversationExchange on MessengerController {
 
     final structuredPayload = jsonEncode({
       'exchangeVersion': 2,
+      if (privatePath != null) 'privatePathV1': privatePath.carriers,
       'invitePayload': invitePayload,
       if (carrierInvite != null && carrierInvite.hasSignedCarrierHints)
         'carrierInvite': carrierInvite.encodePayload(),
@@ -262,6 +277,8 @@ extension _ConversationExchange on MessengerController {
     List<ApplicationCapability>? featureCapabilities;
     var featureCapabilityVersion = 0;
     var requestPeerCapabilities = false;
+    void Function(int, DateTime)? pathHint;
+    int? offersPath;
     // Only an authenticated structured exchange can set or clear the
     // contact's Matrix carrier address.
     var matrixAddressAdvertised = false;
@@ -307,6 +324,7 @@ extension _ConversationExchange on MessengerController {
       }
     } else {
       if (existing == null || existing.pendingVerification) return;
+      pathHint = _privatePathReceipt(existing);
       timing?.enter(ContactStage.decrypt);
       payload = await _crypto.decryptMessage(
         contact: existing,
@@ -354,6 +372,13 @@ extension _ConversationExchange on MessengerController {
             featureCapabilityVersion = 1;
           }
           requestPeerCapabilities = request == true;
+          if (pathHint != null &&
+              version == 1 &&
+              response == null &&
+              decodedExchange.containsKey('carrierAddresses')) {
+            final flag = decodedExchange['privatePathV1'];
+            offersPath = flag is int && flag > 0 && flag <= 7 ? flag : 0;
+          }
           matrixAddressAdvertised = true;
           peerMatrixAddress = MatrixAddress.fromJson(
             decodedExchange['matrixAddress'],
@@ -630,6 +655,9 @@ extension _ConversationExchange on MessengerController {
       }
       if (!samePairing()) return;
       var updated = _contactByDeviceId(invite.deviceId);
+      if (updated?.ownDevice == true && offersPath != null) {
+        pathHint?.call(offersPath, addressAt);
+      }
       if (updated != null && featureCapabilityVersion >= 1) {
         unawaited(_syncRatchetWithCapabilities(updated));
       }

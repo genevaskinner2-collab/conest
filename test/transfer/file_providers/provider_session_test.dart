@@ -262,6 +262,79 @@ void main() {
     expect(await nested, isNull);
   });
 
+  test('expiry inside the final policy check withholds bytes', () async {
+    final active = session();
+    var checks = 0;
+    store.retainsContent = true;
+    access.consent = true;
+    access.check = () {
+      if (++checks == 3) now = offer.expiresAtMs;
+    };
+    store.result.complete(_payload);
+    expect(await active.fetch(), isNull);
+    expect(checks, 3);
+    expect(active.checkpoint.progress, ProviderProgress.pending);
+    expect(active.receipt, isNull);
+  });
+
+  test('a receipt cannot outlive its final consent check', () async {
+    final active = session();
+    store.retainsContent = true;
+    access.consent = true;
+    store.result.complete(_payload);
+    expect(await active.fetch(), _payload);
+    access.check = () => now = offer.expiresAtMs;
+    expect(active.receipt, isNull);
+    access.check = null;
+    now--;
+    expect(active.receipt, isNull);
+  });
+
+  for (final shift in [-1, 60000]) {
+    test('a late read cannot cross a clock shift of $shift ms', () async {
+      final active = session();
+      final pending = active.fetch();
+      expect(store.started, isTrue);
+      now += shift;
+      store.result.complete(_payload);
+      expect(await pending, isNull);
+      expect(active.checkpoint.progress, ProviderProgress.pending);
+      expect(active.receipt, isNull);
+    });
+  }
+
+  testWidgets('admission spends the same timeout as the read', (tester) async {
+    final active = session();
+    store.retainsContent = true;
+    access.consent = true;
+    access.check = () {
+      access.check = null;
+      now += 59999;
+    };
+    final pending = active.fetch();
+    expect(store.started, isTrue);
+    expect(active.checkpoint.progress, ProviderProgress.pending);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(store.stopped, isTrue);
+    expect(await pending, isNull);
+    expect(active.checkpoint.progress, ProviderProgress.pending);
+    store.result.complete(_payload);
+    await tester.pump();
+    expect(active.receipt, isNull);
+  });
+
+  test('a completed object uses offer expiry for its receipt', () async {
+    final active = session();
+    store.result.complete(_payload);
+    expect(await active.fetch(), _payload);
+    now = offer.expiresAtMs - 1;
+    expect(active.receipt, offer.binding);
+    now++;
+    expect(active.receipt, isNull);
+    now--;
+    expect(active.receipt, isNull);
+  });
+
   for (final expired in [true, false]) {
     testWidgets('deadline retires stalled read, expired = $expired', (
       tester,

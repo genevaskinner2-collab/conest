@@ -125,6 +125,11 @@ final class TelegramBridgeLogin {
       identical(_batch, other?._batch);
 }
 
+/// No draft text or plugin output belongs in the user-facing error.
+final class TelegramFilterBlocked extends StateError {
+  TelegramFilterBlocked() : super('Telegram draft blocked.');
+}
+
 /// One version of a local composer. Its identity distinguishes a later edit
 /// even if the user types the original text again while a send is pending.
 final class TelegramDraft {
@@ -2931,8 +2936,7 @@ class TelegramClient extends ChangeNotifier {
     if (chats[chatId]?.canPost != true) {
       throw StateError('Telegram posting unavailable.');
     }
-    final peer = chats[chatId]!.userId;
-    final out = mods.outgoing(text, botChat: botUsers.contains(peer));
+    final out = _outgoing(chats[chatId]!, text);
     if (out == null) return false;
     if (out.length > 4096) {
       throw ArgumentError('Telegram messages are at most 4096 characters.');
@@ -2987,10 +2991,26 @@ class TelegramClient extends ChangeNotifier {
     );
   }
 
+  String? _outgoing(TgChat chat, String text) =>
+      mods.outgoing(text, botChat: botUsers.contains(chat.userId));
+
+  /// Apply the same rules as a new text message before opening a file picker
+  /// or requesting edit permission. An empty caption sends only the media
+  /// or removes an existing caption.
+  String filteredEditOrCaption(TgChat chat, String text) {
+    if (text.isEmpty || mods.plugins.isEmpty) return text;
+    final outgoing = _outgoing(chat, text);
+    if (outgoing == null || (outgoing != text && outgoing.length > 4096)) {
+      throw TelegramFilterBlocked();
+    }
+    return outgoing;
+  }
+
   Future<void> sendFile(
     int chatId,
     String path, {
     String caption = '',
+    String? reviewedCaption,
     int? replyTo,
     bool silent = false,
     TelegramDraft? draft,
@@ -3015,14 +3035,21 @@ class TelegramClient extends ChangeNotifier {
         : photo != null
         ? TgContentKind.photo
         : TgContentKind.document;
+    if (chat == null) throw StateError('Telegram target changed.');
+    final outgoing = filteredEditOrCaption(chat, caption);
+    if (reviewedCaption != null && reviewedCaption != outgoing) {
+      throw TelegramFilterBlocked();
+    }
     bool permitted() =>
         identical(login, bridgeLogin) &&
-        chat != null &&
         identical(chat, chats[chatId]) &&
         chat.permits(kind);
     Future<void> submit(Map<String, Object?> local) async {
       if (!permitted() || !(stillCurrent?.call() ?? true)) {
         throw StateError('Telegram target changed.');
+      }
+      if (filteredEditOrCaption(chat, caption) != outgoing) {
+        throw TelegramFilterBlocked();
       }
       final accepted = await _sendMessage(chatId, draft, {
         '@type': 'sendMessage',
@@ -3058,7 +3085,7 @@ class TelegramClient extends ChangeNotifier {
           } else ...{
             ..._photoInput(local, photo.width, photo.height),
           },
-          'caption': {'@type': 'formattedText', 'text': caption},
+          'caption': {'@type': 'formattedText', 'text': outgoing},
         },
       });
       if (!accepted) throw StateError('Telegram draft changed.');
@@ -3194,6 +3221,10 @@ class TelegramClient extends ChangeNotifier {
     if ((!caption && text.trim().isEmpty) || text.length > 4096) {
       throw ArgumentError('Invalid Telegram edit length.');
     }
+    final outgoing = filteredEditOrCaption(chat, text);
+    // Applying a replacement to the raw text would expose spoiler ranges
+    // or move their boundaries. Only an unchanged formatted edit is safe.
+    if (spoilerEdit != null && outgoing != text) throw TelegramFilterBlocked();
     await _changeRemote(
       chat,
       message,
@@ -3203,8 +3234,12 @@ class TelegramClient extends ChangeNotifier {
           hasCurrentTarget(message) &&
           (stillCurrent?.call() ?? true),
       submit: () async {
+        if (filteredEditOrCaption(chat, text) != outgoing) {
+          throw TelegramFilterBlocked();
+        }
         final formatted =
-            spoilerEdit?.formatted ?? {'@type': 'formattedText', 'text': text};
+            spoilerEdit?.formatted ??
+            {'@type': 'formattedText', 'text': outgoing};
         final result = await engine.send({
           '@type': caption ? 'editMessageCaption' : 'editMessageText',
           'chat_id': chatId,
@@ -3227,7 +3262,7 @@ class TelegramClient extends ChangeNotifier {
             updated.senderId != message.senderId ||
             updated.scheduled ||
             updated.content.kind != message.content.kind ||
-            updated.content.originalText != text ||
+            updated.content.originalText != outgoing ||
             !(spoilerEdit?.updated?.same(updated.content.spoilers) ??
                 updated.content.spoilers == null)) {
           throw StateError('Unexpected Telegram edit result.');
@@ -3474,19 +3509,71 @@ class TelegramClient extends ChangeNotifier {
     }
   }
 
+  // Only stop controls need to rebuild while a request is pending. The
+  // transfer and its bytes continue to follow updateFile across routes.
+  final _stopChanges = ValueNotifier<int>(0);
+  Listenable get downloadStops => _stopChanges;
+  bool stoppingDownload(int id) => _transfers.stopping(id);
+
   Future<void> cancelDownload(TgFile file) async {
-    _requireLogin();
-    await engine.send({
-      '@type': 'cancelDownloadFile',
-      'file_id': file.id,
-      'only_if_pending': false,
-    });
+    final login = _requireLogin();
+    final request = _transfers.beginStop(file);
+    try {
+      final reply = engine.send({
+        '@type': 'cancelDownloadFile',
+        'file_id': file.id,
+        'only_if_pending': false,
+      });
+      if (identical(login, bridgeLogin)) _stopChanges.value++;
+      if ((await reply)['@type'] != 'ok') {
+        throw StateError('Telegram transfer unavailable.');
+      }
+    } finally {
+      if (_transfers.finishStop(file.id, request) &&
+          identical(login, bridgeLogin)) {
+        _stopChanges.value++;
+      }
+    }
   }
+
+  int get activeDownloadCount =>
+      bridgeLogin == null ? 0 : _transfers.active.length;
 
   /// Files being downloaded now (the download manager).
   List<TgFile> get activeDownloads => bridgeLogin == null
       ? const []
       : _transfers.active.toList(growable: false);
+
+  /// Never trust a cached transfer's name or local path. Use only a current,
+  /// visible and unprotected document in the live history. The file index is
+  /// deliberately small, so a miss falls back to the file ID without a scan.
+  String? downloadName(TgFile transfer) {
+    if (bridgeLogin == null || !identical(files[transfer.id], transfer)) {
+      return null;
+    }
+    final location = _fileLocations[transfer.id]?.firstOrNull;
+    if (location == null) return null;
+    final chat = chats[location.chat];
+    final rows = _messages[location.chat];
+    if (chat == null || rows == null || location.index >= rows.length) {
+      return null;
+    }
+    final row = rows[location.index];
+    final file = row.content.file;
+    if (file == null ||
+        file.id != transfer.id ||
+        row.id != location.message ||
+        row.content.kind != TgContentKind.document ||
+        row.content.mediaSpoiler ||
+        !row.saveGranted ||
+        !TelegramMessageContext.available(chat, row) ||
+        !chat.access(row).external ||
+        !TelegramDocument.historyName(file.name) ||
+        mods.hidden(row)) {
+      return null;
+    }
+    return file.name;
+  }
 
   // Sponsored messages (required in channels) and tools.
 
@@ -3637,6 +3724,7 @@ class TelegramClient extends ChangeNotifier {
     _fileLocations.clear();
     _fileIndex.clear();
     _closed = true;
+    _stopChanges.dispose();
     _earlier?.close();
     _historyTurns.clear();
     _unreadAnchors.clear();

@@ -187,6 +187,7 @@ extension _ConversationHistoryWrite on MessengerController {
     String messageId, {
     ConversationKind kind = ConversationKind.direct,
     bool scoped = false,
+    List<Future<void>>? retiring,
   }) {
     if (_disposed || messageId.isEmpty) return;
     final owner = _directInboxOwner;
@@ -237,14 +238,17 @@ extension _ConversationHistoryWrite on MessengerController {
       inbound?.retryTimer?.cancel();
       _assembledAttachments.remove(attachmentId);
       _removeTransferSession(attachmentId);
-      unawaited(
-        _deleteAttachmentArtifacts(
-          attachmentId,
-          inbound: inbound,
-          outbound: outbound,
-          removed: previous[found].attachment,
-        ),
+      final cleanup = _deleteAttachmentArtifacts(
+        attachmentId,
+        inbound: inbound,
+        outbound: outbound,
+        removed: previous[found].attachment,
       );
+      if (retiring == null) {
+        unawaited(cleanup);
+      } else {
+        retiring.add(cleanup);
+      }
       // If this was the active outbound for the peer, free the slot and
       // pump the queue so the next pending attachment can dispatch. The
       // helper also drops poll cadence back to idle when the last

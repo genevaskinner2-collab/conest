@@ -1,8 +1,130 @@
 part of '../messenger_controller.dart';
 
+/// An authenticated block request can beat its resume control across two
+/// transports. Keep one window of indices, never bytes or remote endpoints.
+/// The first request fixes the deadline. Nothing wakes while paused.
+final class _PausedBlockWindow {
+  _PausedBlockWindow(this.opened, this.owner);
+
+  final DateTime opened;
+  final _PausedBlockOwner owner;
+  final blocks = <int, ({bool binary, int? limit})>{};
+
+  bool current(DateTime now, _PausedBlockOwner? live) =>
+      owner == live &&
+      !now.isBefore(opened) &&
+      now.difference(opened) < const Duration(seconds: 5);
+}
+
+typedef _PausedBlockOwner = ({
+  Object approval,
+  Object network,
+  String? pairing,
+  String? accountKey,
+  String? anchor,
+  GlobalConnectivityPreferences device,
+  ContactRoutingPreferences contact,
+  ContentRefusals peer,
+  NetworkCostClass cost,
+  int localTurn,
+  int peerTurn,
+});
+
 /// One encrypted attachment range. Discovery, adapter retries and the
 /// outer timeout must all belong to the same registered endpoint.
 extension _AttachmentDelivery on MessengerController {
+  // Key the temporary data only to the live transfer. Reopening its ID
+  // after cancellation or restore must never inherit earlier requests.
+  static final _pausedRequests = Expando<_PausedBlockWindow>();
+
+  _PausedBlockOwner? _pausedBlockOwner(
+    _OutboundAttachmentState state,
+    ContactRecord peer,
+  ) {
+    if (!_fileRoutesActive ||
+        _contactApprovalResets != 0 ||
+        state.pausedByMe ||
+        state.servesOwnDevice ||
+        peer.ownDevice ||
+        !identical(_outboundAttachments[state.descriptor.id], state)) {
+      return null;
+    }
+    final device = identity?.connectivity;
+    final live = _acceptedFileRecipient(state.recipient);
+    if (device == null ||
+        live == null ||
+        !peer.sameRecipientAs(live) ||
+        peer.pairingRequestId != live.pairingRequestId) {
+      return null;
+    }
+    return (
+      approval: _contactApprovalGeneration,
+      network: _blockNetwork,
+      pairing: live.pairingRequestId,
+      accountKey: live.accountKeyBase64,
+      anchor: live.accountAnchorDeviceId,
+      device: device,
+      contact: live.routing,
+      peer: live.peerContentRefusals,
+      cost: _networkCostClass,
+      localTurn: state.pauseTurn,
+      peerTurn: state.peerPauseTurn,
+    );
+  }
+
+  void _holdPausedBlock(
+    _OutboundAttachmentState state,
+    ContactRecord peer,
+    int index,
+    bool binary,
+    Map<String, dynamic> payload,
+  ) {
+    final limit = payload['maxIrohBytes'];
+    if (!state.pausedByPeer ||
+        index < 0 ||
+        index >= state.descriptor.effectiveChunkCount ||
+        (limit != null && (limit is! int || limit < 0))) {
+      return;
+    }
+    final owner = _pausedBlockOwner(state, peer);
+    if (owner == null) return;
+    final now = _now();
+    var window = _pausedRequests[state];
+    if (window == null || !window.current(now, owner)) {
+      _pausedRequests[state] = window = _PausedBlockWindow(now, owner);
+    }
+    final blocks = window.blocks;
+    if (blocks.length <
+            AttachmentPolicy.windowFor(state.descriptor.chunkSize) ||
+        blocks.containsKey(index)) {
+      blocks[index] = (binary: binary, limit: limit as int?);
+    }
+  }
+
+  void _resumePausedBlocks(_OutboundAttachmentState state, ContactRecord peer) {
+    final window = _pausedRequests[state];
+    if (window == null) return;
+    _pausedRequests[state] = null;
+    for (final entry in window.blocks.entries) {
+      if (state.paused ||
+          !window.current(_now(), _pausedBlockOwner(state, peer))) {
+        return;
+      }
+      // Re-enter the normal admission, source, route and handoff checks.
+      // The requester advertised its endpoint on the original request.
+      unawaited(
+        _handleAttachmentChunkRequest(peer, {
+          'attachmentId': state.descriptor.id,
+          'index': entry.key,
+          'senderIrohBinaryVersion': entry.value.binary ? 1 : 0,
+          if (entry.value.limit != null) 'maxIrohBytes': entry.value.limit,
+        }).catchError((Object _) {
+          appendDebugLog('Held block unavailable after resume.');
+        }),
+      );
+    }
+  }
+
   // A full file window can settle many PUTs in a single event loop turn.
   // Their failures all count but only one live check may own the route.
   static final _directChecks =

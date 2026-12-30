@@ -355,27 +355,6 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
     }
   }
 
-  Widget _field(
-    TextEditingController text,
-    String label,
-    Key key, {
-    bool obscure = false,
-    TextInputType? keyboardType,
-  }) => Padding(
-    padding: const EdgeInsets.only(bottom: 8),
-    child: TextField(
-      key: key,
-      controller: text,
-      enabled: !_busy,
-      obscureText: obscure,
-      keyboardType: keyboardType,
-      enableIMEPersonalizedLearning: false,
-      autocorrect: false,
-      enableSuggestions: false,
-      decoration: InputDecoration(labelText: label, isDense: true),
-    ),
-  );
-
   @override
   Widget build(BuildContext context) {
     final view = _view;
@@ -484,19 +463,6 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
     final login = client.bridgeLogin;
     final retry = client.retryChats;
     final master = widget.controller.identity?.notificationsEnabled ?? true;
-    Widget action(
-      String label,
-      Key key,
-      Future<void> Function() run, {
-      bool signIn = true,
-    }) => Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: FilledButton(
-        key: key,
-        onPressed: _busy ? null : () => _run(view, run, signIn: signIn),
-        child: Text(label),
-      ),
-    );
     void togglePhone() {
       if (!_visible(view) || _busy) return;
       setState(() {
@@ -536,6 +502,67 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
       return client.requestQrLogin(revision: challenge);
     }, signIn: true);
 
+    Widget prompt(
+      String key,
+      TextEditingController input,
+      String label,
+      Future<void> Function(String) submit, {
+      TextInputType? keyboardType,
+      bool obscure = false,
+      bool resend = false,
+    }) {
+      // The keyboard and Continue share the same operation. An old editing
+      // completion must never submit a newer value or a replacement prompt.
+      Future<void> proceed([String? submitted]) async {
+        final state = WidgetsBinding.instance.lifecycleState;
+        if (!mounted ||
+            _busy ||
+            !identical(view, _view) ||
+            state != null && state != AppLifecycleState.resumed ||
+            !TickerMode.valuesOf(context).enabled ||
+            submitted != null &&
+                (submitted.isEmpty || submitted != input.text)) {
+          return;
+        }
+        await _run(view, () {
+          final value = input.text;
+          if (!identical(input, _phone)) input.clear();
+          return submit(value);
+        }, signIn: true);
+      }
+
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: TextField(
+              key: ValueKey('telegram-$key-field'),
+              controller: input,
+              enabled: !_busy,
+              obscureText: obscure,
+              keyboardType: keyboardType,
+              textInputAction: TextInputAction.go,
+              onSubmitted: _busy ? null : proceed,
+              enableIMEPersonalizedLearning: false,
+              autocorrect: false,
+              enableSuggestions: false,
+              decoration: InputDecoration(labelText: label, isDense: true),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: FilledButton(
+              key: ValueKey('telegram-$key-continue'),
+              onPressed: _busy ? null : proceed,
+              child: Text(l10n.actionContinue),
+            ),
+          ),
+          if (resend && client.canRequestAnotherCode) requestCode(),
+        ],
+      );
+    }
+
     final step = _enterPhone ? TgAuth.waitPhone : client.auth;
     return [
       switch (step) {
@@ -548,108 +575,50 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
           ),
           title: Text(l10n.telegramConnecting),
         ),
-        TgAuth.closed || TgAuth.loggedOut => action(
-          l10n.uiRetry9F5CD8,
-          const ValueKey('telegram-restart-sign-in'),
-          service.start,
-          signIn: false,
+        TgAuth.closed || TgAuth.loggedOut => Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: FilledButton(
+            key: const ValueKey('telegram-restart-sign-in'),
+            onPressed: _busy ? null : () => _run(view, service.start),
+            child: Text(l10n.uiRetry9F5CD8),
+          ),
         ),
-        TgAuth.waitPhone => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _field(
-              _phone,
-              l10n.telegramPhoneField,
-              const ValueKey('telegram-phone-field'),
-            ),
-            action(
-              l10n.actionContinue,
-              const ValueKey('telegram-phone-continue'),
-              () => client.submitPhone(_phone.text, revision: challenge),
-            ),
-          ],
+        TgAuth.waitPhone => prompt(
+          'phone',
+          _phone,
+          l10n.telegramPhoneField,
+          (value) => client.submitPhone(value, revision: challenge),
+          keyboardType: TextInputType.phone,
         ),
-        TgAuth.waitEmail => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _field(
-              _email,
-              l10n.telegramEmailField,
-              const ValueKey('telegram-email-field'),
-              keyboardType: TextInputType.emailAddress,
-            ),
-            action(
-              l10n.actionContinue,
-              const ValueKey('telegram-email-continue'),
-              () {
-                final address = _email.text;
-                _email.clear();
-                return client.submitEmail(challenge!, address);
-              },
-            ),
-          ],
+        TgAuth.waitEmail => prompt(
+          'email',
+          _email,
+          l10n.telegramEmailField,
+          (value) => client.submitEmail(challenge!, value),
+          keyboardType: TextInputType.emailAddress,
         ),
-        TgAuth.waitEmailCode => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _field(
-              _code,
-              l10n.telegramEmailCodeField,
-              const ValueKey('telegram-email-code-field'),
-              obscure: true,
-            ),
-            action(
-              l10n.actionContinue,
-              const ValueKey('telegram-email-code-continue'),
-              () {
-                final code = _code.text;
-                _code.clear();
-                return client.submitEmailCode(challenge!, code);
-              },
-            ),
-            if (client.canRequestAnotherCode) requestCode(),
-          ],
+        TgAuth.waitEmailCode => prompt(
+          'email-code',
+          _code,
+          l10n.telegramEmailCodeField,
+          (value) => client.submitEmailCode(challenge!, value),
+          obscure: true,
+          resend: true,
         ),
-        TgAuth.waitCode => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _field(
-              _code,
-              l10n.telegramCodeField,
-              const ValueKey('telegram-code-field'),
-              obscure: true,
-            ),
-            action(
-              l10n.actionContinue,
-              const ValueKey('telegram-code-continue'),
-              () {
-                final code = _code.text;
-                _code.clear();
-                return client.submitCode(code, revision: challenge);
-              },
-            ),
-            if (client.canRequestAnotherCode) requestCode(),
-          ],
+        TgAuth.waitCode => prompt(
+          'code',
+          _code,
+          l10n.telegramCodeField,
+          (value) => client.submitCode(value, revision: challenge),
+          obscure: true,
+          resend: true,
         ),
-        TgAuth.waitPassword => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _field(
-              _password,
-              l10n.telegramPasswordField,
-              const ValueKey('telegram-password-field'),
-              obscure: true,
-            ),
-            action(
-              l10n.actionContinue,
-              const ValueKey('telegram-password-continue'),
-              () {
-                final password = _password.text;
-                _password.clear();
-                return client.submitPassword(password, revision: challenge);
-              },
-            ),
-          ],
+        TgAuth.waitPassword => prompt(
+          'password',
+          _password,
+          l10n.telegramPasswordField,
+          (value) => client.submitPassword(value, revision: challenge),
+          obscure: true,
         ),
         TgAuth.waitQr => Column(
           crossAxisAlignment: CrossAxisAlignment.start,

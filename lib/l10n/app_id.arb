@@ -2010,6 +2010,7 @@
   "devicesForwardFailed": "Perubahan gagal disimpan. Periksa perangkat dan akun, lalu coba lagi.",
   "devicesForwardStop": "Hentikan semua penerusan dengan perangkat ini",
   "devicesForwardStopHint": "Pesan dan tanda terima dalam antrean penerusan akan dibatalkan. Anda dapat mengizinkan akun lagi nanti.",
+  "devicesMatrixIdHint": "Periksa ID Matrix dari perangkat tertaut Anda. Hanya ID yang akan diisi. Masuk secara terpisah di perangkat ini. Perangkat lain akan tetap masuk.",
   "telegramInviteLink": "Tautan undangan Telegram",
   "telegramPublicGroup": "Grup publik",
   "telegramPrivateGroup": "Grup privat",

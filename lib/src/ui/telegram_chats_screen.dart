@@ -30,6 +30,7 @@ import '../telegram/telegram_search.dart';
 import '../telegram/telegram_video.dart';
 import 'horizontal_chip_row.dart';
 import 'courier_chat.dart';
+import 'message_info_dialog.dart';
 import 'route_visibility.dart';
 import 'file_metadata_consent.dart';
 import 'telegram_attachment.dart';
@@ -48,6 +49,7 @@ import 'telegram_video_screen.dart';
 import 'telegram_voice.dart';
 
 part 'telegram_context_screen.dart';
+part 'telegram_downloads.dart';
 
 Future<bool> _openTelegramDocument(
   MessengerController controller,
@@ -433,6 +435,7 @@ class _ChatRowExtent extends ListTile {
 
 class _TelegramChatRowsState extends State<_TelegramChatRows> {
   late final _text = widget.search ? TextEditingController() : null;
+  MaterialPageRoute<void>? _listPage;
   String _query = '';
   Object _revision = Object();
   bool _organizing = false;
@@ -561,7 +564,11 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
     );
   }
 
-  Future<void> _organize(TgChat chat, Object revision) async {
+  Future<void> _organize(
+    TgChat chat,
+    Object revision,
+    TgMessage? displayed,
+  ) async {
     bool current() =>
         mounted && identical(revision, _revision) && widget.current();
     if (_organizing || !current()) return;
@@ -569,6 +576,7 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
       widget.client,
       chat,
       widget.list,
+      displayed: displayed,
     );
     if (actions == null) return;
     final labels = l10nOf(context);
@@ -578,6 +586,12 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
             ? labels.telegramArchive
             : labels.telegramAllChats);
     final restore = actions.home == 'archive';
+    final canMarkRead = widget.search && actions.canMarkRead;
+    final canInspect =
+        widget.search &&
+        chat.kind != TgChatKind.secret &&
+        chat.kind != TgChatKind.other;
+    var inspect = false;
     _organizing = true;
     try {
       final selection = await showModalBottomSheet<TelegramListAction>(
@@ -588,11 +602,28 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 ListTile(
+                  key: canInspect
+                      ? const ValueKey('telegram-list-details')
+                      : null,
+                  leading: canInspect ? const Icon(Icons.info_outline) : null,
                   title: Text(
                     telegramChatTitle(context, chat),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
+                  subtitle: canInspect
+                      ? Text(labels.uiChatDetails15DAEC)
+                      : null,
+                  onTap: !canInspect
+                      ? null
+                      : () {
+                          if (!context.mounted ||
+                              !allContainingRoutesCurrent(context)) {
+                            return;
+                          }
+                          inspect = true;
+                          Navigator.pop(context);
+                        },
                 ),
                 SwitchListTile(
                   key: const ValueKey('telegram-pin'),
@@ -602,6 +633,18 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
                   onChanged: (_) =>
                       Navigator.pop(context, TelegramListAction.togglePin),
                 ),
+                if (canMarkRead)
+                  ListTile(
+                    key: const ValueKey('telegram-list-mark-read'),
+                    leading: const Icon(Icons.mark_email_read_outlined),
+                    title: Text(labels.notificationMarkRead),
+                    onTap: () {
+                      if (context.mounted &&
+                          allContainingRoutesCurrent(context)) {
+                        Navigator.pop(context, TelegramListAction.markRead);
+                      }
+                    },
+                  ),
                 SwitchListTile(
                   key: const ValueKey('telegram-toggle-unread'),
                   secondary: const Icon(Icons.mark_email_unread_outlined),
@@ -631,7 +674,21 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
           ),
         ),
       );
-      if (selection == null || !current()) return;
+      if (!current()) return;
+      if (inspect) {
+        final login = widget.login;
+        if (login == null || !actions.current) return;
+        final profile = TelegramProfile(widget.client, login, chat: chat);
+        await _openListPage(
+          (client, active) => TelegramProfileScreen(
+            profile: profile,
+            session: client,
+            current: active,
+          ),
+        );
+        return;
+      }
+      if (selection == null) return;
       var accepted = false;
       try {
         accepted = await actions.apply(selection, stillCurrent: current);
@@ -648,8 +705,50 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
     }
   }
 
+  Future<void> _openDownloads() => _openListPage(
+    (client, active) =>
+        _TelegramDownloadsScreen(client: client, current: active),
+  );
+
+  /// Neither profile lookup nor download management opens a conversation.
+  Future<void> _openListPage(
+    Widget Function(TelegramClient client, bool Function() active) buildPage,
+  ) async {
+    if (!mounted || !widget.search || !widget.current() || _listPage != null) {
+      return;
+    }
+    final client = widget.client;
+    final login = widget.login;
+    if (login == null || !identical(login, client.bridgeLogin)) return;
+    late final MaterialPageRoute<void> route;
+    bool active() =>
+        mounted &&
+        identical(_listPage, route) &&
+        identical(widget.client, client) &&
+        identical(client.bridgeLogin, login);
+    route = MaterialPageRoute<void>(
+      allowSnapshotting: false,
+      builder: (_) => buildPage(client, active),
+    );
+    _listPage = route;
+    try {
+      await Navigator.of(context).push(route);
+    } finally {
+      if (identical(_listPage, route)) _listPage = null;
+    }
+  }
+
   @override
   void dispose() {
+    // Login and profile changes retire this list even under an opaque route.
+    // Remove only its own route, leaving any newer dialog in place.
+    final route = _listPage;
+    _listPage = null;
+    if (route != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (route.isActive) route.navigator?.removeRoute(route);
+      });
+    }
     _text?.dispose();
     super.dispose();
   }
@@ -719,6 +818,10 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
               if (index == shown.length) return Center(child: next);
               final chat = shown[index];
               final last = chat.lastMessage;
+              final preview =
+                  widget.client.showsPreview(widget.login, chat, last)
+                  ? telegramPreview(context, last)
+                  : '';
               // Resolve only the presence of a local unsent draft when
               // returning to this list. Never render its private contents.
               final draft = _hasDraft(chat);
@@ -746,15 +849,17 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
                   overflow: TextOverflow.ellipsis,
                 ),
                 subtitle: Text(
-                  widget.client.showsPreview(widget.login, chat, last)
-                      ? telegramPreview(context, last)
-                      : '',
+                  preview,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
                 trailing: _activity(context, chat),
                 onLongPress: () {
-                  if (selectable(chat)) unawaited(_organize(chat, revision));
+                  if (selectable(chat)) {
+                    unawaited(
+                      _organize(chat, revision, preview.isEmpty ? null : last),
+                    );
+                  }
                 },
                 onTap: () {
                   if (selectable(chat)) widget.open(chat);
@@ -808,6 +913,17 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
               ),
             ),
             _filterMenu(context, revision),
+            if (widget.login != null)
+              IconButton(
+                key: const ValueKey('telegram-downloads'),
+                tooltip: l10n.telegramDownloads,
+                onPressed: _openDownloads,
+                icon: Badge.count(
+                  count: widget.client.activeDownloadCount,
+                  isLabelVisible: widget.client.activeDownloadCount > 0,
+                  child: const Icon(Icons.downloading_outlined),
+                ),
+              ),
             IconButton(
               key: const ValueKey('telegram-new-chat'),
               tooltip: l10n.uiNewChat009BF6,
@@ -901,8 +1017,6 @@ class _TelegramChatScreenState extends State<_ChatSession>
   bool _picking = false;
   final _scroll = ScrollController();
   final _viewportKey = GlobalKey();
-  final _stoppingDownloads = <int>{};
-  final _stopCount = ValueNotifier<int>(0);
   final _newestKey = GlobalKey();
   late final _service = widget.controller.telegram;
   late final TelegramClient? _opened;
@@ -1244,7 +1358,6 @@ class _TelegramChatScreenState extends State<_ChatSession>
     final client = _client;
     _retired = true;
     if (client != null) unawaited(client.closeChat(widget.chatId));
-    _stopCount.dispose();
     _scroll.dispose();
     _text.dispose();
     super.dispose();
@@ -1454,9 +1567,12 @@ class _TelegramChatScreenState extends State<_ChatSession>
 
   void _toast(Object error) {
     if (!mounted) return;
+    final message = error is TelegramFilterBlocked
+        ? l10nOf(context).telegramFilterBlocked
+        : describeActionError(error);
     ScaffoldMessenger.of(
       context,
-    ).showSnackBar(SnackBar(content: Text(describeActionError(error))));
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _run(
@@ -1964,6 +2080,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
 
     final labels = l10nOf(context);
     Future<void> pickAndSend() async {
+      final text = caption.trim();
+      final reviewedCaption = client.filteredEditOrCaption(chat, text);
       final FilePickerResult? picked;
       try {
         picked = await _withFilePicker(
@@ -1985,6 +2103,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
       if (!sameDraft() || (reply != null && !client.hasCurrentTarget(reply))) {
         _toast(StateError(labels.uiNotSentBE2B9D));
         return;
+      }
+      if (client.filteredEditOrCaption(chat, text) != reviewedCaption) {
+        throw TelegramFilterBlocked();
       }
       final path = picked.files.singleOrNull?.path;
       if (path == null || path.trim().isEmpty) {
@@ -2042,11 +2163,14 @@ class _TelegramChatScreenState extends State<_ChatSession>
               draft: saved,
               photo: photo,
               video: video,
-              caption: caption.trim(),
+              caption: text,
+              reviewedCaption: reviewedCaption,
               replyTo: reply?.id,
             );
           },
         );
+      } on TelegramFilterBlocked {
+        rethrow;
       } catch (error) {
         throw StateError(
           labels.uiCouldNotSendAttachmentValueEFF771(
@@ -2793,17 +2917,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
         message.content.file?.id == transfer.id &&
         transfer.downloading &&
         !transfer.downloaded;
-    if (!current() || !_stoppingDownloads.add(transfer.id)) return;
-    _stopCount.value = _stoppingDownloads.length;
+    if (!current() || client.stoppingDownload(transfer.id)) return;
     try {
       // TDLib cancels by file ID. Wait for updateFile to change the display
       // on every message that references this same transfer.
       await client.cancelDownload(transfer);
     } catch (error) {
       if (current()) _toast(error);
-    } finally {
-      _stoppingDownloads.remove(transfer.id);
-      if (mounted) _stopCount.value = _stoppingDownloads.length;
     }
   }
 
@@ -3093,11 +3213,11 @@ class _TelegramChatScreenState extends State<_ChatSession>
             content.kind != TgContentKind.sticker)
           Text(content.typeName.isEmpty ? '…' : content.typeName),
         if (transfer != null && transfer.downloading && !transfer.downloaded)
-          ValueListenableBuilder<int>(
-            valueListenable: _stopCount,
-            builder: (context, _, _) => TextButton(
+          ListenableBuilder(
+            listenable: client.downloadStops,
+            builder: (context, _) => TextButton(
               key: ValueKey('telegram-stop-${message.id}'),
-              onPressed: _stoppingDownloads.contains(transfer.id)
+              onPressed: client.stoppingDownload(transfer.id)
                   ? null
                   : () => _stopDownload(client, chat, message, transfer),
               child: Text(l10n.telegramStopDownload),
@@ -3527,14 +3647,21 @@ class _TelegramChatScreenState extends State<_ChatSession>
                       if (!current() || _busy) return;
                       final schedule = TelegramSchedule(client, chat);
                       if (!schedule.current) return;
+                      final canary = widget.canaryFeatures;
+                      final session = _service;
                       Navigator.of(context).push(
                         MaterialPageRoute<void>(
                           allowSnapshotting: false,
                           builder: (_) => TelegramScheduleScreen(
                             schedule: schedule,
-                            session: _service,
+                            canaryFeatures: canary,
+                            session: session,
                             current: () =>
-                                _current() && identical(client, _client),
+                                _current() &&
+                                identical(client, _client) &&
+                                identical(session, _service) &&
+                                session.ownsClient(client) &&
+                                canary == widget.canaryFeatures,
                           ),
                         ),
                       );

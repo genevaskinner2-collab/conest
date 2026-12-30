@@ -298,6 +298,7 @@ extension _PrivateHolderRouting on MessengerController {
         var enabled = 0;
         var relay = 0;
         var resting = busy;
+        var alternate = false;
         for (final kind in observations.keys) {
           final bit = _carrierBit(kind);
           if (peer.carrierAddress(kind) != null) reachable |= bit;
@@ -310,7 +311,13 @@ extension _PrivateHolderRouting on MessengerController {
                   ?.statsFor(peer.deviceId, kind)
                   ?.coolingAt(now) ??
               false) {
-            resting |= bit;
+            if (mode == PrivateHolderMode.relay &&
+                row.routes.contains(kind) &&
+                _preferPrivatePath(peer, kind, now)) {
+              alternate = true;
+            } else {
+              resting |= bit;
+            }
           }
         }
         final age = scores[peer.deviceId]?.heardAgo;
@@ -322,7 +329,9 @@ extension _PrivateHolderRouting on MessengerController {
             relay: relay,
             busy: resting,
             otherRoute: age != null && _otherHolderPath(row, now),
-            failing: _transportRegistry?.failingToReach(peer.deviceId) ?? false,
+            failing:
+                !alternate &&
+                (_transportRegistry?.failingToReach(peer.deviceId) ?? false),
             gatewayRank: ranks[peer.deviceId] ?? 0,
             heardAgo: age,
           ),
@@ -395,19 +404,25 @@ extension _PrivateHolderRouting on MessengerController {
   /// device carries for, only their own envelopes, within quotas. Returns
   /// whether the request is settled (accepted or malformed); a request
   /// refused for now is not, so its retry can succeed later.
-  Future<bool> _handleForwardRequest(RelayEnvelope envelope) async {
+  Future<bool> _handleForwardRequest(
+    RelayEnvelope envelope, {
+    _PrivateTerminal? terminal,
+  }) async {
     final sender = _contactByDeviceId(envelope.senderDeviceId);
     if (sender == null || sender.isArchived || !sender.canSendOutbound) {
       return true;
     }
     // Contacts the user agreed to carry for, and this account's own
     // (confirmed) devices: a mesh of one's own devices.
-    final permitted = _forwardRequestPermission(sender);
+    final permitted = terminal == null
+        ? _forwardRequestPermission(sender)
+        : terminal.permitted;
     if (permitted == null) {
       appendDebugLog('Not carrying for ${sender.alias}: not allowed.');
       return false;
     }
     final Object? decoded;
+    late int wireBytes;
     try {
       final plaintext = await _crypto.decryptMessage(
         contact: sender,
@@ -416,6 +431,25 @@ extension _PrivateHolderRouting on MessengerController {
       if (!permitted()) return false;
       if (plaintext.length > 96 * 1024) return true;
       decoded = jsonDecode(plaintext);
+      if (decoded is Map<String, dynamic> && decoded['v'] == 2) {
+        if (terminal != null ||
+            !sender.ownDevice ||
+            !MeshOwner.isPrivatePathNative ||
+            envelope.protocolVersion == 1 ||
+            envelope.senderAccountId != sender.accountId ||
+            envelope.recipientDeviceId != identity?.deviceId ||
+            envelope.conversationId !=
+                _crypto.conversationIdFor(sender.deviceId)) {
+          return true;
+        }
+        wireBytes = utf8.encode(plaintext).length;
+        return await _receivePrivatePacket(
+          sender,
+          decoded,
+          wireBytes,
+          permitted,
+        );
+      }
     } on FormatException {
       return true;
     }
@@ -450,24 +484,35 @@ extension _PrivateHolderRouting on MessengerController {
       appendDebugLog('Refused a malformed forward from ${sender.alias}.');
       return true;
     }
+    if (terminal != null &&
+        (terminal.members.contains(to) ||
+            envelope.messageId != 'fwd-${inner.messageId}' ||
+            terminal.content != contentClassOfEnvelope(inner.kind) ||
+            !terminal.permitted())) {
+      return false;
+    }
     if (to == me.deviceId) {
       // It was for this device after all.
       await _processEnvelopes([inner], route: MessageRoute.viaContact);
       return true;
     }
     if (!_forwardDestinationAllowed(to)) return true;
-    return _queueForward(
+    final accepted = await _queueForward(
       PendingForward(
         fromDeviceId: sender.deviceId,
         toDeviceId: to,
         envelope: inner,
-        ownerBinding: _forwardBinding(inner),
+        ownerBinding: terminal == null
+            ? _forwardBinding(inner)
+            : _pairBinding(sender.deviceId, to, terminal.kind),
         hints: _sanitizedForwardHints(rawHints),
         receivedAt: _now(),
       ),
       size: frame.bytes,
       permit: permitted,
     );
+    if (accepted) terminal?.accepted();
+    return accepted;
   }
 
   /// Publish the new envelope and its charge atomically. Neither the drain
@@ -866,6 +911,37 @@ extension _PrivateHolderRouting on MessengerController {
       final holderCarriers = member == null
           ? null
           : <TransportKind, HolderTurn>{};
+      RelayEnvelope? terminalRequest;
+      Future<_DeliveryRoute?> tryPrivate({required bool coolingOnly}) async {
+        final request = terminalRequest;
+        if (request == null ||
+            holderCarriers == null ||
+            !holderCurrent() ||
+            !MeshOwner.isPrivatePathNative) {
+          return null;
+        }
+        for (final kind in holderCarriers.keys) {
+          if (tried >= 3) break;
+          if (coolingOnly && !_preferPrivatePath(forwarder, kind, _now())) {
+            continue;
+          }
+          try {
+            final path = await _tryPrivatePath(
+              request,
+              forwarder,
+              kind,
+              content,
+              requireHolder,
+              () => tried++,
+            );
+            if (path != null) return path;
+          } catch (_) {
+            requireTarget();
+          }
+        }
+        return null;
+      }
+
       try {
         requireHolder();
         if (holderCarriers != null) {
@@ -925,6 +1001,14 @@ extension _PrivateHolderRouting on MessengerController {
           }),
         );
         requireHolder();
+        terminalRequest = request;
+        if (holderCarriers != null &&
+            MeshOwner.isPrivatePathNative &&
+            _forwards.paths.routes.isNotEmpty) {
+          final path = await tryPrivate(coolingOnly: true);
+          if (path != null) return path;
+          requireHolder();
+        }
         final route = await _deliverToContact(
           contact: forwarder,
           recipientDeviceId: forwarder.deviceId,
@@ -955,6 +1039,8 @@ extension _PrivateHolderRouting on MessengerController {
         // An unavailable holder can still have an eligible replacement.
         requireTarget();
         if (error is! TransportSendCancelled) {
+          final path = await tryPrivate(coolingOnly: false);
+          if (path != null) return path;
           appendDebugLog(
             'Forwarder ${forwarder.alias} not reached: '
             '${_boundedLogValue(error.toString(), 160)}',

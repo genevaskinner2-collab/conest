@@ -13,6 +13,14 @@ typedef _DispatchNative = Int64 Function(Int64, Int64, Int64, Int64, Int64);
 typedef _Dispatch = int Function(int, int, int, int, int);
 typedef ProviderWindow = ({int pieces, int timeoutMs});
 
+enum ProviderReadPhase { pending, reading, cancelled, received }
+
+enum ProviderReadEvent { claim, release, cancel, check, commit, receipt }
+
+enum ProviderMailAction { wait, request, send, download }
+
+typedef ProviderMailWindow = ({ProviderMailAction action, int remainingMs});
+
 enum RelayDispatch { stop, waitForChange, initial, stalled, wait }
 
 enum RelayResume { stop, put, query, reuse }
@@ -47,6 +55,9 @@ abstract final class ProviderCoordinator {
   static final _native = _load();
   static bool get isNative => _native != null;
   static bool get nativeClaims => _native?.claim != null;
+  static bool get nativeSessions => _native?.session != null;
+  static bool get nativeAttempts => _native?.attempt != null;
+  static bool get nativeMail => _native?.mail != null;
   static bool get nativeDispatch => _native?.dispatch != null;
   static bool get nativeDispatchAfter => _native?.dispatchAfter != null;
   static bool get nativePair => _native?.pair != null;
@@ -64,6 +75,9 @@ abstract final class ProviderCoordinator {
     _Step plan,
     _Step retry,
     _Step? claim,
+    _Dispatch? session,
+    _Destination? attempt,
+    _Dispatch? mail,
     _Dispatch? dispatch,
     _Dispatch? dispatchAfter,
     _Step? pair,
@@ -81,6 +95,9 @@ abstract final class ProviderCoordinator {
     const planName = 'conest_provider_plan_v1';
     const retryName = 'conest_provider_retry_v1';
     const claimName = 'conest_provider_claim_v1';
+    const sessionName = 'conest_provider_session_v1';
+    const attemptName = 'conest_provider_attempt_v1';
+    const mailName = 'conest_provider_mail_v1';
     const dispatchName = 'conest_provider_dispatch_v1';
     const dispatchAfterName = 'conest_provider_dispatch_v2';
     const pairName = 'conest_provider_pair_v1';
@@ -127,6 +144,51 @@ abstract final class ProviderCoordinator {
               claim(2, 4, 1) != ProviderClaimAction.otherBinding.index ||
               claim(7, 0, 0) != ProviderClaimAction.accepted.index)) {
         throw StateError('Provider claim ABI mismatch');
+      }
+      final attempt = library.providesSymbol(attemptName)
+          ? library.lookupFunction<_DestinationNative, _Destination>(
+              attemptName,
+              isLeaf: true,
+            )
+          : null;
+      if (attempt != null &&
+          (attempt(2, 3, 5, 6) != 3 ||
+              attempt(2, 4, 3, 6) != 0 ||
+              attempt(2, 3, 8, 6) != 0 ||
+              attempt(1, 1, 1, 60001) != 0)) {
+        throw StateError('Provider attempt ABI mismatch');
+      }
+      final session = library.providesSymbol(sessionName)
+          ? library.lookupFunction<_DispatchNative, _Dispatch>(
+              sessionName,
+              isLeaf: true,
+            )
+          : null;
+      if (session != null &&
+          (session(0, 0, 0, 0, 0) != 2 ||
+              session(1, 1, 0, 0, 0) != 1 ||
+              session(1, 2, 0, 0, 0) != 3 ||
+              session(1, 3, 0, 0, 1) != 2 ||
+              session(1, 4, 0, 1, 2) != 4 ||
+              session(3, 5, 1, 1, 2) != 4 ||
+              session(1, 4, 1, 2, 2) != 0 ||
+              session(3, 5, 2, 1, 3) != 0)) {
+        throw StateError('Provider session ABI mismatch');
+      }
+      final mail = library.providesSymbol(mailName)
+          ? library.lookupFunction<_DispatchNative, _Dispatch>(
+              mailName,
+              isLeaf: true,
+            )
+          : null;
+      if (mail != null &&
+          (mail(1, 131072, 15, 0, 0) != (900000 << 2 | 1) ||
+              mail(34, 1, 0, 1, 1) != 6 ||
+              mail(39, 1, 0, 1, 1) != 7 ||
+              mail(50, 1, 0, 1, 1) != 4 ||
+              mail(34, 1, 0, 1, 900000) != 0 ||
+              mail(2, 1, 0, 0, 0) != 0)) {
+        throw StateError('Provider mail ABI mismatch');
       }
       final dispatch = library.providesSymbol(dispatchName)
           ? library.lookupFunction<_DispatchNative, _Dispatch>(
@@ -286,6 +348,9 @@ abstract final class ProviderCoordinator {
         plan: plan,
         retry: retry,
         claim: claim,
+        session: session,
+        attempt: attempt,
+        mail: mail,
         dispatch: dispatch,
         dispatchAfter: dispatchAfter,
         pair: pair,
@@ -301,6 +366,129 @@ abstract final class ProviderCoordinator {
       );
     }
     return null;
+  }
+
+  /// One transient reader per object. A local receipt is valid only through
+  /// offer expiry. The earlier attempt timeout applies to reads and commits.
+  static ProviderReadPhase? advanceRead(
+    ProviderReadPhase phase,
+    ProviderReadEvent event, {
+    int observedMs = 0,
+    int nowMs = 0,
+    int deadlineMs = 0,
+  }) {
+    final native = _native?.session;
+    if (native != null) {
+      final next = native(
+        phase.index,
+        event.index,
+        observedMs,
+        nowMs,
+        deadlineMs,
+      );
+      if (next == 0) return null;
+      if (next < 1 || next > ProviderReadPhase.values.length) {
+        throw StateError('Invalid provider session phase');
+      }
+      return ProviderReadPhase.values[next - 1];
+    }
+
+    // Components predating the read lifecycle expose the byte plan only.
+    if (observedMs < 0 || nowMs < 0 || deadlineMs < 0) return null;
+    final current = observedMs <= nowMs && nowMs < deadlineMs;
+    return switch (event) {
+      ProviderReadEvent.claim when phase == ProviderReadPhase.pending =>
+        ProviderReadPhase.reading,
+      ProviderReadEvent.release when phase == ProviderReadPhase.reading =>
+        ProviderReadPhase.pending,
+      ProviderReadEvent.cancel
+          when phase == ProviderReadPhase.pending ||
+              phase == ProviderReadPhase.reading =>
+        ProviderReadPhase.cancelled,
+      ProviderReadEvent.check
+          when phase == ProviderReadPhase.reading && current =>
+        phase,
+      ProviderReadEvent.commit
+          when phase == ProviderReadPhase.reading && current =>
+        ProviderReadPhase.received,
+      ProviderReadEvent.receipt
+          when phase == ProviderReadPhase.received && current =>
+        phase,
+      _ => null,
+    };
+  }
+
+  /// The account owner checks the authenticated direct offer and selected
+  /// mailbox. Only a fresh receiver review can begin a request lifetime.
+  /// Wait keeps existing work alive without authorizing another handoff.
+  static ProviderMailWindow? mailWindow({
+    required bool receiver,
+    required bool requested,
+    required bool announced,
+    required bool active,
+    required bool attempted,
+    required int plainBytes,
+    required int otherRequests,
+    required int elapsedMs,
+    required int? remainingMs,
+  }) {
+    final native = _native?.mail;
+    if (native != null) {
+      final flags =
+          (receiver ? 1 : 0) |
+          (requested ? 2 : 0) |
+          (announced ? 4 : 0) |
+          (active ? 8 : 0) |
+          (attempted ? 16 : 0) |
+          (remainingMs != null ? 32 : 0);
+      final result = native(
+        flags,
+        plainBytes,
+        otherRequests,
+        elapsedMs,
+        remainingMs ?? 0,
+      );
+      if (result == 0) return null;
+      final left = result >> 2;
+      if (left <= 0 ||
+          left > 900000 ||
+          (remainingMs != null && left != remainingMs)) {
+        throw StateError('Invalid provider mail lifetime');
+      }
+      return (action: ProviderMailAction.values[result & 3], remainingMs: left);
+    }
+
+    // Older components have the generic window and claim policy only.
+    const lifetime = 15 * 60 * 1000;
+    final left = remainingMs ?? lifetime;
+    if (plainBytes <= 0 ||
+        plainBytes > 131072 ||
+        otherRequests < 0 ||
+        otherRequests >= 16 ||
+        (remainingMs == null && requested) ||
+        left <= 0 ||
+        elapsedMs < 0 ||
+        elapsedMs > lifetime - left) {
+      return null;
+    }
+    if (receiver) {
+      if (attempted || (active && !announced) || (announced && !requested)) {
+        return null;
+      }
+      final action = !requested
+          ? ProviderMailAction.request
+          : announced && !active
+          ? ProviderMailAction.download
+          : ProviderMailAction.wait;
+      return (action: action, remainingMs: left);
+    }
+    if (!requested || announced) return null;
+    return (
+      action: active || attempted
+          ? ProviderMailAction.wait
+          : ProviderMailAction.send,
+      remainingMs: left,
+    );
   }
 
   /// Never issue a new GET while the server is paused. Existing authorized
@@ -747,6 +935,34 @@ abstract final class ProviderCoordinator {
       throw StateError('Invalid provider window');
     }
     return (pieces: pieces, timeoutMs: timeout);
+  }
+
+  /// Remaining time in one admitted command. No later stage can reset
+  /// the timeout already bounded by the owner and the offer.
+  static int attemptLeft({
+    required int openedMs,
+    required int observedMs,
+    required int nowMs,
+    required int timeoutMs,
+  }) {
+    final native = _native?.attempt;
+    if (native != null) {
+      final value = native(openedMs, observedMs, nowMs, timeoutMs);
+      if (value != 0 && (value < 0 || value > min(60000, timeoutMs))) {
+        throw StateError('Invalid provider attempt lifetime');
+      }
+      return value;
+    }
+
+    // Older components provide the initial plan only.
+    if (openedMs < 0 ||
+        observedMs < openedMs ||
+        nowMs < observedMs ||
+        timeoutMs <= 0 ||
+        timeoutMs > 60000) {
+      return 0;
+    }
+    return max(0, timeoutMs - (nowMs - openedMs));
   }
 
   /// Only for a content-addressed PUT with the original read secret.
