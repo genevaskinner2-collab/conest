@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 and Telegram spoiler compatibility on 06d8f51c
+run-name: Matrix browser redirect lifecycle on 06d8f51c
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ concurrency:
 jobs:
   focused:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 15
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -76,262 +76,199 @@ jobs:
           assert len({tests[i] for i in done})==len(done)
           if mode=='negative':
               assert ok is False and len(done)==2 and all(v in ('failure','error') for v in done.values())
-          elif mode=='integrated':
-              assert counts=={'settings_core_test.dart':5, 'telegram_voice_playback_test.dart':13}
-          elif mode=='spoiler':
-              assert counts=={'telegram_spoilers_test.dart':27}
-          elif mode=='quota':
-              assert counts['sync_accounting_recovery_test.dart']==47 and counts['sync_accounting_storage_test.dart']==24 and counts['sync_accounting_reconcile_test.dart']==6 and counts['sync_quota_test.dart']==50
+              assert counts=={'matrix_oauth_test.dart':2}
+          elif mode=='listener':
+              assert counts=={'matrix_oauth_test.dart':5}
+          elif mode=='service':
+              assert counts=={'matrix_service_test.dart':2}
+          else: raise AssertionError(mode)
           if mode!='negative': assert ok is True and set(done.values())=={'success'}
           PY
           cat > "$RUNNER_TEMP/run-suite" <<'SH'
           #!/bin/bash
           set -euo pipefail
           mode=$1
-          flag=$2
-          shift 2
-          native=()
-          if [[ $flag == 1 ]]; then native=(CONEST_NATIVE_LIBRARY="$PWD/target/debug/libconest_native.so"); fi
+          shift
           status=0
           sudo unshare --net /bin/bash -ec '
             ip link set lo up
-            exec sudo -H -u "$1" -- env "${@:2}"
-          ' offline "$(id -un)" "${native[@]}" CONEST_TELEGRAM_NATIVE="$flag" CONEST_SETTINGS_NATIVE="$flag" CONEST_SETTINGS_PROJECTION_NATIVE="$flag" CONEST_QUOTA_NATIVE="$flag" CONEST_ACCOUNTING_NATIVE="$flag" CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$(command -v flutter)" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --reporter json "$@" > "$RUNNER_TEMP/output" || status=$?
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --reporter json "${@:3}"
+          ' offline "$(id -un)" "$(command -v flutter)" "$@" > "$RUNNER_TEMP/output" || status=$?
           python3 "$RUNNER_TEMP/results.py" "$mode" "$RUNNER_TEMP/output"
           if [[ $mode == negative ]]; then test "$status" -ne 0; else exit "$status"; fi
           SH
           chmod 700 "$RUNNER_TEMP/run-suite"
-      - name: Linux build prerequisites
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y cmake clang pkg-config libasound2-dev libudev-dev libdbus-1-dev
-          rustc --version
-          cargo --version
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: offline-attachment-debug
-      - name: Build original native crate and verify loaded identity
-        id: native
+      - name: Confirm malformed callback and premature success before repair
         run: |
           set -euo pipefail
-          test "$CONEST_BUILD_ID" = "$(git rev-parse HEAD)"
-          cargo build --locked -p conest_native --lib
-          sha256sum target/debug/libconest_native.so
-          python3 - <<'PY'
-          import ctypes, os
-          lib=ctypes.CDLL(os.path.abspath("target/debug/libconest_native.so"))
-          get=lib.conest_build_identity_v1
-          get.argtypes=[ctypes.c_uint32]
-          get.restype=ctypes.c_uint8
-          rev=os.environ['CONEST_BUILD_ID'].encode()
-          assert bytes(get(i) for i in range(len(rev)+1))==rev+b'\0'
-          print("Loaded native and core identity",rev.decode())
-          PY
-      - name: Strict linked acceptance with discovery check
-        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          result="$RUNNER_TEMP/strict.jsonl"
-          status=0
-          sudo unshare --net /bin/bash -ec '
-            ip link set lo up
-            exec sudo -H -u "$1" -- env CONEST_NATIVE_LIBRARY="$PWD/target/debug/libconest_native.so" CONEST_ENVELOPE_NATIVE=1 CONEST_VAULT_ACCELERATION=1 CONEST_HISTORY_ORDER_NATIVE=1 CONEST_HISTORY_WINDOW_NATIVE=1 CONEST_HISTORY_DIGEST_NATIVE=1 CONEST_SERVICE_NATIVE=1 CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --dart-define=M33_ACCEPTANCE=true --reporter json --name "M33 (delayed history after deletion|contact state after vault restart|transfer integrity)" test/messenger_controller_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)" > "$result" || status=$?
-          python3 - "$result" <<'PY'
-          import json, sys
-          expected = {f'M33 {group} {case}' for group, cases in [
-              ('delayed history after deletion', 'saved-live direct-live saved-off direct-off saved-restart direct-restart'),
-              ('contact state after vault restart', 'control peerRemoved localRemoved reapproved'),
-              ('transfer integrity', 'automatic manual cache'),
-          ] for case in cases.split()}
-          seen, outcomes, complete = {}, {}, False
-          for line in open(sys.argv[1]):
-              if not line.startswith('{'): continue
-              e = json.loads(line)
-              if e.get('type') == 'done':
-                  complete = e.get('success') is True
-              if e.get('type') == 'testStart':
-                  for name in expected:
-                      if e['test']['name'].endswith(name):
-                          seen[e['test']['id']] = name
-              if e.get('type') == 'error': print(e.get('error','')[:500])
-              if e.get('type') == 'testDone' and e['testID'] in seen:
-                  n = seen[e['testID']]
-                  assert n not in outcomes, n
-                  outcomes[n] = 'hidden' if e.get('hidden') else 'skipped' if e.get('skipped') else e['result']
-                  print(n, outcomes[n])
-          print('Discovered',len(seen),'missing',sorted(expected-set(seen.values())))
-          print('Unfinished',sorted(set(seen.values())-outcomes.keys()),'complete',complete)
-          assert complete
-          assert len(seen) == 13 and outcomes.keys() == expected and set(outcomes.values()) == {'success'}
-          PY
-          exit "$status"
-      - name: Check exact a7735ed4 files and run spoiler tests on both backends
-        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          patch="$RUNNER_TEMP/sections.patch"
+          patch="$RUNNER_TEMP/redirect.patch"
           cat > "$patch" <<'PATCH'
-          diff --git a/lib/src/ui/telegram_section_limit.dart b/lib/src/ui/telegram_section_limit.dart
-          new file mode 100644
-          index 0000000..4f3cedd
-          --- /dev/null
-          +++ b/lib/src/ui/telegram_section_limit.dart
-          @@ -0,0 +1,28 @@
-          +import 'package:flutter/services.dart';
+          diff --git a/lib/src/matrix_oauth.dart b/lib/src/matrix_oauth.dart
+          index 6c04bee..9346f32 100644
+          --- a/lib/src/matrix_oauth.dart
+          +++ b/lib/src/matrix_oauth.dart
+          @@ -21,12 +21,20 @@ class MatrixOAuthLoopback {
+             final HttpServer _server;
+             final _callback = Completer<Uri>();
+             String? _state;
+          +  bool _claimed = false;
           +
-          +/// Match the UTF-16 limits used at submission. A new message trims each
-          +/// section and inserts line breaks. Editing preserves the exact source.
-          +TextInputFormatter telegramSectionLimit(
-          +  List<String> parts,
-          +  int index, {
-          +  required bool composing,
-          +}) {
-          +  return TextInputFormatter.withFunction((before, after) {
-          +    if (index >= parts.length) return before;
-          +    if (after.text == before.text) return after;
-          +    if (after.text.length > 4096) {
-          +      return after.text.length < before.text.length ? after : before;
+          +  static String? _single(List<String>? values) {
+          +    if (values == null || values.length != 1 || values.single.isEmpty) {
+          +      return null;
           +    }
-          +    if (!composing && after.text.length <= before.text.length) return after;
-          +    var used = 0;
-          +    for (var i = 0; i < parts.length; i++) {
-          +      final raw = i == index ? after.text : parts[i];
-          +      final length = composing ? raw.trim().length : raw.length;
-          +      if (length == 0) continue;
-          +      if (composing && used > 0) used++;
-          +      used += length;
-          +      if (used > 4096) return before;
+          +    return values.single;
+          +  }
+           
+             /// Only a redirect carrying the `state` of [authorizationUrl] counts, so
+             /// another local process or a web page probing ports cannot end the
+             /// sign-in with a forged error.
+             void expectStateOf(Uri authorizationUrl) =>
+          -      _state = authorizationUrl.queryParameters['state'];
+          +      _state = _single(authorizationUrl.queryParametersAll['state']);
+           
+             Uri get redirectUri => Uri.parse('http://127.0.0.1:${_server.port}$_path');
+           
+          @@ -44,29 +52,41 @@ class MatrixOAuthLoopback {
+             Future<void> close() => _server.close(force: true);
+           
+             Future<void> _handle(HttpRequest request) async {
+          -    final query = request.uri.queryParameters;
+          +    final query = request.uri.queryParametersAll;
+               final response = request.response;
+          +    final error = query.containsKey('error');
+               final isCallback =
+                   request.method == 'GET' &&
+                   request.uri.path == _path &&
+                   _state != null &&
+          -        query['state'] == _state &&
+          -        (query.containsKey('code') || query.containsKey('error'));
+          -    if (!isCallback || _callback.isCompleted) {
+          +        _single(query['state']) == _state &&
+          +        error != query.containsKey('code') &&
+          +        _single(query[error ? 'error' : 'code']) != null;
+          +    if (!isCallback || _claimed || _callback.isCompleted) {
+                 response.statusCode = HttpStatus.notFound;
+                 await response.close();
+                 return;
+               }
+          -    response
+          -      ..statusCode = HttpStatus.ok
+          -      ..headers.contentType = ContentType.html
+          -      ..write(
+          -        '<!doctype html><meta charset="utf-8"><title>Conest</title>'
+          -        '<body style="font-family:sans-serif;text-align:center;padding:3em">'
+          -        '<h2>${query.containsKey('error') ? 'Sign-in was not completed' : 'Signed in'}</h2>'
+          -        '<p>You can close this tab and return to Conest.</p></body>',
+          -      );
+          -    await response.close();
+          -    _callback.complete(redirectUri.replace(query: request.uri.query));
+          +    // Reserve the one redirect before flushing the page. A duplicate must
+          +    // not win the race, and cancellation can still retire this attempt.
+          +    final redirect = redirectUri.replace(query: request.uri.query);
+          +    _claimed = true;
+          +    final heading = error ? 'Sign-in was not completed' : 'Redirect received';
+          +    try {
+          +      response
+          +        ..statusCode = HttpStatus.ok
+          +        ..headers.contentType = ContentType.html
+          +        ..write(
+          +          '<!doctype html><meta charset="utf-8"><title>Conest</title>'
+          +          '<body style="font-family:sans-serif;text-align:center;padding:3em">'
+          +          '<h2>$heading</h2>'
+          +          '<p>You can close this tab and return to Conest.</p></body>',
+          +        );
+          +      await response.close();
+          +    } on IOException {
+          +      // Closing the tab does not invalidate a redirect already received.
+          +    } finally {
+          +      if (!_callback.isCompleted) _callback.complete(redirect);
           +    }
-          +    return after;
-          +  });
-          +}
-          diff --git a/lib/src/ui/telegram_spoiler_composer.dart b/lib/src/ui/telegram_spoiler_composer.dart
-          index e7ee508..138909d 100644
-          --- a/lib/src/ui/telegram_spoiler_composer.dart
-          +++ b/lib/src/ui/telegram_spoiler_composer.dart
-          @@ -5,6 +5,7 @@ import '../telegram/telegram_client.dart';
-           import '../telegram/telegram_delivery.dart';
-           import '../telegram/telegram_models.dart';
-           import 'route_visibility.dart';
-          +import 'telegram_section_limit.dart';
-           
-           /// Hidden text stays local to one visible route, outside ordinary drafts.
-           class TelegramSpoilerComposer extends StatefulWidget {
-          @@ -143,6 +144,9 @@ class _TelegramSpoilerComposerState extends State<TelegramSpoilerComposer>
-                           TextFormField(
-                             key: ValueKey('telegram-spoiler-compose-$i'),
-                             initialValue: _parts[i],
-          +                  inputFormatters: [
-          +                    telegramSectionLimit(_parts, i, composing: true),
-          +                  ],
-                             maxLines: 5,
-                             minLines: 1,
-                             autocorrect: false,
-          diff --git a/lib/src/ui/telegram_spoiler_screen.dart b/lib/src/ui/telegram_spoiler_screen.dart
-          index 33c5e7e..516c2fa 100644
-          --- a/lib/src/ui/telegram_spoiler_screen.dart
-          +++ b/lib/src/ui/telegram_spoiler_screen.dart
-          @@ -4,6 +4,7 @@ import '../app_locales.dart';
-           import '../telegram/telegram_client.dart';
-           import '../telegram/telegram_models.dart';
-           import 'route_visibility.dart';
-          +import 'telegram_section_limit.dart';
-           
-           /// Explicit, single-view reveal. Keep hidden text out of the ordinary
-           /// composer, its drafts and all previews, even when editing a caption.
-          @@ -156,6 +157,9 @@ class _TelegramSpoilerScreenState extends State<TelegramSpoilerScreen>
-                                   return TextFormField(
-                                     key: ValueKey('telegram-spoiler-part-$i'),
-                                     initialValue: _parts[i],
-          +                          inputFormatters: [
-          +                            telegramSectionLimit(_parts, i, composing: false),
-          +                          ],
-                                     enabled: !_saving,
-                                     maxLines: null,
-                                     autocorrect: false,
-          diff --git a/test/telegram_spoilers_test.dart b/test/telegram_spoilers_test.dart
-          index ce11577..633c56a 100644
-          --- a/test/telegram_spoilers_test.dart
-          +++ b/test/telegram_spoilers_test.dart
-          @@ -463,6 +463,61 @@ void main() {
-                 },
+             }
+           }
+          diff --git a/test/matrix_oauth_test.dart b/test/matrix_oauth_test.dart
+          index 772f3ed..2481b2a 100644
+          --- a/test/matrix_oauth_test.dart
+          +++ b/test/matrix_oauth_test.dart
+          @@ -41,7 +41,8 @@ void main() {
                );
+               final page = await _get(redirect);
+               expect(page.$1, 200);
+          -    expect(page.$2, contains('Signed in'));
+          +    expect(page.$2, contains('Redirect received'));
+          +    expect(page.$2, isNot(contains('Signed in')));
+               final callback = await loopback.callback;
+               expect(callback.queryParameters, {'code': 'abc', 'state': 's1'});
+               expect(
+          @@ -67,10 +68,47 @@ void main() {
+               expect((await loopback.callback).queryParameters['error'], 'access_denied');
+             });
            
-          +    testWidgets('spoiler fields share one UTF-16 edit budget', (tester) async {
-          +      await start(tester);
-          +      final bubble = control('message-42');
-          +      await tester.longPressAt(
-          +        tester.getTopLeft(bubble) + const Offset(20, 10),
-          +      );
-          +      await tester.pumpAndSettle();
-          +      await tester.tap(control('edit'));
-          +      await tester.pumpAndSettle();
-          +      final hidden = control('spoiler-part-1');
-          +      final editable = find.descendant(
-          +        of: hidden,
-          +        matching: find.byType(EditableText),
-          +      );
-          +      String value() => tester.widget<EditableText>(editable).controller.text;
-          +      // The visible prefix and suffix already occupy four code units.
-          +      final fits = '🌙' * 2046;
-          +      await tester.enterText(hidden, '${fits}a');
-          +      expect(value(), '🪶secret');
-          +      await tester.enterText(hidden, fits);
-          +      expect(value(), fits);
-          +      await tester.enterText(hidden, 'short');
-          +      expect(value(), 'short');
-          +      expect(engine.edits, isEmpty);
-          +      await tester.pumpWidget(const SizedBox.shrink());
-          +    });
+          +  test('malformed redirects leave the browser sign-in pending', () async {
+          +    final loopback = await MatrixOAuthLoopback.bind();
+          +    addTearDown(loopback.close);
+          +    loopback.expectStateOf(Uri.parse('https://account.x/authorize?state=s'));
+          +    for (final query in [
+          +      'state=s&code=',
+          +      'state=s&error=',
+          +      'state=s&code=a&error=access_denied',
+          +      'state=s&code=a&code=b',
+          +      'state=s&error=a&error=b',
+          +      'state=s&state=s&code=a',
+          +    ]) {
+          +      final page = await _get(loopback.redirectUri.replace(query: query));
+          +      expect(page.$1, 404, reason: query);
+          +    }
+          +    final valid = loopback.redirectUri.replace(query: 'state=s&code=a%2Bb&x=1');
+          +    expect((await _get(valid)).$1, 200);
+          +    expect(await loopback.callback, valid);
+          +  });
           +
-          +    testWidgets('spoiler composition budgets trimmed text and breaks', (
-          +      tester,
-          +    ) async {
-          +      await start(tester, 2);
-          +      await tester.tap(control('send-options'));
-          +      await tester.pumpAndSettle();
-          +      await tester.tap(control('new-spoiler'));
-          +      await tester.pumpAndSettle();
-          +      await tester.enterText(control('spoiler-compose-0'), '  A  ');
-          +      final hidden = control('spoiler-compose-1');
-          +      final editable = find.descendant(
-          +        of: hidden,
-          +        matching: find.byType(EditableText),
-          +      );
-          +      String value() => tester.widget<EditableText>(editable).controller.text;
-          +      final fits = '🌙' * 2047;
-          +      await tester.enterText(hidden, '${fits}a');
-          +      expect(value(), isEmpty);
-          +      await tester.enterText(hidden, fits);
-          +      expect(value(), fits);
-          +      await tester.enterText(hidden, 'short');
-          +      expect(value(), 'short');
-          +      await tester.enterText(hidden, ' ' * 4097);
-          +      expect(value(), 'short');
-          +      expect(engine.sends, isEmpty);
-          +      await tester.pumpWidget(const SizedBox.shrink());
-          +    });
+          +  test('only one concurrent browser redirect is acknowledged', () async {
+          +    final loopback = await MatrixOAuthLoopback.bind();
+          +    addTearDown(loopback.close);
+          +    loopback.expectStateOf(Uri.parse('https://account.x/authorize?state=s'));
+          +    final urls = [
+          +      for (final code in ['a', 'b'])
+          +        loopback.redirectUri.replace(query: 'state=s&code=$code'),
+          +    ];
+          +    final pages = await Future.wait(urls.map(_get));
+          +    expect(pages.map((page) => page.$1), unorderedEquals([200, 404]));
+          +    final winner = pages.indexWhere((page) => page.$1 == 200);
+          +    expect(await loopback.callback, urls[winner]);
+          +  });
           +
-               testWidgets('explicit reveal retires immediately on app background', (
-                 tester,
-               ) async {
+             test('cancelling fails the wait', () async {
+               final loopback = await MatrixOAuthLoopback.bind();
+               addTearDown(loopback.close);
+          +    loopback.expectStateOf(Uri.parse('https://account.x/authorize?state=s'));
+               loopback.cancel();
+               await expectLater(loopback.callback, throwsStateError);
+          +    final lateUrl = loopback.redirectUri.replace(query: 'state=s&code=a');
+          +    expect((await _get(lateUrl)).$1, 404);
+             });
+           }
           PATCH
-          echo "7a7902ac5780c1122a15c3bba7bc538c9ad52bf9cd99c1dc032a642277a4c936  $patch" | sha256sum -c -
-          test ! -e lib/src/ui/telegram_section_limit.dart
+          echo "2b9e78ad5dd7344917167ccb98263ccc7ae9c2ce50eca4449fe30cc05e07eb14  $patch" | sha256sum -c -
+          git apply --whitespace=error --include=test/matrix_oauth_test.dart "$patch"
+          trap 'git apply -R --include=test/matrix_oauth_test.dart "$patch"' EXIT
+          "$RUNNER_TEMP/run-suite" negative --name 'malformed redirects leave|the browser redirect completes' test/matrix_oauth_test.dart
+      - name: Check patched loopback listener and sign-in service with offline fixtures
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          patch="$RUNNER_TEMP/redirect.patch"
+          echo "2b9e78ad5dd7344917167ccb98263ccc7ae9c2ce50eca4449fe30cc05e07eb14  $patch" | sha256sum -c -
           git apply --whitespace=error "$patch"
           trap 'git apply -R "$patch"' EXIT
-          test "$(git hash-object lib/src/ui/telegram_section_limit.dart)" = "4f3ceddb4d3ab815a004c3a181faaeed15c948b6"
-          test "$(git hash-object lib/src/ui/telegram_spoiler_composer.dart)" = "138909d73b963de629568a088562bc4b2bdad40f"
-          test "$(git hash-object lib/src/ui/telegram_spoiler_screen.dart)" = "89ae709e89b865d2f1ed29485bf203ea6f0a141a"
-          test "$(git hash-object test/telegram_spoilers_test.dart)" = "3889f9b1ac8b8be2dc95a508419b8ed7d95fb4f3"
+          test "$(git hash-object lib/src/matrix_oauth.dart)" = "9346f32705f6a12bc0b2e4a68cc5a7979c4454ed"
+          test "$(git hash-object test/matrix_oauth_test.dart)" = "2481b2ab499508f61454f47a140acac2b1cd089b"
           git diff --check
-          dart format --output=none --set-exit-if-changed lib/src/ui/telegram_section_limit.dart lib/src/ui/telegram_spoiler_composer.dart lib/src/ui/telegram_spoiler_screen.dart test/telegram_spoilers_test.dart
           status=0
-          flutter analyze --no-pub lib/src/ui/telegram_section_limit.dart lib/src/ui/telegram_spoiler_composer.dart lib/src/ui/telegram_spoiler_screen.dart test/telegram_spoilers_test.dart || status=1
-          for flag in 0 1; do
-            "$RUNNER_TEMP/run-suite" spoiler "$flag" test/telegram_spoilers_test.dart || status=1
-          done
+          dart format --output=none --set-exit-if-changed lib/src/matrix_oauth.dart test/matrix_oauth_test.dart || status=1
+          flutter analyze --no-pub lib/src/matrix_oauth.dart test/matrix_oauth_test.dart || status=1
+          "$RUNNER_TEMP/run-suite" listener test/matrix_oauth_test.dart || status=1
+          "$RUNNER_TEMP/run-suite" service --name 'browser sign-in waits|cancelled browser sign-in aborts' test/matrix_service_test.dart || status=1
           exit "$status"
       - name: Confirm unchanged tracked files
         if: ${{ always() }}
