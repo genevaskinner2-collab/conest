@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 sparse 100 MB cross-backend process restart on f562c6b1
+run-name: Shared settings retry after clock deserialization on f562c6b1
 on:
   push:
     branches: [checks/cloud-focused]
@@ -68,196 +68,96 @@ jobs:
           assert bytes(get(i) for i in range(len(rev)+1))==rev+b'\0'
           print("Loaded native and core identity",rev.decode())
           PY
-      - name: Reopen sparse session in a new process with the opposite checkpoint backend
+      - name: Verify legacy and damaged clocks on both backends
         run: |
           set -euo pipefail
-          probe=test/attachment_sparse_restart_test.dart
+          probe=test/settings_reopen_probe_test.dart
           test ! -e "$probe"
           work=$(mktemp -d)
           trap 'rm -rf -- "$work"; rm -f -- "$probe"' EXIT
           cat > "$probe" <<'DART'
           import 'dart:convert';
-          import 'dart:io';
-          import 'dart:typed_data';
-
-          import 'package:conest/src/attachment_file_io.dart';
-          import 'package:conest/src/models.dart';
-          import 'package:conest/src/transfer/attachment_checkpoints.dart';
+          import 'package:conest/src/models.dart' show GlobalConnectivityPreferences;
+          import 'package:conest/src/sync/settings_core.dart';
           import 'package:flutter_test/flutter_test.dart';
 
-          const _size = 100000000;
-          const _block = 1024 * 1024;
-          const _count = (_size + _block - 1) ~/ _block;
-          const _tail = _size % _block;
-          // Independent SHA-256 of repeated one-based big-endian uint32 block IDs.
-          const _hash = '7/1NRNkOrn5cG5mQiFwVLyYGdmJXdKtgeXnA2/D6ieg=';
-
-          Uint8List _bytes(int index) {
-            final data = ByteData(index == _count - 1 ? _tail : _block);
-            for (var i = 0; i < data.lengthInBytes; i += 4) {
-              data.setUint32(i, index + 1);
-            }
-            return data.buffer.asUint8List();
-          }
-
-          // Only the synthetic session and partial survive the first process.
-          // Exercise the model codec without creating another vault writer.
-          Future<String> _interrupt(String path) async {
-            final now = DateTime.utc(2026, 12, 29);
-            final journal = AttachmentCheckpoints(
-              count: _count,
-              sizeBytes: _size,
-              blockBytes: _block,
-            );
-            await File(path).create(exclusive: true);
-            final handle = await File(path).open(mode: FileMode.write);
-            final writer = AttachmentBlockFile.partial(handle);
-            try {
-              await handle.truncate(_size);
-              for (var i = _count - 1; i > 0; i -= 2) {
-                final bytes = _bytes(i);
-                await writer.write(i * _block, bytes);
-                if (!journal.record(i, bytes.length)) throw StateError('lost block $i');
-              }
-              final image = (await journal.flush(writer.flush))!;
-              final session = TransferSession(
-                id: 'resume',
-                attachment: AttachmentDescriptor(
-                  id: 'resume',
-                  fileName: 'resume.bin',
-                  mimeType: 'application/octet-stream',
-                  sizeBytes: _size,
-                  chunkSize: _block,
-                  chunkCount: _count,
-                  chunkHashes: const [],
-                  encryptionKeyBase64: base64Encode(Uint8List(32)),
-                  noncePrefixBase64: base64Encode(Uint8List(16)),
-                  fileHashBase64: _hash,
-                  createdAt: now,
-                ),
-                direction: TransferDirection.inbound,
-                requiresLan: true,
-                automaticAdmission: true,
-                peerDeviceIds: const ['a', 'b'],
-                state: TransferState.transferring,
-                completedChunks: image.indices,
-                bytesTransferred: image.bytes,
-                createdAt: now,
-                updatedAt: now,
-              );
-              final snapshot = jsonEncode(session.toJson());
-              // Later I/O reached disk without a corresponding session update.
-              await writer.write(0, _bytes(1));
-              await writer.write(2 * _block, Uint8List.sublistView(_bytes(3), 0, 4095));
-              await writer.flush();
-              return snapshot;
-            } finally {
-              await writer.close();
-            }
-          }
-
           void main() {
-            final stage = Platform.environment['M33_REOPEN_STAGE']!;
-            final root = Platform.environment['M33_REOPEN_ROOT']!;
-            final path = '$root/resume.partial';
-            final imageFile = File('$root/session.json');
-            final native = Platform.environment['M33_REOPEN_NATIVE'] == '1';
-            test('100 MB sparse restart $stage', () async {
-              expect(AttachmentCheckpoints.isNative, native);
-              if (stage == 'interrupt') {
-                final encoded = await _interrupt(path);
-                await imageFile.create(exclusive: true);
-                await imageFile.writeAsString(
-                  jsonEncode({'writer': pid, 'session': encoded}),
-                  flush: true,
+            DateTime us(int n) => DateTime.fromMicrosecondsSinceEpoch(n, isUtc: true);
+            test('legacy retries require a genuinely absent shared clock', () {
+              final at = us(23060);
+              final original = GlobalConnectivityPreferences(settingsChangedAt: at);
+              int replay(Map<String, Object?> clocks, {bool renew = false}) {
+                final image = original.toJson();
+                if (clocks.isNotEmpty) image['settingsClocks'] = clocks;
+                final restored = GlobalConnectivityPreferences.fromJson(
+                  jsonDecode(jsonEncode(image)) as Map<String, dynamic>,
                 );
-                expect(await File(path).length(), _size);
-                return;
+                expect(restored.settingsChangedAt, at);
+                return SettingsCore.projection(
+                  offered: at,
+                  deviceId: 'mine',
+                  last: restored.settingsChangedAt,
+                  clocks: restored.settingsClocks,
+                  unchanged: 7,
+                  renew: renew,
+                );
               }
-              expect(stage, 'resume');
-              final envelope = jsonDecode(await imageFile.readAsString()) as Map<String, dynamic>;
-              expect(envelope['writer'], isNot(pid));
-              final encoded = envelope['session'] as String;
-              final session = TransferSession.fromJson(
-                jsonDecode(encoded) as Map<String, dynamic>,
-              );
-              expect(session.direction, TransferDirection.inbound);
-              expect(session.requiresLan, isTrue);
-              expect(session.automaticAdmission, isTrue);
-              expect(session.peerDeviceIds, ['a', 'b']);
-              expect(session.completedChunks, [for (var i = 1; i < _count; i += 2) i]);
-              final descriptor = session.attachment;
-              final journal = AttachmentCheckpoints(
-                count: descriptor.chunkCount,
-                sizeBytes: descriptor.sizeBytes,
-                blockBytes: descriptor.chunkSize,
-                restored: session.completedChunks,
-              );
-              expect(journal.savedBytes, 47 * _block + _tail);
-              expect(journal.savedBytes, session.bytesTransferred);
-              expect(journal.record(_count - 1, _tail), isFalse);
-              expect(journal.dirty, isFalse);
-              expect((await hashAttachmentFile(path)).sha256Base64, isNot(_hash));
 
-              final writer = AttachmentBlockFile.partial(
-                await File(path).open(mode: FileMode.append),
-              );
-              try {
-                for (var i = 0; i < _count; i += 2) {
-                  expect(journal.received.nextMissing(), i);
-                  final data = _bytes(i);
-                  await writer.write(i * _block, data);
-                  expect(journal.record(i, data.length), isTrue);
-                }
-                final image = (await journal.flush(writer.flush))!;
-                expect(image.bytes, _size);
-                expect(image.indices, orderedEquals(List.generate(_count, (i) => i)));
-                expect(journal.received.nextMissing(), -1);
-              } finally {
-                await writer.close();
-              }
-              final digest = await hashAttachmentFile(path);
-              expect(digest.sizeBytes, _size);
-              expect(digest.sha256Base64, descriptor.fileHashBase64);
-              expect(digest.sha256Base64, _hash);
+              expect(replay({}), 7);
+              expect(replay({}, renew: true), 0);
+              expect(replay({'suppressReadReceipts': '23|other'}), 7);
+              expect(replay({SettingsCore.reserve: '23|other'}), 0);
+              expect(replay({SettingsCore.reserve: '023|mine'}), 0);
+              expect(replay({SettingsCore.reserve: 'x' * 200}), 0);
+              final malformed = <Object?>['x' * 201, null, 23, false, <String>[]];
+              final masks = [for (final value in malformed) replay({SettingsCore.reserve: value})];
+              expect(masks, everyElement(0), reason: 'overlong, null, int, bool, list');
             });
           }
           DART
           dart format "$probe"
-          flutter analyze --no-pub "$probe"
-          for first in 0 1; do
-            root="$work/$first"
-            mkdir "$root"
-            mode=$first
-            for stage in interrupt resume; do
-              echo "backend=$mode stage=$stage"
-              status=0
-              sudo unshare --net /bin/bash -ec '
-                ip link set lo up
-                native=()
-                if [[ "$3" == 1 ]]; then native=("CONEST_NATIVE_LIBRARY=$PWD/target/debug/libconest_native.so"); fi
-                exec sudo -H -u "$1" -- env "${native[@]}" M33_REOPEN_NATIVE="$3" M33_REOPEN_ROOT="$4" M33_REOPEN_STAGE="$5" CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --reporter json "$6"
-              ' offline "$(id -un)" "$(command -v flutter)" "$mode" "$root" "$stage" "$probe" > "$work/log" || status=$?
-              python3 - "$stage" "$work/log" <<'PY'
+          flutter analyze --no-pub "$probe" test/settings_core_test.dart
+          failed=0
+          for mode in 0 1; do
+            echo "settings native=$mode"
+            sudo unshare --net /bin/bash -ec '
+              ip link set lo up
+              native=()
+              if [[ "$3" == 1 ]]; then native=("CONEST_NATIVE_LIBRARY=$PWD/target/debug/libconest_native.so"); fi
+              exec sudo -H -u "$1" -- env "${native[@]}" CONEST_SETTINGS_NATIVE="$3" CONEST_SETTINGS_PROJECTION_NATIVE="$3" CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --reporter json test/settings_core_test.dart "$4"
+            ' offline "$(id -un)" "$(command -v flutter)" "$mode" "$probe" > "$work/log" || failed=1
+            python3 - "$work/log" <<'PY' || failed=1
           import json,sys
-          events=[json.loads(line) for line in open(sys.argv[2]) if line.startswith('{')]
-          for e in events:
-              if e.get('type')=='error': print(str(e.get('error'))[:800])
-          ids=[e['test']['id'] for e in events if e['type']=='testStart' and e['test']['name']=='100 MB sparse restart '+sys.argv[1]]
-          done=[e for e in events if e['type']=='testDone' and e['testID'] in ids]
-          assert len(ids)==len(done)==1 and done[0]['result']=='success' and not done[0]['skipped'] and not done[0]['hidden']
-          assert any(e['type']=='done' and e['success'] for e in events)
+          names,results={},{}
+          complete=False
+          for line in open(sys.argv[1]):
+              if not line.startswith('{'): continue
+              e=json.loads(line)
+              if e['type']=='testStart': names[e['test']['id']]=e['test']['name']
+              if e['type']=='testDone' and not e['hidden']:
+                  results[e['testID']]='skipped' if e['skipped'] else e['result']
+              if e['type']=='error': print(str(e.get('error'))[:800])
+              if e['type']=='done': complete=e['success']
+          for i,result in results.items(): print(names[i],result)
+          assert len(results)==5 and 'legacy retries require a genuinely absent shared clock' in [names[i] for i in results]
+          assert complete and set(results.values())=={'success'}
           PY
-              test "$status" = 0
-              if [[ "$stage" == resume ]]; then
-                test "$(stat -c %s "$root/resume.partial")" = 100000000
-                test "$(openssl dgst -sha256 -binary "$root/resume.partial" | base64)" = '7/1NRNkOrn5cG5mQiFwVLyYGdmJXdKtgeXnA2/D6ieg='
-              fi
-              echo "backend=$mode stage=$stage passed"
-              mode=$((1-mode))
-            done
-            rm -f -- "$root/resume.partial" "$root/session.json"
           done
+          exit "$failed"
+      - name: Rust settings tests
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          runner=$(mktemp)
+          trap 'rm -f "$runner"' EXIT
+          cat >"$runner" <<'SH'
+          #!/bin/bash
+          exec sudo unshare --net /bin/bash -ec 'ip link set lo up; exec sudo -H -u "$1" -- "${@:2}"' offline "$(id -un)" "$@"
+          SH
+          chmod 700 "$runner"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner"
+          cargo test --locked -p conest_native --lib -- settings:: | tee "$RUNNER_TEMP/rust"
+          grep -F 'projected_fields_require_exact_local_authorship_or_an_unchanged_legacy_retry ... ok' "$RUNNER_TEMP/rust"
       - name: Confirm unchanged tracked files
         if: ${{ always() }}
         run: git diff --exit-code HEAD
