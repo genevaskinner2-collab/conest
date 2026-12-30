@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Metered recovery, settings and strict M33 on 11d919a1
+run-name: Telegram spoiler fields and metered recovery on 11d919a1
 on:
   push:
     branches: [checks/cloud-focused]
@@ -74,11 +74,9 @@ jobs:
           print(mode,'DISCOVERY',counts,collections.Counter(done.values()))
           assert len({tests[i] for i in done})==len(done)
           if mode=='negative':
-              assert ok is False and len(done)==5 and all(v in ('failure','error') for v in done.values())
-          elif mode=='audio':
-              assert counts=={'telegram_voice_playback_test.dart':13}
-          elif mode=='settings':
-              assert counts=={'settings_core_test.dart':5}
+              assert ok is False and len(done)==2 and all(v in ('failure','error') for v in done.values())
+          elif mode=='spoiler':
+              assert counts=={'telegram_spoilers_test.dart':24}
           elif mode=='quota':
               assert counts['sync_accounting_recovery_test.dart']==36 and counts['sync_accounting_storage_test.dart']==19 and counts['sync_accounting_reconcile_test.dart']==6 and counts['sync_quota_test.dart']>0
           if mode!='negative': assert ok is True and set(done.values())=={'success'}
@@ -126,148 +124,181 @@ jobs:
           assert bytes(get(i) for i in range(len(rev)+1))==rev+b'\0'
           print("Loaded native and core identity",rev.decode())
           PY
-      - name: Check settings patch compatibility on updated models
+      - name: Confirm both oversized edits are accepted before the fix
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
           set -euo pipefail
-          cat > "$RUNNER_TEMP/settings.patch" <<'PATCH'
-          diff --git a/lib/src/models.dart b/lib/src/models.dart
-          --- a/lib/src/models.dart
-          +++ b/lib/src/models.dart
-          @@ -1016,5 +1016,8 @@
-                       'suppressReadReceipts',
-                     ])
-                       if (clocks[key] case final String clock when clock.length <= 200)
-          -              key: clock,
-          +              key: clock
-          +            // A damaged shared clock must not enable legacy bundle retries.
-          +            else if (key != 'suppressReadReceipts' && clocks.containsKey(key))
-          +              key: '',
-                 },
-          diff --git a/test/settings_core_test.dart b/test/settings_core_test.dart
-          --- a/test/settings_core_test.dart
-          +++ b/test/settings_core_test.dart
-          @@ -1,5 +1,7 @@
-          +import 'dart:convert';
-           import 'dart:io';
-           
-          +import 'package:conest/src/models.dart' show GlobalConnectivityPreferences;
-           import 'package:conest/src/sync/hybrid_clock.dart';
-           import 'package:conest/src/sync/settings_core.dart';
-           import 'package:flutter_test/flutter_test.dart';
-          @@ -15,6 +17,46 @@
-                 'storageReserveEnabled',
-                 'irohTransferLimitEnabled',
-               ]);
+          patch="$RUNNER_TEMP/sections.patch"
+          cat > "$patch" <<'PATCH'
+          diff --git a/lib/src/ui/telegram_section_limit.dart b/lib/src/ui/telegram_section_limit.dart
+          new file mode 100644
+          index 0000000..4f3cedd
+          --- /dev/null
+          +++ b/lib/src/ui/telegram_section_limit.dart
+          @@ -0,0 +1,28 @@
+          +import 'package:flutter/services.dart';
+          +
+          +/// Match the UTF-16 limits used at submission. A new message trims each
+          +/// section and inserts line breaks. Editing preserves the exact source.
+          +TextInputFormatter telegramSectionLimit(
+          +  List<String> parts,
+          +  int index, {
+          +  required bool composing,
+          +}) {
+          +  return TextInputFormatter.withFunction((before, after) {
+          +    if (index >= parts.length) return before;
+          +    if (after.text == before.text) return after;
+          +    if (after.text.length > 4096) {
+          +      return after.text.length < before.text.length ? after : before;
+          +    }
+          +    if (!composing && after.text.length <= before.text.length) return after;
+          +    var used = 0;
+          +    for (var i = 0; i < parts.length; i++) {
+          +      final raw = i == index ? after.text : parts[i];
+          +      final length = composing ? raw.trim().length : raw.length;
+          +      if (length == 0) continue;
+          +      if (composing && used > 0) used++;
+          +      used += length;
+          +      if (used > 4096) return before;
+          +    }
+          +    return after;
           +  });
-          +
-          +  test('legacy retries require a genuinely absent shared clock', () {
-          +    final at = us(23060);
-          +    final original = GlobalConnectivityPreferences(settingsChangedAt: at);
-          +    int replay(Map<String, Object?> clocks, {bool renew = false}) {
-          +      final image = original.toJson();
-          +      if (clocks.isNotEmpty) image['settingsClocks'] = clocks;
-          +      final decoded = GlobalConnectivityPreferences.fromJson(
-          +        jsonDecode(jsonEncode(image)) as Map<String, dynamic>,
-          +      );
-          +      final restored = GlobalConnectivityPreferences.fromJson(
-          +        jsonDecode(jsonEncode(decoded.toJson())) as Map<String, dynamic>,
-          +      );
-          +      expect(restored.settingsChangedAt, at);
-          +      return SettingsCore.projection(
-          +        offered: at,
-          +        deviceId: 'mine',
-          +        last: restored.settingsChangedAt,
-          +        clocks: restored.settingsClocks,
-          +        unchanged: 7,
-          +        renew: renew,
-          +      );
-          +    }
-          +
-          +    expect(replay({}), 7);
-          +    expect(replay({}, renew: true), 0);
-          +    expect(replay({'suppressReadReceipts': '23|other'}), 7);
-          +    expect(replay({'suppressReadReceipts': false}), 7);
-          +    expect(replay({SettingsCore.reserve: '23|other'}), 0);
-          +    expect(replay({SettingsCore.reserve: '023|mine'}), 0);
-          +    expect(replay({SettingsCore.reserve: 'x' * 200}), 0);
-          +    final malformed = <Object?>['x' * 201, null, 23, false, <String>[]];
-          +    for (final key in SettingsCore.keys) {
-          +      expect(
-          +        [for (final value in malformed) replay({key: value})],
-          +        everyElement(0),
-          +        reason: key,
-          +      );
-          +    }
-             });
+          +}
+          diff --git a/lib/src/ui/telegram_spoiler_composer.dart b/lib/src/ui/telegram_spoiler_composer.dart
+          index e7ee508..138909d 100644
+          --- a/lib/src/ui/telegram_spoiler_composer.dart
+          +++ b/lib/src/ui/telegram_spoiler_composer.dart
+          @@ -5,6 +5,7 @@ import '../telegram/telegram_client.dart';
+           import '../telegram/telegram_delivery.dart';
+           import '../telegram/telegram_models.dart';
+           import 'route_visibility.dart';
+          +import 'telegram_section_limit.dart';
            
-             test('settings projection keeps only unchanged local fields on retry', () {
+           /// Hidden text stays local to one visible route, outside ordinary drafts.
+           class TelegramSpoilerComposer extends StatefulWidget {
+          @@ -143,6 +144,9 @@ class _TelegramSpoilerComposerState extends State<TelegramSpoilerComposer>
+                           TextFormField(
+                             key: ValueKey('telegram-spoiler-compose-$i'),
+                             initialValue: _parts[i],
+          +                  inputFormatters: [
+          +                    telegramSectionLimit(_parts, i, composing: true),
+          +                  ],
+                             maxLines: 5,
+                             minLines: 1,
+                             autocorrect: false,
+          diff --git a/lib/src/ui/telegram_spoiler_screen.dart b/lib/src/ui/telegram_spoiler_screen.dart
+          index 33c5e7e..516c2fa 100644
+          --- a/lib/src/ui/telegram_spoiler_screen.dart
+          +++ b/lib/src/ui/telegram_spoiler_screen.dart
+          @@ -4,6 +4,7 @@ import '../app_locales.dart';
+           import '../telegram/telegram_client.dart';
+           import '../telegram/telegram_models.dart';
+           import 'route_visibility.dart';
+          +import 'telegram_section_limit.dart';
+           
+           /// Explicit, single-view reveal. Keep hidden text out of the ordinary
+           /// composer, its drafts and all previews, even when editing a caption.
+          @@ -156,6 +157,9 @@ class _TelegramSpoilerScreenState extends State<TelegramSpoilerScreen>
+                                   return TextFormField(
+                                     key: ValueKey('telegram-spoiler-part-$i'),
+                                     initialValue: _parts[i],
+          +                          inputFormatters: [
+          +                            telegramSectionLimit(_parts, i, composing: false),
+          +                          ],
+                                     enabled: !_saving,
+                                     maxLines: null,
+                                     autocorrect: false,
+          diff --git a/test/telegram_spoilers_test.dart b/test/telegram_spoilers_test.dart
+          index ce11577..d3488a5 100644
+          --- a/test/telegram_spoilers_test.dart
+          +++ b/test/telegram_spoilers_test.dart
+          @@ -479,6 +479,61 @@ void main() {
+                 expect(engine.edits, isEmpty);
+               });
+           
+          +    testWidgets('spoiler fields share one UTF-16 edit budget', (tester) async {
+          +      await start(tester);
+          +      final bubble = control('message-42');
+          +      await tester.longPressAt(
+          +        tester.getTopLeft(bubble) + const Offset(20, 10),
+          +      );
+          +      await tester.pumpAndSettle();
+          +      await tester.tap(control('edit'));
+          +      await tester.pumpAndSettle();
+          +      final hidden = control('spoiler-part-1');
+          +      final editable = find.descendant(
+          +        of: hidden,
+          +        matching: find.byType(EditableText),
+          +      );
+          +      String value() => tester.widget<EditableText>(editable).controller.text;
+          +      // The visible prefix and suffix already occupy four code units.
+          +      final fits = '🌙' * 2046;
+          +      await tester.enterText(hidden, '${fits}a');
+          +      expect(value(), '🪶secret');
+          +      await tester.enterText(hidden, fits);
+          +      expect(value(), fits);
+          +      await tester.enterText(hidden, 'short');
+          +      expect(value(), 'short');
+          +      expect(engine.edits, isEmpty);
+          +      await tester.pumpWidget(const SizedBox.shrink());
+          +    });
+          +
+          +    testWidgets('spoiler composition budgets trimmed text and breaks', (
+          +      tester,
+          +    ) async {
+          +      await start(tester, 2);
+          +      await tester.tap(control('send-options'));
+          +      await tester.pumpAndSettle();
+          +      await tester.tap(control('new-spoiler'));
+          +      await tester.pumpAndSettle();
+          +      await tester.enterText(control('spoiler-compose-0'), '  A  ');
+          +      final hidden = control('spoiler-compose-1');
+          +      final editable = find.descendant(
+          +        of: hidden,
+          +        matching: find.byType(EditableText),
+          +      );
+          +      String value() => tester.widget<EditableText>(editable).controller.text;
+          +      final fits = '🌙' * 2047;
+          +      await tester.enterText(hidden, '${fits}a');
+          +      expect(value(), isEmpty);
+          +      await tester.enterText(hidden, fits);
+          +      expect(value(), fits);
+          +      await tester.enterText(hidden, 'short');
+          +      expect(value(), 'short');
+          +      await tester.enterText(hidden, ' ' * 4097);
+          +      expect(value(), 'short');
+          +      expect(engine.sends, isEmpty);
+          +      await tester.pumpWidget(const SizedBox.shrink());
+          +    });
+          +
+               testWidgets(
+                 'segmented editor shifts ranges and preserves an unsent composer',
+                 (tester) async {
           PATCH
-          echo "ef472f0176b1893a6b48711d20ed8617ddc2a96c5d6ffc2111eb44c85f668f17  $RUNNER_TEMP/settings.patch" | sha256sum -c -
-          patch="$RUNNER_TEMP/settings.patch"
+          echo "1741f476a4dd1265889731fdf535da48aee4e550fe030aafa4765396564312dc  $patch" | sha256sum -c -
+          git apply --whitespace=error --include=test/telegram_spoilers_test.dart "$patch"
+          trap 'git apply -R --include=test/telegram_spoilers_test.dart "$patch"' EXIT
+          "$RUNNER_TEMP/run-suite" negative 0 --name 'spoiler fields share one UTF-16|spoiler composition budgets trimmed' test/telegram_spoilers_test.dart
+      - name: Check exact 711928ab files and run spoiler tests on both backends
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          patch="$RUNNER_TEMP/sections.patch"
+          test ! -e lib/src/ui/telegram_section_limit.dart
           git apply --whitespace=error "$patch"
           trap 'git apply -R "$patch"' EXIT
+          test "$(git hash-object lib/src/ui/telegram_section_limit.dart)" = "4f3ceddb4d3ab815a004c3a181faaeed15c948b6"
+          test "$(git hash-object lib/src/ui/telegram_spoiler_composer.dart)" = "138909d73b963de629568a088562bc4b2bdad40f"
+          test "$(git hash-object lib/src/ui/telegram_spoiler_screen.dart)" = "516c2fa119c03094a277d35863ddb789b14e9187"
+          test "$(git hash-object test/telegram_spoilers_test.dart)" = "0e48b448a609a258a4ee4549b3c2435e8e25e8df"
           git diff --check
+          dart format --output=none lib/src/ui/telegram_section_limit.dart lib/src/ui/telegram_spoiler_composer.dart lib/src/ui/telegram_spoiler_screen.dart test/telegram_spoilers_test.dart
           status=0
+          flutter analyze --no-pub lib/src/ui/telegram_section_limit.dart lib/src/ui/telegram_spoiler_composer.dart lib/src/ui/telegram_spoiler_screen.dart test/telegram_spoilers_test.dart || status=1
           for flag in 0 1; do
-            "$RUNNER_TEMP/run-suite" settings "$flag" test/settings_core_test.dart || status=1
+            "$RUNNER_TEMP/run-suite" spoiler "$flag" test/telegram_spoilers_test.dart || status=1
           done
           exit "$status"
-      - name: Strict linked acceptance with discovery check
-        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          result="$RUNNER_TEMP/strict.jsonl"
-          status=0
-          sudo unshare --net /bin/bash -ec '
-            ip link set lo up
-            exec sudo -H -u "$1" -- env CONEST_NATIVE_LIBRARY="$PWD/target/debug/libconest_native.so" CONEST_ENVELOPE_NATIVE=1 CONEST_VAULT_ACCELERATION=1 CONEST_HISTORY_ORDER_NATIVE=1 CONEST_HISTORY_WINDOW_NATIVE=1 CONEST_HISTORY_DIGEST_NATIVE=1 CONEST_SERVICE_NATIVE=1 CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --dart-define=M33_ACCEPTANCE=true --reporter json --name "M33 (delayed history after deletion|contact state after vault restart|transfer integrity)" test/messenger_controller_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)" > "$result" || status=$?
-          python3 - "$result" <<'PY'
-          import json, sys
-          expected = {f'M33 {group} {case}' for group, cases in [
-              ('delayed history after deletion', 'saved-live direct-live saved-off direct-off saved-restart direct-restart'),
-              ('contact state after vault restart', 'control peerRemoved localRemoved reapproved'),
-              ('transfer integrity', 'automatic manual cache'),
-          ] for case in cases.split()}
-          seen, outcomes, complete = {}, {}, False
-          for line in open(sys.argv[1]):
-              if not line.startswith('{'): continue
-              e = json.loads(line)
-              if e.get('type') == 'done':
-                  complete = e.get('success') is True
-              if e.get('type') == 'testStart':
-                  for name in expected:
-                      if e['test']['name'].endswith(name):
-                          seen[e['test']['id']] = name
-              if e.get('type') == 'error': print(e.get('error','')[:500])
-              if e.get('type') == 'testDone' and e['testID'] in seen:
-                  n = seen[e['testID']]
-                  assert n not in outcomes, n
-                  outcomes[n] = 'hidden' if e.get('hidden') else 'skipped' if e.get('skipped') else e['result']
-                  print(n, outcomes[n])
-          print('Discovered',len(seen),'missing',sorted(expected-set(seen.values())))
-          print('Unfinished',sorted(set(seen.values())-outcomes.keys()),'complete',complete)
-          assert complete
-          assert len(seen) == 13 and outcomes.keys() == expected and set(outcomes.values()) == {'success'}
-          PY
-          exit "$status"
-      - name: Rust accounting checks
-        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          runner=$(mktemp)
-          trap 'rm -f "$runner"' EXIT
-          cat >"$runner" <<'SH'
-          #!/bin/bash
-          exec sudo unshare --net /bin/bash -ec 'ip link set lo up; exec sudo -H -u "$1" -- "${@:2}"' offline "$(id -un)" "$@"
-          SH
-          chmod 700 "$runner"
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner"
-          cargo test --locked -p conest_core -p conest_native --lib -- accounting:: | tee "$RUNNER_TEMP/rust"
-          grep -F 'clock_reversal_never_retires_a_newer_day ... ok' "$RUNNER_TEMP/rust"
-          grep -F 'invalid_lengths_pointers_and_capacity_leave_output_untouched ... ok' "$RUNNER_TEMP/rust"
-          cargo clippy --locked -p conest_core -p conest_native --lib
       - name: Default metered prepayment and companion recovery with both backends
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
@@ -297,10 +328,14 @@ jobs:
                 (await receive(mib)).commit();
                 final older = await vault.readAsBytes();
                 final pending = await receive(7 * mib);
-                if (fault != 'interrupted payment') pending.commit();
+                if (fault != 'interrupted payment') {
+                  pending.commit();
+                }
                 expect(quota.reserve(other, flow, metered, 1, now), isNull);
                 quota.close();
-                if (fault == 'interrupted payment') pending.refund();
+                if (fault == 'interrupted payment') {
+                  pending.refund();
+                }
                 expect(await receipt().exists(), isTrue);
                 expect(await usage().exists(), isTrue);
                 final savedJournal = await usage().readAsBytes();
@@ -313,15 +348,23 @@ jobs:
                 }
                 final lost = fault == 'lost journal' || fault == 'journal directory';
                 final missingReceipt = fault == 'lost receipt' || fault == 'legacy without receipt';
-                if (lost) await usage().delete();
-                if (fault == 'journal directory') await Directory(usage().path).create();
-                if (missingReceipt) await receipt().delete();
+                if (lost) {
+                  await usage().delete();
+                }
+                if (fault == 'journal directory') {
+                  await Directory(usage().path).create();
+                }
+                if (missingReceipt) {
+                  await receipt().delete();
+                }
 
                 for (var pass = 1; pass <= 2; pass++) {
                   final disk = store();
                   final snapshot = await disk.load();
                   expect(snapshot.identity!.deviceId, identity.deviceId);
-                  if (pass == 2) expect(snapshot.localeCode, 'de');
+                  if (pass == 2) {
+                    expect(snapshot.localeCode, 'de');
+                  }
                   final fresh = disk.openSyncQuota(owner, snapshot.syncQuota);
                   final held = fresh.meteredHeld(now);
                   final offer = fresh.reserve(first, flow, metered, 7 * mib, now, batch: false);
@@ -341,14 +384,20 @@ jobs:
                   expect(fresh.reserve(other, flow, metered, 1, now), isNull);
                   expect(fresh.locked, isFalse);
                   expect(held, lost || missingReceipt);
-                  if (!held) expect(fresh.usage(now, metered)!.receivedHistory, cap);
+                  if (!held) {
+                    expect(fresh.usage(now, metered)!.receivedHistory, cap);
+                  }
                   final ordinary = fresh.reserve(other, flow, QuotaRate.steady, 1, now);
                   expect(ordinary, isNotNull);
                   ordinary!.refund();
-                  if (pass == 1) await disk.save(snapshot.copyWith(localeCode: 'de'));
+                  if (pass == 1) {
+                    await disk.save(snapshot.copyWith(localeCode: 'de'));
+                  }
                 }
                 if (lost || missingReceipt) {
-                  if (fault == 'journal directory') await Directory(usage().path).delete();
+                  if (fault == 'journal directory') {
+                    await Directory(usage().path).delete();
+                  }
                   await usage().writeAsBytes(savedJournal, flush: true);
                   await receipt().writeAsBytes(savedReceipt, flush: true);
                   final restored = await reopen();
@@ -369,8 +418,8 @@ jobs:
           PY
           dart format "$file"
           git diff --check
-          flutter analyze --no-pub "$file"
           status=0
+          flutter analyze --no-pub "$file" || status=1
           for flag in 0 1; do
             "$RUNNER_TEMP/run-suite" quota "$flag" "$file" test/sync_accounting_storage_test.dart test/sync_accounting_reconcile_test.dart test/sync_quota_test.dart || status=1
           done
