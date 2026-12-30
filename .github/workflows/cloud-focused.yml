@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Validate settings clock presence patch on f562c6b1
+run-name: Check attachment JSON and native block parity on f562c6b1
 on:
   push:
     branches: [checks/cloud-focused]
@@ -68,102 +68,92 @@ jobs:
           assert bytes(get(i) for i in range(len(rev)+1))==rev+b'\0'
           print("Loaded native and core identity",rev.decode())
           PY
-      - name: Verify legacy and damaged clocks on both backends
+      - name: Compare exact header bytes and attachment workers offline
         run: |
           set -euo pipefail
+          probe=test/attachment_json_parity_test.dart
+          test ! -e "$probe"
           work=$(mktemp -d)
-          trap 'rm -rf -- "$work"' EXIT
-          cat > "$work/changes" <<'PATCH'
-          diff --git a/lib/src/models.dart b/lib/src/models.dart
-          --- a/lib/src/models.dart
-          +++ b/lib/src/models.dart
-          @@ -1016,5 +1016,8 @@
-                       'suppressReadReceipts',
-                     ])
-                       if (clocks[key] case final String clock when clock.length <= 200)
-          -              key: clock,
-          +              key: clock
-          +            // A damaged shared clock must not enable legacy bundle retries.
-          +            else if (key != 'suppressReadReceipts' && clocks.containsKey(key))
-          +              key: '',
-                 },
-          diff --git a/test/settings_core_test.dart b/test/settings_core_test.dart
-          --- a/test/settings_core_test.dart
-          +++ b/test/settings_core_test.dart
-          @@ -1,5 +1,7 @@
-          +import 'dart:convert';
-           import 'dart:io';
-          ~
-          +import 'package:conest/src/models.dart' show GlobalConnectivityPreferences;
-           import 'package:conest/src/sync/hybrid_clock.dart';
-           import 'package:conest/src/sync/settings_core.dart';
-           import 'package:flutter_test/flutter_test.dart';
-          @@ -15,6 +17,46 @@
-                 'storageReserveEnabled',
-                 'irohTransferLimitEnabled',
-               ]);
-          +  });
-          +
-          +  test('legacy retries require a genuinely absent shared clock', () {
-          +    final at = us(23060);
-          +    final original = GlobalConnectivityPreferences(settingsChangedAt: at);
-          +    int replay(Map<String, Object?> clocks, {bool renew = false}) {
-          +      final image = original.toJson();
-          +      if (clocks.isNotEmpty) image['settingsClocks'] = clocks;
-          +      final decoded = GlobalConnectivityPreferences.fromJson(
-          +        jsonDecode(jsonEncode(image)) as Map<String, dynamic>,
-          +      );
-          +      final restored = GlobalConnectivityPreferences.fromJson(
-          +        jsonDecode(jsonEncode(decoded.toJson())) as Map<String, dynamic>,
-          +      );
-          +      expect(restored.settingsChangedAt, at);
-          +      return SettingsCore.projection(
-          +        offered: at,
-          +        deviceId: 'mine',
-          +        last: restored.settingsChangedAt,
-          +        clocks: restored.settingsClocks,
-          +        unchanged: 7,
-          +        renew: renew,
-          +      );
-          +    }
-          +
-          +    expect(replay({}), 7);
-          +    expect(replay({}, renew: true), 0);
-          +    expect(replay({'suppressReadReceipts': '23|other'}), 7);
-          +    expect(replay({'suppressReadReceipts': false}), 7);
-          +    expect(replay({SettingsCore.reserve: '23|other'}), 0);
-          +    expect(replay({SettingsCore.reserve: '023|mine'}), 0);
-          +    expect(replay({SettingsCore.reserve: 'x' * 200}), 0);
-          +    final malformed = <Object?>['x' * 201, null, 23, false, <String>[]];
-          +    for (final key in SettingsCore.keys) {
-          +      expect(
-          +        [for (final value in malformed) replay({key: value})],
-          +        everyElement(0),
-          +        reason: key,
-          +      );
-          +    }
-             });
-          ~
-             test('settings projection keeps only unchanged local fields on retry', () {
-          PATCH
-          sed -i 's/^~$/ /' "$work/changes"
-          echo "ef472f0176b1893a6b48711d20ed8617ddc2a96c5d6ffc2111eb44c85f668f17  $work/changes" | sha256sum -c -
-          git apply --whitespace=error "$work/changes"
-          trap 'git apply -R "$work/changes"; rm -rf -- "$work"' EXIT
-          git diff --check
-          dart format --output=none lib/src/models.dart test/settings_core_test.dart
-          flutter analyze --no-pub lib/src/models.dart test/settings_core_test.dart
-          failed=0
-          for mode in 0 1; do
-            echo "settings native=$mode"
-            sudo unshare --net /bin/bash -ec '
-              ip link set lo up
-              native=()
-              if [[ "$3" == 1 ]]; then native=("CONEST_NATIVE_LIBRARY=$PWD/target/debug/libconest_native.so"); fi
-              exec sudo -H -u "$1" -- env "${native[@]}" CONEST_SETTINGS_NATIVE="$3" CONEST_SETTINGS_PROJECTION_NATIVE="$3" CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --reporter json test/settings_core_test.dart
-            ' offline "$(id -un)" "$(command -v flutter)" "$mode" > "$work/log" || failed=1
-            python3 - "$work/log" <<'PY' || failed=1
+          trap 'rm -rf -- "$work"; rm -f -- "$probe"' EXIT
+          cat > "$probe" <<'DART'
+          import 'dart:convert';
+          import 'dart:typed_data';
+
+          import 'package:conest/src/models.dart' show AttachmentDescriptor;
+          import 'package:conest/src/native_attachment_crypto.dart';
+          import 'package:conest/src/transfer/attachment_block_header.dart';
+          import 'package:cryptography/cryptography.dart';
+          import 'package:flutter_test/flutter_test.dart';
+
+          void main() {
+            test('v2 short tail keeps exact JSON across Dart and Rust', () async {
+              final native = NativeAttachmentCrypto.tryCreate()!;
+              final key = Uint8List.fromList(List.generate(32, (i) => i));
+              final file = AttachmentDescriptor(
+                id: 'файл"7',
+                fileName: 'example.bin',
+                mimeType: 'application/octet-stream',
+                sizeBytes: 2047 * 1048576 + 7,
+                chunkSize: 1048576,
+                chunkCount: 2048,
+                chunkHashes: const [],
+                encryptionKeyBase64: base64Encode(key),
+                noncePrefixBase64: 'AAECAwQFBgcICQoLDA0ODw==',
+                fileHashBase64: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+                createdAt: DateTime.utc(2026, 12, 30),
+              );
+              final header = AttachmentBlockHeader(file);
+              final aad = header.associatedData(2047, 7);
+              final nonce = header.nonce(2047);
+              final frozen = utf8.encode(
+                r'{"version":2,"attachmentId":"файл\"7",'
+                r'"fileHashBase64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",'
+                r'"sizeBytes":2146435079,"blockSize":1048576,'
+                r'"index":2047,"plaintextLength":7}',
+              );
+              expect(aad, orderedEquals(frozen));
+              expect(nonce, orderedEquals([...List.generate(16, (i) => i), 0, 0, 0, 0, 0, 0, 7, 255]));
+              final clear = Uint8List.fromList([0, 1, 2, 3, 4, 5, 255]);
+              final box = await Xchacha20.poly1305Aead().encrypt(
+                clear,
+                secretKey: SecretKey(key),
+                nonce: nonce,
+                aad: frozen,
+              );
+              final packed = Uint8List.fromList([...box.cipherText, ...box.mac.bytes]);
+              final sealed = native.encrypt(
+                key: key,
+                nonce: nonce,
+                aad: aad,
+                plaintext: clear,
+              );
+              expect(sealed.ciphertext, orderedEquals(packed));
+              final hash = Uint8List.fromList((await Sha256().hash(clear)).bytes);
+              Uint8List open(Uint8List metadata) => native.decrypt(
+                key: key,
+                nonce: nonce,
+                aad: metadata,
+                ciphertext: packed,
+                expectedPlaintextSha256: hash,
+              );
+              expect(open(aad), orderedEquals(clear));
+              expect(() => open(header.associatedData(2046, 7)), throwsStateError);
+              expect(() => open(header.associatedData(2047, 8)), throwsStateError);
+              expect(open(header.associatedData(2047, 7)), orderedEquals(clear));
+            });
+          }
+          DART
+          dart format "$probe"
+          suites=("$probe" test/attachment_block_worker_test.dart test/native_attachment_crypto_test.dart)
+          flutter analyze --no-pub "${suites[@]}"
+          status=0
+          sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env CONEST_NATIVE_LIBRARY="$PWD/target/debug/libconest_native.so" CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --concurrency=1 --dart-define=CONEST_BUILD_CHANNEL=nightly --reporter json "${@:3}"
+          ' offline "$(id -un)" "$(command -v flutter)" "${suites[@]}" > "$work/log" || status=$?
+          python3 - "$work/log" <<'PY'
           import json,sys
+          expected=set(["v2 short tail keeps exact JSON across Dart and Rust","worker packs the exact ciphertext and tag for a short final block","block workers keep the event loop responsive and reject tampering","Rust whole-file hash handles UTF-8 paths and missing files","Rust attachment blocks remain byte-compatible with the Dart fallback"])
           names,results={},{}
           complete=False
           for line in open(sys.argv[1]):
@@ -175,11 +165,24 @@ jobs:
               if e['type']=='error': print(str(e.get('error'))[:800])
               if e['type']=='done': complete=e['success']
           for i,result in results.items(): print(names[i],result)
-          assert len(results)==5 and 'legacy retries require a genuinely absent shared clock' in [names[i] for i in results]
+          assert len(results)==5 and {names[i] for i in results}==expected
           assert complete and set(results.values())=={'success'}
           PY
-          done
-          exit "$failed"
+          exit "$status"
+      - name: Native attachment tests
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          runner=$(mktemp)
+          trap 'rm -f "$runner"' EXIT
+          cat >"$runner" <<'SH'
+          #!/bin/bash
+          exec sudo unshare --net /bin/bash -ec 'ip link set lo up; exec sudo -H -u "$1" -- "${@:2}"' offline "$(id -un)" "$@"
+          SH
+          chmod 700 "$runner"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner"
+          cargo test --locked -p conest_native --lib -- attachment_crypto_tests:: | tee "$RUNNER_TEMP/rust"
+          grep -F 'binary_ffi_round_trip_and_tamper_rejection ... ok' "$RUNNER_TEMP/rust"
       - name: Confirm unchanged tracked files
         if: ${{ always() }}
         run: git diff --exit-code HEAD
