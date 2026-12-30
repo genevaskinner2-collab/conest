@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Matrix browser redirect lifecycle on 06d8f51c
+run-name: M53 XMPP read cutoff on 72d33aed
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,11 +18,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      CONEST_BUILD_ID: 06d8f51c39d0784ed138bd1eab5571d7e80fd7d7
+      CONEST_BUILD_ID: 72d33aed3a100b035db76dea733630a94a4e5408
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 06d8f51c39d0784ed138bd1eab5571d7e80fd7d7
+          ref: 72d33aed3a100b035db76dea733630a94a4e5408
           fetch-depth: 2
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -38,8 +38,11 @@ jobs:
       - name: Verify original integration checkout and lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "06d8f51c39d0784ed138bd1eab5571d7e80fd7d7"
-          git diff --check HEAD^ HEAD || echo "::warning::Integration diff has whitespace issues"
+          test "$(git rev-parse HEAD)" = "72d33aed3a100b035db76dea733630a94a4e5408"
+          test "$(git rev-parse HEAD^)" = "06d8f51c39d0784ed138bd1eab5571d7e80fd7d7"
+          test "$(git hash-object lib/src/transfer/file_providers/xmpp_slot_read.dart)" = "ad2521fab67ca2589088c0fadb528d46c013b854"
+          test "$(git hash-object test/transfer/file_providers/xmpp_slot_read_test.dart)" = "b60cf660f18a20f8b256ac3597f691709b7215e3"
+          git diff --check HEAD^ HEAD
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD
       - name: Prepare focused test runner
@@ -76,11 +79,9 @@ jobs:
           assert len({tests[i] for i in done})==len(done)
           if mode=='negative':
               assert ok is False and len(done)==2 and all(v in ('failure','error') for v in done.values())
-              assert counts=={'matrix_oauth_test.dart':2}
-          elif mode=='listener':
-              assert counts=={'matrix_oauth_test.dart':5}
-          elif mode=='service':
-              assert counts=={'matrix_service_test.dart':2}
+              assert counts=={'xmpp_slot_read_test.dart':2}
+          elif mode=='fixed':
+              assert counts=={'xmpp_slot_read_test.dart':32}
           else: raise AssertionError(mode)
           if mode!='negative': assert ok is True and set(done.values())=={'success'}
           PY
@@ -98,177 +99,22 @@ jobs:
           if [[ $mode == negative ]]; then test "$status" -ne 0; else exit "$status"; fi
           SH
           chmod 700 "$RUNNER_TEMP/run-suite"
-      - name: Confirm malformed callback and premature success before repair
+      - name: Reproduce delayed timer failures on the integration reader
         run: |
           set -euo pipefail
-          patch="$RUNNER_TEMP/redirect.patch"
-          cat > "$patch" <<'PATCH'
-          diff --git a/lib/src/matrix_oauth.dart b/lib/src/matrix_oauth.dart
-          index 6c04bee..9346f32 100644
-          --- a/lib/src/matrix_oauth.dart
-          +++ b/lib/src/matrix_oauth.dart
-          @@ -21,12 +21,20 @@ class MatrixOAuthLoopback {
-             final HttpServer _server;
-             final _callback = Completer<Uri>();
-             String? _state;
-          +  bool _claimed = false;
-          +
-          +  static String? _single(List<String>? values) {
-          +    if (values == null || values.length != 1 || values.single.isEmpty) {
-          +      return null;
-          +    }
-          +    return values.single;
-          +  }
-           
-             /// Only a redirect carrying the `state` of [authorizationUrl] counts, so
-             /// another local process or a web page probing ports cannot end the
-             /// sign-in with a forged error.
-             void expectStateOf(Uri authorizationUrl) =>
-          -      _state = authorizationUrl.queryParameters['state'];
-          +      _state = _single(authorizationUrl.queryParametersAll['state']);
-           
-             Uri get redirectUri => Uri.parse('http://127.0.0.1:${_server.port}$_path');
-           
-          @@ -44,29 +52,41 @@ class MatrixOAuthLoopback {
-             Future<void> close() => _server.close(force: true);
-           
-             Future<void> _handle(HttpRequest request) async {
-          -    final query = request.uri.queryParameters;
-          +    final query = request.uri.queryParametersAll;
-               final response = request.response;
-          +    final error = query.containsKey('error');
-               final isCallback =
-                   request.method == 'GET' &&
-                   request.uri.path == _path &&
-                   _state != null &&
-          -        query['state'] == _state &&
-          -        (query.containsKey('code') || query.containsKey('error'));
-          -    if (!isCallback || _callback.isCompleted) {
-          +        _single(query['state']) == _state &&
-          +        error != query.containsKey('code') &&
-          +        _single(query[error ? 'error' : 'code']) != null;
-          +    if (!isCallback || _claimed || _callback.isCompleted) {
-                 response.statusCode = HttpStatus.notFound;
-                 await response.close();
-                 return;
-               }
-          -    response
-          -      ..statusCode = HttpStatus.ok
-          -      ..headers.contentType = ContentType.html
-          -      ..write(
-          -        '<!doctype html><meta charset="utf-8"><title>Conest</title>'
-          -        '<body style="font-family:sans-serif;text-align:center;padding:3em">'
-          -        '<h2>${query.containsKey('error') ? 'Sign-in was not completed' : 'Signed in'}</h2>'
-          -        '<p>You can close this tab and return to Conest.</p></body>',
-          -      );
-          -    await response.close();
-          -    _callback.complete(redirectUri.replace(query: request.uri.query));
-          +    // Reserve the one redirect before flushing the page. A duplicate must
-          +    // not win the race, and cancellation can still retire this attempt.
-          +    final redirect = redirectUri.replace(query: request.uri.query);
-          +    _claimed = true;
-          +    final heading = error ? 'Sign-in was not completed' : 'Redirect received';
-          +    try {
-          +      response
-          +        ..statusCode = HttpStatus.ok
-          +        ..headers.contentType = ContentType.html
-          +        ..write(
-          +          '<!doctype html><meta charset="utf-8"><title>Conest</title>'
-          +          '<body style="font-family:sans-serif;text-align:center;padding:3em">'
-          +          '<h2>$heading</h2>'
-          +          '<p>You can close this tab and return to Conest.</p></body>',
-          +        );
-          +      await response.close();
-          +    } on IOException {
-          +      // Closing the tab does not invalidate a redirect already received.
-          +    } finally {
-          +      if (!_callback.isCompleted) _callback.complete(redirect);
-          +    }
-             }
-           }
-          diff --git a/test/matrix_oauth_test.dart b/test/matrix_oauth_test.dart
-          index 772f3ed..2481b2a 100644
-          --- a/test/matrix_oauth_test.dart
-          +++ b/test/matrix_oauth_test.dart
-          @@ -41,7 +41,8 @@ void main() {
-               );
-               final page = await _get(redirect);
-               expect(page.$1, 200);
-          -    expect(page.$2, contains('Signed in'));
-          +    expect(page.$2, contains('Redirect received'));
-          +    expect(page.$2, isNot(contains('Signed in')));
-               final callback = await loopback.callback;
-               expect(callback.queryParameters, {'code': 'abc', 'state': 's1'});
-               expect(
-          @@ -67,10 +68,47 @@ void main() {
-               expect((await loopback.callback).queryParameters['error'], 'access_denied');
-             });
-           
-          +  test('malformed redirects leave the browser sign-in pending', () async {
-          +    final loopback = await MatrixOAuthLoopback.bind();
-          +    addTearDown(loopback.close);
-          +    loopback.expectStateOf(Uri.parse('https://account.x/authorize?state=s'));
-          +    for (final query in [
-          +      'state=s&code=',
-          +      'state=s&error=',
-          +      'state=s&code=a&error=access_denied',
-          +      'state=s&code=a&code=b',
-          +      'state=s&error=a&error=b',
-          +      'state=s&state=s&code=a',
-          +    ]) {
-          +      final page = await _get(loopback.redirectUri.replace(query: query));
-          +      expect(page.$1, 404, reason: query);
-          +    }
-          +    final valid = loopback.redirectUri.replace(query: 'state=s&code=a%2Bb&x=1');
-          +    expect((await _get(valid)).$1, 200);
-          +    expect(await loopback.callback, valid);
-          +  });
-          +
-          +  test('only one concurrent browser redirect is acknowledged', () async {
-          +    final loopback = await MatrixOAuthLoopback.bind();
-          +    addTearDown(loopback.close);
-          +    loopback.expectStateOf(Uri.parse('https://account.x/authorize?state=s'));
-          +    final urls = [
-          +      for (final code in ['a', 'b'])
-          +        loopback.redirectUri.replace(query: 'state=s&code=$code'),
-          +    ];
-          +    final pages = await Future.wait(urls.map(_get));
-          +    expect(pages.map((page) => page.$1), unorderedEquals([200, 404]));
-          +    final winner = pages.indexWhere((page) => page.$1 == 200);
-          +    expect(await loopback.callback, urls[winner]);
-          +  });
-          +
-             test('cancelling fails the wait', () async {
-               final loopback = await MatrixOAuthLoopback.bind();
-               addTearDown(loopback.close);
-          +    loopback.expectStateOf(Uri.parse('https://account.x/authorize?state=s'));
-               loopback.cancel();
-               await expectLater(loopback.callback, throwsStateError);
-          +    final lateUrl = loopback.redirectUri.replace(query: 'state=s&code=a');
-          +    expect((await _get(lateUrl)).$1, 404);
-             });
-           }
-          PATCH
-          echo "2b9e78ad5dd7344917167ccb98263ccc7ae9c2ce50eca4449fe30cc05e07eb14  $patch" | sha256sum -c -
-          git apply --whitespace=error --include=test/matrix_oauth_test.dart "$patch"
-          trap 'git apply -R --include=test/matrix_oauth_test.dart "$patch"' EXIT
-          "$RUNNER_TEMP/run-suite" negative --name 'malformed redirects leave|the browser redirect completes' test/matrix_oauth_test.dart
-      - name: Check patched loopback listener and sign-in service with offline fixtures
+          file=lib/src/transfer/file_providers/xmpp_slot_read.dart
+          git show "HEAD^:$file" > "$file"
+          trap 'git show "HEAD:$file" > "$file"' EXIT
+          "$RUNNER_TEMP/run-suite" negative --name 'a late body leaves|a delayed timer cannot' test/transfer/file_providers/xmpp_slot_read_test.dart
+      - name: Verify the exact fork commit with strict slot fakes
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
-          patch="$RUNNER_TEMP/redirect.patch"
-          echo "2b9e78ad5dd7344917167ccb98263ccc7ae9c2ce50eca4449fe30cc05e07eb14  $patch" | sha256sum -c -
-          git apply --whitespace=error "$patch"
-          trap 'git apply -R "$patch"' EXIT
-          test "$(git hash-object lib/src/matrix_oauth.dart)" = "9346f32705f6a12bc0b2e4a68cc5a7979c4454ed"
-          test "$(git hash-object test/matrix_oauth_test.dart)" = "2481b2ab499508f61454f47a140acac2b1cd089b"
-          git diff --check
+          git diff --exit-code HEAD
           status=0
-          dart format --output=none --set-exit-if-changed lib/src/matrix_oauth.dart test/matrix_oauth_test.dart || status=1
-          flutter analyze --no-pub lib/src/matrix_oauth.dart test/matrix_oauth_test.dart || status=1
-          "$RUNNER_TEMP/run-suite" listener test/matrix_oauth_test.dart || status=1
-          "$RUNNER_TEMP/run-suite" service --name 'browser sign-in waits|cancelled browser sign-in aborts' test/matrix_service_test.dart || status=1
+          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/xmpp_slot_read.dart test/transfer/file_providers/xmpp_slot_read_test.dart || status=1
+          flutter analyze --no-pub lib/src/transfer/file_providers/xmpp_slot_read.dart test/transfer/file_providers/xmpp_slot_read_test.dart || status=1
+          "$RUNNER_TEMP/run-suite" fixed test/transfer/file_providers/xmpp_slot_read_test.dart || status=1
           exit "$status"
       - name: Confirm unchanged tracked files
         if: ${{ always() }}
