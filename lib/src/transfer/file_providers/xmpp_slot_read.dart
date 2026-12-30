@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'provider.dart';
+import 'provider_coordinator.dart';
 import 'provider_digest.dart';
 
 /// Dormant, single-use GET. A fresh reader requires fresh authorization.
@@ -43,7 +44,8 @@ final class XmppSlotRead {
   }) async {
     if (_started || _stop.isCompleted) return null;
     _started = true;
-    final remaining = descriptor.expiresAtMs - nowMs();
+    final opened = nowMs();
+    final remaining = descriptor.expiresAtMs - opened;
     if (descriptor.providerId != 'xmpp' ||
         slot.scheme != 'https' ||
         slot.host.isEmpty ||
@@ -55,16 +57,20 @@ final class XmppSlotRead {
       return null;
     }
 
+    // A queued timer may run after a ready GET or a completed body.
+    // Enforce the same cutoff synchronously before dispatch and publication.
+    final timeoutMs = remaining.clamp(1, _timeout.inMilliseconds);
+    final inTime = ProviderCoordinator.reviewDeadline(
+      openedMs: opened,
+      expiresAtMs: opened + timeoutMs,
+    );
     bool authorized() =>
         !_stop.isCompleted &&
         allows(slot, descriptor) &&
-        nowMs() < descriptor.expiresAtMs &&
+        inTime(nowMs()) &&
         !_stop.isCompleted;
 
-    final deadline = Timer(
-      Duration(milliseconds: remaining.clamp(1, _timeout.inMilliseconds)),
-      cancel,
-    );
+    final deadline = Timer(Duration(milliseconds: timeoutMs), cancel);
     try {
       if (!authorized()) return null;
       final bytes = await Future.any<Uint8List?>([

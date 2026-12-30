@@ -143,6 +143,31 @@ void main() {
       },
     );
 
+    test('a late body leaves a pending checkpoint for a fresh GET', () async {
+      final first = session();
+      response.body = (() async* {
+        yield [1];
+        now = 19999;
+        yield [2, 3];
+        // The last byte arrived in time, but the stream ended at the cutoff.
+        now = 20000;
+      })();
+      expect(await first.fetch(), isNull);
+      expect(first.receipt, isNull);
+      expect(first.checkpoint.progress, ProviderProgress.pending);
+      expect(client.closed, isTrue);
+      expect(client.opens, 1);
+
+      client = SlotClient();
+      await login.discover();
+      final fresh = session(resume: first.checkpoint);
+      client.request.onConfigure = () => now = 39999;
+      expect(await fresh.fetch(), [1, 2, 3]);
+      expect(fresh.receipt, offer.binding);
+      expect(client.opens, 1);
+      expect(login.slots, 0);
+    });
+
     test('a broken body restarts in full under fresh discovery', () async {
       final first = session();
       response.body = Stream.value([1, 2]);
@@ -404,6 +429,16 @@ void main() {
       isNull,
     );
     expect(client.opens, 0);
+  });
+
+  test('a delayed timer cannot grant a GET at the cutoff', () async {
+    client.request.onConfigure = () => now = 20000;
+    expect(await read(), isNull);
+    expect(client.opens, 1);
+    expect(client.request.sent, isFalse);
+    expect(response.read, isFalse);
+    expect(client.closed, isTrue);
+    expect(await read(), isNull);
   });
 
   test('expiry after opening refuses dispatch', () async {
