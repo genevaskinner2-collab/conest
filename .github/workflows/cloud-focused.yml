@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Restored quota evidence, integrated settings and audio, M33 and spoilers on c4adea43
+run-name: M33 and Telegram spoiler compatibility on 06d8f51c
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,11 +18,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      CONEST_BUILD_ID: c4adea43c5a636036cd47326ec7ba4021c29547c
+      CONEST_BUILD_ID: 06d8f51c39d0784ed138bd1eab5571d7e80fd7d7
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c4adea43c5a636036cd47326ec7ba4021c29547c
+          ref: 06d8f51c39d0784ed138bd1eab5571d7e80fd7d7
           fetch-depth: 2
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -38,7 +38,7 @@ jobs:
       - name: Verify original integration checkout and lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "c4adea43c5a636036cd47326ec7ba4021c29547c"
+          test "$(git rev-parse HEAD)" = "06d8f51c39d0784ed138bd1eab5571d7e80fd7d7"
           git diff --check HEAD^ HEAD || echo "::warning::Integration diff has whitespace issues"
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD
@@ -79,7 +79,7 @@ jobs:
           elif mode=='integrated':
               assert counts=={'settings_core_test.dart':5, 'telegram_voice_playback_test.dart':13}
           elif mode=='spoiler':
-              assert counts=={'telegram_spoilers_test.dart':24}
+              assert counts=={'telegram_spoilers_test.dart':27}
           elif mode=='quota':
               assert counts['sync_accounting_recovery_test.dart']==47 and counts['sync_accounting_storage_test.dart']==24 and counts['sync_accounting_reconcile_test.dart']==6 and counts['sync_quota_test.dart']==50
           if mode!='negative': assert ok is True and set(done.values())=={'success'}
@@ -166,194 +166,7 @@ jobs:
           assert len(seen) == 13 and outcomes.keys() == expected and set(outcomes.values()) == {'success'}
           PY
           exit "$status"
-      - name: Verify integrated shared settings and Telegram playback
-        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          status=0
-          for flag in 0 1; do
-            "$RUNNER_TEMP/run-suite" integrated "$flag" test/settings_core_test.dart test/telegram_voice_playback_test.dart || status=1
-          done
-          exit "$status"
-      - name: Default metered prepayment and companion recovery with both backends
-        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          file=test/sync_accounting_recovery_test.dart
-          cp "$file" "$RUNNER_TEMP/original.dart"
-          trap 'cp "$RUNNER_TEMP/original.dart" "$file"' EXIT
-          cat > "$RUNNER_TEMP/probe" <<'DART'
-            for (final fault in [
-              'intact',
-              'lost journal',
-              'journal directory',
-              'lost receipt',
-              'interrupted payment',
-              'legacy rewrite',
-              'legacy without receipt',
-            ]) {
-              test('incoming metered recovery after $fault', () async {
-                const flow = QuotaFlow.receivedHistory;
-                Future<QuotaTicket> receive(int amount) async {
-                  final ticket = quota.reserve(first, flow, metered, amount, now, batch: false)!;
-                  expect(await ticket.ensure(persist), isTrue);
-                  expect(ticket.permits(metered, now), isTrue);
-                  return ticket;
-                }
-
-                (await receive(mib)).commit();
-                final older = await vault.readAsBytes();
-                final pending = await receive(7 * mib);
-                if (fault != 'interrupted payment') {
-                  pending.commit();
-                }
-                expect(quota.reserve(other, flow, metered, 1, now), isNull);
-                quota.close();
-                if (fault == 'interrupted payment') {
-                  pending.refund();
-                }
-                expect(await receipt().exists(), isTrue);
-                expect(await usage().exists(), isTrue);
-                final savedJournal = await usage().readAsBytes();
-                final savedReceipt = await receipt().readAsBytes();
-                if (fault.startsWith('legacy')) {
-                  await legacySave();
-                } else {
-                  await File('${vault.path}.bak').writeAsBytes(older, flush: true);
-                  await vault.writeAsBytes([123], flush: true);
-                }
-                final lost = fault == 'lost journal' || fault == 'journal directory';
-                final missingReceipt = fault == 'lost receipt' || fault == 'legacy without receipt';
-                if (lost) {
-                  await usage().delete();
-                }
-                if (fault == 'journal directory') {
-                  await Directory(usage().path).create();
-                }
-                if (missingReceipt) {
-                  await receipt().delete();
-                }
-
-                for (var pass = 1; pass <= 2; pass++) {
-                  final disk = store();
-                  final snapshot = await disk.load();
-                  expect(snapshot.identity!.deviceId, identity.deviceId);
-                  if (pass == 2) {
-                    expect(snapshot.localeCode, 'de');
-                  }
-                  final fresh = disk.openSyncQuota(owner, snapshot.syncQuota);
-                  final held = fresh.meteredHeld(now);
-                  final offer = fresh.reserve(first, flow, metered, 7 * mib, now, batch: false);
-                  var permitted = false;
-                  if (offer != null) {
-                    final durable = await offer.ensure(() async {
-                      final record = fresh.snapshot;
-                      await disk.save(snapshot.copyWith(syncQuota: record));
-                      fresh.saved(record);
-                    });
-                    permitted = durable && offer.permits(metered, now);
-                    offer.refund();
-                  }
-                  stdout.writeln('RECOVERY $fault pass=$pass held=$held offer=${offer != null} permitted=$permitted');
-                  expect(permitted, isFalse);
-                  expect(offer, isNull);
-                  expect(fresh.reserve(other, flow, metered, 1, now), isNull);
-                  expect(fresh.locked, isFalse);
-                  expect(held, lost || missingReceipt);
-                  if (!held) {
-                    expect(fresh.usage(now, metered)!.receivedHistory, cap);
-                  }
-                  final ordinary = fresh.reserve(other, flow, QuotaRate.steady, 1, now);
-                  expect(ordinary, isNotNull);
-                  ordinary!.refund();
-                  if (pass == 1) {
-                    await disk.save(snapshot.copyWith(localeCode: 'de'));
-                  }
-                }
-                if (lost || missingReceipt) {
-                  if (fault == 'journal directory') {
-                    await Directory(usage().path).delete();
-                  }
-                  await usage().writeAsBytes(savedJournal, flush: true);
-                  await receipt().writeAsBytes(savedReceipt, flush: true);
-                  final restored = await reopen();
-                  expect(restored.meteredHeld(now), isFalse);
-                  expect(restored.usage(now, metered)!.receivedHistory, cap);
-                  expect(restored.reserve(other, flow, metered, 1, now), isNull);
-                }
-              });
-            }
-
-            for (final stale in [false, true]) {
-              for (final edit in [false, true]) {
-                test('restore original checkpoint after backup=$stale edit=$edit', () async {
-                  Future<void> spend(int bytes) async {
-                    final ticket = quota.reserve(first, outgoing, metered, bytes, now, batch: false)!;
-                    expect(await ticket.ensure(persist), isTrue);
-                    expect(ticket.permits(metered, now), isTrue);
-                    ticket.commit();
-                  }
-
-                  await spend(mib);
-                  final older = await vault.readAsBytes();
-                  await spend(6 * mib);
-                  final paid = await usage().readAsBytes();
-                  final right = await receipt().readAsBytes();
-                  final originalMarker = (await body())['syncAccountingV2'];
-                  quota.close();
-                  if (stale) {
-                    await File('${vault.path}.bak').writeAsBytes(older, flush: true);
-                    await vault.writeAsBytes([123], flush: true);
-                  }
-                  await usage().delete();
-                  final disk = store();
-                  final image = await disk.load();
-                  final held = disk.openSyncQuota(owner, image.syncQuota);
-                  expect(held.meteredHeld(now), isTrue);
-                  expect(held.reserve(first, outgoing, metered, 1, now), isNull);
-                  final before = held.usage(now, metered)!.sentHistory;
-                  expect(before, stale ? mib : 7 * mib);
-                  if (edit) {
-                    await disk.save(image.copyWith(localeCode: 'de'));
-                    final written = await body();
-                    expect(written['localeCode'], 'de');
-                    final witness = written['syncAccountingV2'] as List;
-                    stdout.writeln('RECOVERY backup=$stale edit=$edit latestWitness=${jsonEncode(witness.last) == jsonEncode(originalMarker)} before=$before');
-                  }
-                  expect(await receipt().readAsBytes(), orderedEquals(right));
-                  await usage().writeAsBytes(paid, flush: true);
-                  final restored = await reopen();
-                  final blocked = restored.meteredHeld(now);
-                  final charged = restored.usage(now, metered)!.sentHistory;
-                  stdout.writeln('RECOVERY backup=$stale edit=$edit blocked=$blocked charged=$charged');
-                  expect(restored.reserve(other, outgoing, metered, mib + 1, now), isNull);
-                  expect(blocked, isFalse);
-                  expect(charged, 7 * mib);
-                  final remaining = restored.reserve(other, outgoing, metered, mib, now);
-                  expect(remaining, isNotNull);
-                  remaining!.refund();
-                });
-              }
-            }
-          DART
-          python3 - <<'PY'
-          from pathlib import Path
-          import os
-          p=Path('test/sync_accounting_recovery_test.dart')
-          s=p.read_text()
-          pos=s.index("  test('7 MiB committed")
-          p.write_text(s[:pos]+(Path(os.environ['RUNNER_TEMP'])/'probe').read_text()+'\n'+s[pos:])
-          PY
-          dart format "$file"
-          grep -nE "expect\(restored.meteredHeld|expect\(blocked,|expect\(charged," "$file"
-          git diff --check
-          status=0
-          flutter analyze --no-pub "$file" || status=1
-          for flag in 0 1; do
-            "$RUNNER_TEMP/run-suite" quota "$flag" "$file" test/sync_accounting_storage_test.dart test/sync_accounting_reconcile_test.dart test/sync_quota_test.dart || status=1
-          done
-          exit "$status"
-      - name: Check exact 711928ab files and run spoiler tests on both backends
+      - name: Check exact a7735ed4 files and run spoiler tests on both backends
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
           set -euo pipefail
@@ -438,12 +251,12 @@ jobs:
                                      maxLines: null,
                                      autocorrect: false,
           diff --git a/test/telegram_spoilers_test.dart b/test/telegram_spoilers_test.dart
-          index ce11577..d3488a5 100644
+          index ce11577..633c56a 100644
           --- a/test/telegram_spoilers_test.dart
           +++ b/test/telegram_spoilers_test.dart
-          @@ -479,6 +479,61 @@ void main() {
-                 expect(engine.edits, isEmpty);
-               });
+          @@ -463,6 +463,61 @@ void main() {
+                 },
+               );
            
           +    testWidgets('spoiler fields share one UTF-16 edit budget', (tester) async {
           +      await start(tester);
@@ -500,18 +313,18 @@ jobs:
           +      await tester.pumpWidget(const SizedBox.shrink());
           +    });
           +
-               testWidgets(
-                 'segmented editor shifts ranges and preserves an unsent composer',
-                 (tester) async {
+               testWidgets('explicit reveal retires immediately on app background', (
+                 tester,
+               ) async {
           PATCH
-          echo "1741f476a4dd1265889731fdf535da48aee4e550fe030aafa4765396564312dc  $patch" | sha256sum -c -
+          echo "7a7902ac5780c1122a15c3bba7bc538c9ad52bf9cd99c1dc032a642277a4c936  $patch" | sha256sum -c -
           test ! -e lib/src/ui/telegram_section_limit.dart
           git apply --whitespace=error "$patch"
           trap 'git apply -R "$patch"' EXIT
           test "$(git hash-object lib/src/ui/telegram_section_limit.dart)" = "4f3ceddb4d3ab815a004c3a181faaeed15c948b6"
           test "$(git hash-object lib/src/ui/telegram_spoiler_composer.dart)" = "138909d73b963de629568a088562bc4b2bdad40f"
-          test "$(git hash-object lib/src/ui/telegram_spoiler_screen.dart)" = "516c2fa119c03094a277d35863ddb789b14e9187"
-          test "$(git hash-object test/telegram_spoilers_test.dart)" = "0e48b448a609a258a4ee4549b3c2435e8e25e8df"
+          test "$(git hash-object lib/src/ui/telegram_spoiler_screen.dart)" = "89ae709e89b865d2f1ed29485bf203ea6f0a141a"
+          test "$(git hash-object test/telegram_spoilers_test.dart)" = "3889f9b1ac8b8be2dc95a508419b8ed7d95fb4f3"
           git diff --check
           dart format --output=none --set-exit-if-changed lib/src/ui/telegram_section_limit.dart lib/src/ui/telegram_spoiler_composer.dart lib/src/ui/telegram_spoiler_screen.dart test/telegram_spoilers_test.dart
           status=0
