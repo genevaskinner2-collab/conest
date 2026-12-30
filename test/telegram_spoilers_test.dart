@@ -479,6 +479,61 @@ void main() {
       expect(engine.edits, isEmpty);
     });
 
+    testWidgets('spoiler fields share one UTF-16 edit budget', (tester) async {
+      await start(tester);
+      final bubble = control('message-42');
+      await tester.longPressAt(
+        tester.getTopLeft(bubble) + const Offset(20, 10),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(control('edit'));
+      await tester.pumpAndSettle();
+      final hidden = control('spoiler-part-1');
+      final editable = find.descendant(
+        of: hidden,
+        matching: find.byType(EditableText),
+      );
+      String value() => tester.widget<EditableText>(editable).controller.text;
+      // The visible prefix and suffix already occupy four code units.
+      final fits = '🌙' * 2046;
+      await tester.enterText(hidden, '${fits}a');
+      expect(value(), '🪶secret');
+      await tester.enterText(hidden, fits);
+      expect(value(), fits);
+      await tester.enterText(hidden, 'short');
+      expect(value(), 'short');
+      expect(engine.edits, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('spoiler composition budgets trimmed text and breaks', (
+      tester,
+    ) async {
+      await start(tester, 2);
+      await tester.tap(control('send-options'));
+      await tester.pumpAndSettle();
+      await tester.tap(control('new-spoiler'));
+      await tester.pumpAndSettle();
+      await tester.enterText(control('spoiler-compose-0'), '  A  ');
+      final hidden = control('spoiler-compose-1');
+      final editable = find.descendant(
+        of: hidden,
+        matching: find.byType(EditableText),
+      );
+      String value() => tester.widget<EditableText>(editable).controller.text;
+      final fits = '🌙' * 2047;
+      await tester.enterText(hidden, '${fits}a');
+      expect(value(), isEmpty);
+      await tester.enterText(hidden, fits);
+      expect(value(), fits);
+      await tester.enterText(hidden, 'short');
+      expect(value(), 'short');
+      await tester.enterText(hidden, ' ' * 4097);
+      expect(value(), 'short');
+      expect(engine.sends, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets(
       'segmented editor shifts ranges and preserves an unsent composer',
       (tester) async {

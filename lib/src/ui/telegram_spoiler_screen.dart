@@ -4,6 +4,7 @@ import '../app_locales.dart';
 import '../telegram/telegram_client.dart';
 import '../telegram/telegram_models.dart';
 import 'route_visibility.dart';
+import 'telegram_section_limit.dart';
 
 /// Explicit, single-view reveal. Keep hidden text out of the ordinary
 /// composer, its drafts and all previews, even when editing a caption.
@@ -156,6 +157,9 @@ class _TelegramSpoilerScreenState extends State<TelegramSpoilerScreen>
                         return TextFormField(
                           key: ValueKey('telegram-spoiler-part-$i'),
                           initialValue: _parts[i],
+                          inputFormatters: [
+                            telegramSectionLimit(_parts, i, composing: false),
+                          ],
                           enabled: !_saving,
                           maxLines: null,
                           autocorrect: false,

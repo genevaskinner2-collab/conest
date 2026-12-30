@@ -5,6 +5,7 @@ import '../telegram/telegram_client.dart';
 import '../telegram/telegram_delivery.dart';
 import '../telegram/telegram_models.dart';
 import 'route_visibility.dart';
+import 'telegram_section_limit.dart';
 
 /// Hidden text stays local to one visible route, outside ordinary drafts.
 class TelegramSpoilerComposer extends StatefulWidget {
@@ -143,6 +144,9 @@ class _TelegramSpoilerComposerState extends State<TelegramSpoilerComposer>
                 TextFormField(
                   key: ValueKey('telegram-spoiler-compose-$i'),
                   initialValue: _parts[i],
+                  inputFormatters: [
+                    telegramSectionLimit(_parts, i, composing: true),
+                  ],
                   maxLines: 5,
                   minLines: 1,
                   autocorrect: false,
