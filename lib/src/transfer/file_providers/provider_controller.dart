@@ -1,5 +1,28 @@
 part of '../../messenger_controller.dart';
 
+/// A descriptor pinned by the file owner. The download owner is minted
+/// only after the pairwise attachment envelope has been authenticated.
+final class _RetainedCopyAccess implements ProviderAccess {
+  _RetainedCopyAccess(this._descriptor, this._current);
+  final ProviderDescriptor _descriptor;
+  final bool Function() _current;
+
+  @override
+  String get recipientId => _descriptor.recipientId;
+
+  @override
+  bool authenticates(ProviderDescriptor descriptor) =>
+      identical(_descriptor, descriptor) && _current();
+
+  @override
+  bool allowsRetention(ProviderDescriptor descriptor) =>
+      authenticates(descriptor);
+
+  @override
+  bool isMember(String groupId, String membershipId, String recipientId) =>
+      false;
+}
+
 /// One locally authenticated, revocable alternative for a pending direct
 /// transfer. Never serialized. The journal tracks only verified file blocks.
 sealed class _RetainedOffer {
@@ -44,6 +67,8 @@ final class _SealedRetainedOffer extends _RetainedOffer {
   final int expiresAtMs;
   ProviderDescriptor get descriptor => pieces.first.descriptor;
   final ProviderAccess access;
+  bool get personalMail =>
+      kind == TransportKind.deltaChat && access is _RetainedCopyAccess;
   final void Function()? release;
   final readers = <int, ProviderSession>{};
   @override
@@ -311,6 +336,8 @@ extension RetainedProviderController on MessengerController {
     EncryptedAttachmentBlock? prepared,
     RetainedEmailAttachment? trial,
     bool Function()? consent,
+    void Function(ProviderSubmission)? onStarted,
+    bool enrollFresh = false,
   }) async {
     final generation = _contactApprovalGeneration;
     final id = descriptor.transferId;
@@ -389,8 +416,16 @@ extension RetainedProviderController on MessengerController {
       state.retainedSubmission = submission;
       _submitting[channel] = state;
       Future<MailSubmission> issue() async {
+        onStarted?.call(submission);
         if (!allowed()) return MailSubmission.skipped;
-        final status = await claims.inspect(descriptor, scope: target.scope);
+        var status = await claims.inspect(descriptor, scope: target.scope);
+        if (status == null && enrollFresh && allowed()) {
+          // Only a new, explicitly enabled profile can enroll. Lost or
+          // restored evidence cannot be replaced by an empty outbox.
+          if (await _vaultStore.initializeProviderReservations() && allowed()) {
+            status = await claims.inspect(descriptor, scope: target.scope);
+          }
+        }
         if (status != ProviderClaimState.available) {
           return MailSubmission.uncertain;
         }
@@ -436,6 +471,7 @@ extension RetainedProviderController on MessengerController {
     required ProviderDescriptor descriptor,
     required RetainedProviderSource source,
     required ProviderAccess access,
+    void Function()? release,
   }) {
     final file = _inboundAttachments[descriptor.transferId]?.descriptor;
     if (file == null || file.chunkCount != 1) return null;
@@ -451,6 +487,7 @@ extension RetainedProviderController on MessengerController {
         ),
       ],
       access: access,
+      release: release,
     );
   }
 
@@ -667,12 +704,13 @@ extension RetainedProviderController on MessengerController {
       return;
     }
     final slots = offer.count > 1 && _currentEnergyBudget.hedgedBlocks ? 2 : 1;
-    // A selected XMPP packet fills a single in-memory file cache. Every
-    // position is already covered by its one GET, even while the worker is
-    // verifying the tail. Release the peer path on any failed read.
+    // A selected packet or personal mailbox read covers every position,
+    // including while verification is pending. Release the peer path on
+    // any failed read. Independent per-piece providers may still hedge.
     final wholeCopy =
         offer.kind == TransportKind.matrix ||
-        (offer is _SealedRetainedOffer && offer.access is XmppBlockRead);
+        (offer is _SealedRetainedOffer &&
+            (offer.access is XmppBlockRead || offer.personalMail));
     state.sources.retainWithin(
       slots,
       localCache: wholeCopy ? offer.block : null,
@@ -715,6 +753,7 @@ extension RetainedProviderController on MessengerController {
 
     const mail = TransportKind.deltaChat;
     if (!matrixRefreshed && (detached == null || detached == mail)) {
+      _reviewPersonalCopies(retire: detached == mail);
       final reading = RetainedEmailScheduler._verifying[this]?.state;
       if (reading != null &&
           withdrawn(reading.peerDeviceId, mail, reading.descriptor.sizeBytes)) {
@@ -775,6 +814,7 @@ extension RetainedProviderController on MessengerController {
     if (!_vaultStore.enableProviderReservationTrial) return;
     _cancelMatrixCacheSelections(paused);
     _reviewXmppCopies(retire: paused == null, paused: paused);
+    _reviewPersonalCopies(retire: paused == null, paused: paused);
     _cancelRetainedVerification(paused);
     if (paused != null) {
       final offer = paused.retainedProvider;
@@ -862,6 +902,25 @@ extension RetainedProviderController on MessengerController {
             : message.copyWith(attachment: session.attachment),
         transfer: session,
       );
+      // Route announcements and local alias edits replace a contact row.
+      // An approved mailbox read still pins both sides of the original
+      // pairing, the exact advertised address and the selected account.
+      // _retainedAllowed independently rechecks current keys and policies.
+      ContactRecord? approvedSender() {
+        final live = _contactByDeviceId(state.peerDeviceId);
+        if (identical(sender, live)) return sender;
+        if (!sealedOffer.personalMail ||
+            live == null ||
+            !sender.sameRecipientAs(live) ||
+            !live.sameRecipientAs(sender) ||
+            live.pairingRequestId != sender.pairingRequestId ||
+            live.carrierAddress(offer.kind) !=
+                sender.carrierAddress(offer.kind)) {
+          return null;
+        }
+        return live;
+      }
+
       DirectProviderTransfer? current(ProviderDescriptor descriptor) {
         if (!attached() ||
             !identical(piece.descriptor, descriptor) ||
@@ -869,7 +928,7 @@ extension RetainedProviderController on MessengerController {
             !state.accepted ||
             state.awaitingAcceptance ||
             state.partialPath == null ||
-            !identical(sender, _contactByDeviceId(state.peerDeviceId)) ||
+            approvedSender() == null ||
             !_retainedAllowed(state, offer, index: index) ||
             !attached()) {
           return null;
@@ -899,12 +958,13 @@ extension RetainedProviderController on MessengerController {
           );
       final sealed = await lease.wait(reader.fetch());
       bool authorized() => attached() && reader.receipt != null && attached();
-      if (sealed == null || !authorized()) return;
+      final live = approvedSender();
+      if (sealed == null || live == null || !authorized()) return;
       // The private receipt covers only the sealed object. The ordinary
       // block worker authenticates it against the original offer, then the
       // normal partial journal and whole-file verifier own completion.
       await _handleAttachmentChunkBytes(
-        sender,
+        live,
         attachmentId: id,
         index: index,
         packedBytes: sealed,

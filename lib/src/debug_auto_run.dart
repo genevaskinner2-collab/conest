@@ -251,6 +251,32 @@ class DebugRunRequest {
   final bool existingAccountsOnly;
   final bool existingMatrix;
 
+  // The standard desktop trial can share a host with another copy of Conest.
+  // Select the private port before the synthetic identity starts networking.
+  static const _windowsTrialPort = 17667;
+
+  bool get windowsTransportTrial =>
+      windowsTransportTrialOn(Platform.operatingSystem);
+
+  @visibleForTesting
+  bool windowsTransportTrialOn(String platform) =>
+      platform == 'windows' && name == 'lab-windows' && _validAccountRun;
+
+  @visibleForTesting
+  bool acceptsWindowsTrialListeners({
+    required int? port,
+    required bool relayRunning,
+    required bool pairingBeacon,
+    required bool cableDiscovery,
+    required bool notifications,
+  }) =>
+      port == _windowsTrialPort &&
+      relayRunning ==
+          (onlyTransport == null || onlyTransport == TransportKind.lan) &&
+      !pairingBeacon &&
+      !cableDiscovery &&
+      !notifications;
+
   bool get _validAccountRun {
     final only = onlyTransport;
     return existingAccountsOnly &&
@@ -1163,14 +1189,42 @@ Future<String> _runDebugRequest(
     }
   }
   final name = request.name;
+  final windowsTrial = request.windowsTransportTrial;
+  void checkWindowsTrial() {
+    if (!windowsTrial) return;
+    final me = controller.identity;
+    if (!request.acceptsWindowsTrialListeners(
+      port: me?.localRelayPort,
+      relayRunning: controller.localRelayRunning,
+      pairingBeacon: controller.pairingBeaconRunning,
+      cableDiscovery: controller.cableLinks != null,
+      notifications: me?.notificationsEnabled ?? true,
+    )) {
+      throw StateError('Windows trial listener or notification state changed.');
+    }
+  }
+
   if (name != null && !controller.hasIdentity) {
     await step('identity', () async {
-      await controller.createIdentity(displayName: name);
+      await controller.createIdentity(
+        displayName: name,
+        localRelayPort: windowsTrial
+            ? DebugRunRequest._windowsTrialPort
+            : defaultRelayPort,
+      );
+      if (windowsTrial) await controller.updateNotificationsEnabled(false);
       if (controller.needsUserModeChoice) {
         await controller.setUserMode(UserMode.advanced);
       }
       return controller.identity?.deviceId;
     });
+  }
+  // Ordinary clients recover by selecting a nearby port. Never publish or
+  // configure a trial on a port other than the one the lab reserved.
+  if (windowsTrial &&
+      controller.identity?.localRelayPort !=
+          DebugRunRequest._windowsTrialPort) {
+    throw StateError('Windows trial relay port unavailable.');
   }
   // Before the invite, so it carries the relay's address (without LAN,
   // pairing has to find this device there).
@@ -1309,8 +1363,10 @@ Future<String> _runDebugRequest(
     if (order != null && !isolatedLan()) {
       throw StateError('Expected isolated LAN before pairing.');
     }
+    checkWindowsTrial();
     await step('invite', () async {
       final code = (await controller.buildInvite()).encodePayload();
+      checkWindowsTrial();
       await _writeWhole('$path.invite', code);
       return code;
     });
@@ -2073,6 +2129,7 @@ Future<String> _runDebugRequest(
     return path;
   }
   checkDirection(group: true, renewed: request.what == 'contacts');
+  checkWindowsTrial();
   final report = reportFrom(
     (at: startedAt, steps: 0, calls: 0, events: 0),
     what: request.what,

@@ -129,6 +129,7 @@ import 'src/windows_firewall.dart';
 import 'src/ui/reticulum_carrier_panel.dart';
 import 'src/ui/matrix_room_screen.dart';
 import 'src/ui/matrix_copy_review.dart';
+import 'src/ui/retained_email_review.dart';
 import 'src/ui/retained_xmpp_review.dart';
 import 'src/ui/network_chat_sources.dart';
 import 'src/ui/matrix_verification_requests.dart';
@@ -517,6 +518,7 @@ Future<void> _openLockedProfile(
             ),
           )
         : null,
+    enablePairingBeacon: _debugRequest?.windowsTransportTrial != true,
     relayClient: const RelayClient(),
     platformBridge: platformBridge,
     // nightly.9: enable the LocalSend-style direct PUT fast-path for LAN
@@ -1474,6 +1476,7 @@ class _ConestAppState extends State<ConestApp> with WidgetsBindingObserver {
 
   /// Starts or stops the tray as the setting says.
   void _syncTray() {
+    if (_debugRequest?.windowsTransportTrial == true) return;
     if (!_desktopTraySupported || !widget.controller.isReady) return;
     _syncAutostart();
     final wanted =
@@ -23244,6 +23247,12 @@ class _TransferManagerTile extends StatelessWidget {
                   ),
                   icon: const Icon(Icons.offline_pin_outlined),
                   label: Text(l10nOf(context).matrixCopyAction),
+                ),
+              if (controller.emailCopyAction(snapshot.id) case final action?)
+                RetainedEmailCopyButton(
+                  controller: controller,
+                  attachmentId: snapshot.id,
+                  action: action,
                 ),
               if (controller.canReviewXmppCopy(snapshot.id))
                 RetainedXmppCopyButton(

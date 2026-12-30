@@ -915,8 +915,22 @@ async fn room_summary(room: &matrix_sdk::Room, invited: bool, read_position: boo
     summary
 }
 
-fn attachment_config(request: &Value, reply: bool) -> Option<AttachmentConfig> {
-    let config = AttachmentConfig::new();
+fn attachment_config(request: &Value, op: &str) -> Option<AttachmentConfig> {
+    use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
+    let (reply, captioned) = match op {
+        "send_file" => (false, false),
+        "send_file_reply" => (true, false),
+        "send_file_caption" => (false, true),
+        "send_file_caption_reply" => (true, true),
+        _ => return None,
+    };
+    let config = match (captioned, request.get("caption")) {
+        (true, Some(Value::String(body))) if !body.trim().is_empty() => {
+            AttachmentConfig::new().caption(Some(TextMessageEventContent::plain(body)))
+        }
+        (false, None) => AttachmentConfig::new(),
+        _ => return None,
+    };
     if reply {
         // Keep the selected root and child. Looking up the target again after
         // the upload could change the relation or require a second request.
@@ -1034,7 +1048,7 @@ async fn run(
             let mode = display::Mode::for_request(request);
             SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client, history, alerts, mode)));
             Ok(
-                json!({"messageCommands":1, "threads":1, "attachmentReplies":1, "shareTyping":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"roomPins":1,"roomAlerts":u8::from(alerts),"recentHistory":u8::from(history)}),
+                json!({"messageCommands":1, "threads":1, "attachmentReplies":1, "attachmentCaptions":1, "shareTyping":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"roomPins":1,"roomAlerts":u8::from(alerts),"recentHistory":u8::from(history)}),
             )
         }
         "stop_sync" => {
@@ -1123,9 +1137,8 @@ async fn run(
                 "avatarUrl": member.as_ref().and_then(|member| member.avatar_url().map(ToString::to_string)),
             }))
         }
-        "send_file" | "send_file_reply" => {
-            let config = attachment_config(request, op == "send_file_reply")
-                .context("invalid Matrix attachment target")?;
+        "send_file" | "send_file_reply" | "send_file_caption" | "send_file_caption_reply" => {
+            let config = attachment_config(request, op).context("invalid Matrix attachment")?;
             let client = scope.client()?;
             let room = room(&client, request)?;
             if room.state() != RoomState::Joined {
@@ -1784,12 +1797,25 @@ mod tests {
             command["body"] = json!("caption");
             command["path"] = json!("local");
             let message = outbound::compose(&command).unwrap();
-            let config = attachment_config(&command, true).unwrap();
+            let config = attachment_config(&command, "send_file_reply").unwrap();
+            assert!(config.caption.is_none());
             assert_eq!(
                 Value::Object(config.extra_content.unwrap()),
                 json!({"m.relates_to":message.content["m.relates_to"]})
             );
-            assert!(attachment_config(&command, false).is_none());
+            assert!(attachment_config(&command, "send_file").is_none());
+            command["caption"] = json!("First line\n<plain text> 👋");
+            let captioned = attachment_config(&command, "send_file_caption_reply").unwrap();
+            assert_eq!(
+                serde_json::to_value(captioned.caption.unwrap()).unwrap(),
+                json!({"body":command["caption"]})
+            );
+            assert_eq!(
+                Value::Object(captioned.extra_content.unwrap()),
+                json!({"m.relates_to":message.content["m.relates_to"]})
+            );
+            assert!(attachment_config(&command, "send_file_caption").is_none());
+            assert!(attachment_config(&command, "send_file_reply").is_none());
         }
     }
 
@@ -1798,12 +1824,12 @@ mod tests {
         use super::attachment_config;
         let plain = json!({"name":"file.txt","mimeType":"text/plain"});
         assert!(
-            attachment_config(&plain, false)
+            attachment_config(&plain, "send_file")
                 .unwrap()
                 .extra_content
                 .is_none()
         );
-        assert!(attachment_config(&plain, true).is_none());
+        assert!(attachment_config(&plain, "send_file_reply").is_none());
         for invalid in [
             json!({"target":"$a"}),
             json!({"kind":"reply"}),
@@ -1813,8 +1839,30 @@ mod tests {
             json!({"kind":"thread","target":"$a","root":"!room:h","fallback":true}),
             json!({"kind":"edit","target":"$a"}),
         ] {
-            assert!(attachment_config(&invalid, true).is_none());
-            assert!(attachment_config(&invalid, false).is_none());
+            assert!(attachment_config(&invalid, "send_file_reply").is_none());
+            assert!(attachment_config(&invalid, "send_file").is_none());
+        }
+    }
+
+    #[test]
+    fn attachment_caption_is_explicit_and_never_ignored() {
+        use super::attachment_config;
+        let valid = json!({"caption":"Photo notes"});
+        let config = attachment_config(&valid, "send_file_caption").unwrap();
+        assert_eq!(config.caption.unwrap().body, "Photo notes");
+        assert!(config.extra_content.is_none());
+        assert!(attachment_config(&valid, "send_file_caption_reply").is_none());
+        assert!(attachment_config(&valid, "send_file").is_none());
+        for mut invalid in [
+            json!({}),
+            json!({"caption":null}),
+            json!({"caption":" \n "}),
+            json!({"caption":1}),
+        ] {
+            assert!(attachment_config(&invalid, "send_file_caption").is_none());
+            invalid["kind"] = json!("reply");
+            invalid["target"] = json!("$parent");
+            assert!(attachment_config(&invalid, "send_file_caption_reply").is_none());
         }
     }
 
@@ -1982,6 +2030,8 @@ mod tests {
             "send_message",
             "send_file",
             "send_file_reply",
+            "send_file_caption",
+            "send_file_caption_reply",
             "draft_read",
             "draft_write",
             "create_dm",

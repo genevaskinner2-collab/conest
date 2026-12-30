@@ -55,29 +55,6 @@ final class RetainedXmppReview implements RetainedSubmission {
   }
 }
 
-/// A descriptor pinned by the file owner. The download owner is minted
-/// only after the pairwise attachment envelope has been authenticated.
-final class _XmppCopyAccess implements ProviderAccess {
-  _XmppCopyAccess(this._descriptor, this._current);
-  final ProviderDescriptor _descriptor;
-  final bool Function() _current;
-
-  @override
-  String get recipientId => _descriptor.recipientId;
-
-  @override
-  bool authenticates(ProviderDescriptor descriptor) =>
-      identical(_descriptor, descriptor) && _current();
-
-  @override
-  bool allowsRetention(ProviderDescriptor descriptor) =>
-      authenticates(descriptor);
-
-  @override
-  bool isMember(String groupId, String membershipId, String recipientId) =>
-      false;
-}
-
 /// An unaccepted GET reference. The transfer journal never holds the URL.
 final class _XmppCopyNotice {
   _XmppCopyNotice(
@@ -392,7 +369,7 @@ extension RetainedXmppCopies on MessengerController {
       reservations: claims,
       owner: owner,
       transferScope: bound.scope,
-      access: _XmppCopyAccess(descriptor, () => turn.current),
+      access: _RetainedCopyAccess(descriptor, () => turn.current),
       nowMs: () => _now().millisecondsSinceEpoch,
       allowsOrigin: (candidate) => origin == candidate,
     );
@@ -589,7 +566,7 @@ extension RetainedXmppCopies on MessengerController {
         ? XmppBlockRead.bind(
             descriptor: descriptor,
             source: source,
-            access: _XmppCopyAccess(descriptor, current),
+            access: _RetainedCopyAccess(descriptor, current),
             fileHash: file.fileHashBase64,
             size: file.sizeBytes,
             block: file.chunkSize,
@@ -631,7 +608,7 @@ extension RetainedXmppCopies on MessengerController {
             messageId: state.messageId,
             descriptor: notice.descriptor,
             source: notice.source,
-            access: _XmppCopyAccess(notice.descriptor, notice.current),
+            access: _RetainedCopyAccess(notice.descriptor, notice.current),
           )
         : _offerRetainedPieces(
             senderDeviceId: state.peerDeviceId,

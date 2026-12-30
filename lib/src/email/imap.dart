@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'copy_message.dart';
 import 'mail_socket.dart';
 
 /// An IMAP server refused a command.
@@ -73,8 +74,13 @@ class ImapClient {
 
   /// Selects [mailbox]; returns its UIDVALIDITY and UIDNEXT (null when the
   /// server does not say).
-  Future<(int, int?)> select(String mailbox) async {
-    final responses = await _command('SELECT ${_quote(mailbox)}');
+  Future<(int, int?)> select(String mailbox) => _select('SELECT', mailbox);
+
+  /// Retained reads have a dedicated read-only selection and no cursor.
+  Future<int> examineInbox() async => (await _select('EXAMINE', 'INBOX')).$1;
+
+  Future<(int, int?)> _select(String verb, String mailbox) async {
+    final responses = await _command('$verb ${_quote(mailbox)}');
     int? validity;
     int? next;
     for (final response in responses) {
@@ -141,6 +147,53 @@ class ImapClient {
       }
     }
     return null;
+  }
+
+  /// SEARCH matches substrings, so check the bounded headers of a unique
+  /// result before reading its body. The caller pins a dedicated connection,
+  /// UIDVALIDITY and the live account across every command.
+  Future<Uint8List?> peekCopy(
+    MailCopyMessage copy, {
+    required bool Function() authorize,
+  }) async {
+    final responses = await _command(
+      'UID SEARCH HEADER Message-ID ${_quote(copy.messageId)}',
+      maxLiteral: 0,
+    );
+    final hits = responses.where((r) => r.text.startsWith('* SEARCH'));
+    if (hits.length != 1) return null;
+    final match = RegExp(
+      r'^\* SEARCH ([1-9][0-9]{0,9})$',
+    ).firstMatch(hits.single.text);
+    if (match == null) return null;
+    final uid = int.parse(match[1]!);
+    if (uid > 0xffffffff) return null;
+    final bytes = await size(uid);
+    if (bytes == null || bytes < copy.length || bytes > copy.maxBytes) {
+      return null;
+    }
+
+    Future<Uint8List?> peek(String section, int limit) async {
+      final replies = await _command(
+        'UID FETCH $uid (BODY.PEEK[$section])',
+        maxLiteral: limit,
+      );
+      final rows = replies.where((r) => r.literals.isNotEmpty);
+      if (rows.length != 1) return null;
+      final row = rows.single;
+      if (_uidOf(row.text) != uid ||
+          !row.text.toUpperCase().contains('BODY[$section] {')) {
+        return null;
+      }
+      return row.literals.singleOrNull;
+    }
+
+    final headers = await peek('HEADER', MailCopyMessage.headerLimit);
+    if (headers == null || !copy.matchesHeaders(headers) || !authorize()) {
+      return null;
+    }
+    final raw = await peek('', bytes);
+    return raw?.length == bytes ? raw : null;
   }
 
   /// Deletes message [uid] for good. Without UIDPLUS it is only flagged: a

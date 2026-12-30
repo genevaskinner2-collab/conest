@@ -93,17 +93,25 @@ export -f strict_adb
 # The private owner creates a full user after the cleanup trap is armed.
 # Check both rosters and the package independently of its prepare receipt.
 strict_android_identity() {
-  local users details packages
-  users=$(strict_adb shell pm list users) || return 1
-  details=$(strict_adb shell dumpsys user) || return 1
-  packages=$(strict_adb shell pm list packages -U --user "$android_user" "$PACKAGE") || return 1
+  local command snapshot
+  [[ "$PACKAGE" = dev.conest.conest.debug && "$android_user" =~ ^(0|[1-9][0-9]{0,4})$ ]] || return 1
+  # Read one fresh snapshot within the report deadline. Every command must
+  # succeed and the foreground must match before either roster is requested.
+  command='set -eu; u=$(am get-current-user); test "$u" = '"$android_user"'; echo "$u"; '
+  command+='echo __conest_part__; pm list users; echo __conest_part__; dumpsys user; echo __conest_part__; '
+  command+="pm list packages -U --user $android_user $PACKAGE; echo __conest_end__"
+  snapshot=$(strict_adb shell "$command") || return 1
   python3 -c '
 import hashlib, re, sys
 user, generation, name, package = sys.argv[1:]
 def require(ok):
     if not ok:
         sys.exit(1)
-roster, dump, packages = sys.stdin.read().split("\n---\n")
+raw = sys.stdin.read().replace("\r\n", "\n")
+require(raw.count("__conest_part__") == 3 and raw.count("__conest_end__") == 1)
+require(raw.endswith("\n__conest_end__\n") and "\r" not in raw)
+observed, roster, dump, packages = raw.removesuffix("\n__conest_end__\n").split("\n__conest_part__\n")
+require(observed == user)
 expected = {"0", user}
 record = r"UserInfo\{([0-9]+):([^{}]*):([a-fA-F0-9]+)\}"
 lines = roster.strip().splitlines()
@@ -144,15 +152,14 @@ app = [line.strip() for line in packages.splitlines() if line.split()[:1] == [pr
 require(len(app) == 1 and re.fullmatch(re.escape(prefix) + r" uid:[1-9][0-9]*", app[0]))
 print(app[0].split("uid:")[1] + ":" + owner)
 ' "$android_user" "$android_generation" "$android_name" "$PACKAGE" \
-    <<<"$users"$'\n---\n'"$details"$'\n---\n'"$packages" 2>/dev/null
+    <<<"$snapshot" 2>/dev/null
 }
 
 strict_android_target() {
   local serial user uid declared pin expected=${android_user:-0}
   local -a scope=()
   serial=$(strict_adb get-serialno) || return 1
-  user=$(strict_adb shell am get-current-user) || return 1
-  [[ "${serial%$'\r'}" = "$ANDROID_SERIAL" && "${user%$'\r'}" = "$expected" ]] || return 1
+  [[ "${serial%$'\r'}" = "$ANDROID_SERIAL" ]] || return 1
   if [ "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]; then
     declared=$(strict_android_identity) || return 1
     [[ "$declared" =~ ^([1-9][0-9]*):([a-f0-9]{64})$ ]] || return 1
@@ -167,7 +174,8 @@ strict_android_target() {
     [[ "${android_uid:-$declared}" = "$declared" ]] || return 1
     scope=(--user "$expected")
   else
-    [[ "$expected" = 0 ]] || return 1
+    user=$(strict_adb shell am get-current-user) || return 1
+    [[ "$expected" = 0 && "${user%$'\r'}" = 0 ]] || return 1
   fi
   uid=$(strict_adb shell run-as "$PACKAGE" "${scope[@]}" id -u) || return 1
   uid=${uid%$'\r'}

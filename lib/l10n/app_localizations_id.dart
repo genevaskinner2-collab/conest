@@ -7571,6 +7571,31 @@ class AppLocalizationsId extends AppLocalizations {
       'Salinan XMPP tidak dapat dikonfirmasi. Transfer biasa tetap tersedia.';
 
   @override
+  String get mailCopyRequest => 'Minta salinan lewat email';
+
+  @override
+  String get mailCopySend => 'Kirim salinan lewat email';
+
+  @override
+  String get mailCopyDownload => 'Unduh salinan dari email';
+
+  @override
+  String get mailCopyRequestInfo =>
+      'Minta pengirim mengirimkan salinan terenkripsi ke email pribadi Anda. Jika pengirim setuju, Anda dapat memilih untuk mengunduhnya di sini. Permintaan berlaku selama 15 menit.';
+
+  @override
+  String get mailCopySendInfo =>
+      'Kirim satu salinan terenkripsi ke alamat email yang diminta. Kedua layanan email dapat melihat alamat dan mungkin menyimpan pesan. Conest tidak akan otomatis mencoba mengirim ulang atau menghapusnya.';
+
+  @override
+  String get mailCopyDownloadInfo =>
+      'Baca salinan terenkripsi yang Anda minta dari kotak masuk dan simpan berkasnya. Email akan tetap ada di kotak masuk.';
+
+  @override
+  String get mailCopyUnavailable =>
+      'Permintaan salinan lewat email ini tidak lagi tersedia. Anda tetap dapat menggunakan transfer biasa.';
+
+  @override
   String get devicesSyncHistoryAccounting =>
       'Sinkronisasi riwayat otomatis menunggu kuota data yang terverifikasi. Anda dapat menggunakan jaringan tanpa kuota.';
 

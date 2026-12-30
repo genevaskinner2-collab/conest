@@ -11,6 +11,7 @@ class _UploadApi implements MatrixNativeApi {
   final uploads = <Map<String, Object?>>[];
   final operations = <String>[];
   bool replies = false;
+  bool captions = false;
   final entered = Completer<void>();
   Completer<void>? release;
   bool fail = false;
@@ -32,6 +33,7 @@ class _UploadApi implements MatrixNativeApi {
           'messageCommands': 1,
           'threads': 1,
           if (replies) 'attachmentReplies': 1,
+          if (captions) 'attachmentCaptions': 1,
         };
       case 'rooms':
         return {
@@ -41,6 +43,8 @@ class _UploadApi implements MatrixNativeApi {
         };
       case 'send_file':
       case 'send_file_reply':
+      case 'send_file_caption':
+      case 'send_file_caption_reply':
         operations.add(op);
         uploads.add(parameters);
         entered.complete();
@@ -63,12 +67,14 @@ void main() {
   var noCopy = false;
   void Function()? cleaned;
 
-  Future<void> start({bool replies = false}) async {
+  Future<void> start({bool replies = false, bool captions = false}) async {
     root = await Directory.systemTemp.createTemp('conest-matrix-upload-');
     addTearDown(() => root.delete(recursive: true));
     clean = File('${root.path}/clean.tmp');
     original = await File('${root.path}/private.jpg').writeAsString('original');
-    api = _UploadApi()..replies = replies;
+    api = _UploadApi()
+      ..replies = replies
+      ..captions = captions;
     cleaned = null;
     partial = true;
     noCopy = false;
@@ -99,6 +105,7 @@ void main() {
 
   Future<String?> send(
     Future<bool> Function(bool partial) confirm, {
+    String? caption,
     MatrixTimelineItem? replyTo,
     MatrixThreadReply? thread,
   }) => client.sendFile(
@@ -106,6 +113,7 @@ void main() {
     path: original.path,
     name: 'private.jpg',
     mimeType: 'image/jpeg',
+    caption: caption,
     replyTo: replyTo,
     thread: thread,
     visible: () => true,
@@ -130,6 +138,69 @@ void main() {
     ]);
     return timeline[id]!;
   }
+
+  for (final inThread in [false, true]) {
+    test('Matrix caption uses the reviewed copy, thread=$inThread', () async {
+      await start(captions: true, replies: inThread);
+      MatrixThreadReply? thread;
+      if (inThread) {
+        final root = message(r'$root');
+        final child = message(r'$child', thread: root.eventId);
+        thread = MatrixThreadReply.select(client.timeline('!r:x'), child)!;
+      }
+      const caption = 'First line\n<plain text> 👋';
+      expect(
+        await send((_) async => false, caption: caption, thread: thread),
+        isNull,
+      );
+      expect(api.uploads, isEmpty);
+      expect(
+        await send(
+          (partial) async => partial,
+          caption: caption,
+          thread: thread,
+        ),
+        r'$sent',
+      );
+      expect(
+        api.operations.single,
+        inThread ? 'send_file_caption_reply' : 'send_file_caption',
+      );
+      expect(api.uploads.single, {
+        'roomId': '!r:x',
+        'path': clean.path,
+        'name': 'alias.jpg',
+        'mimeType': 'image/jpeg',
+        'caption': caption,
+        if (inThread) ...{
+          'kind': 'thread',
+          'root': r'$root',
+          'target': r'$child',
+          'fallback': false,
+        },
+      });
+      expect(await clean.exists(), isFalse);
+      expect(await original.readAsString(), 'original');
+    });
+  }
+
+  test(
+    'Matrix caption cannot silently fall back to a plain attachment',
+    () async {
+      await start(replies: true);
+      final target = message(r'$parent');
+      expect(client.supportsAttachmentCaptions, isFalse);
+      for (final reply in [null, target]) {
+        final result = await send(
+          (_) async => fail('unsupported caption reached metadata consent'),
+          caption: 'Do not drop',
+          replyTo: reply,
+        );
+        expect(result, isNull);
+      }
+      expect(api.uploads, isEmpty);
+    },
+  );
 
   test(
     'Matrix attachment reply sends only the approved partial copy',

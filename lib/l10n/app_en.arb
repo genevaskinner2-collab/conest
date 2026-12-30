@@ -10572,6 +10572,34 @@
   "xmppCopyUploadInfo": "Upload an encrypted copy to this XMPP service and send the recipient a private link. The service may keep the copy. Conest cannot delete it.",
   "xmppCopyDownloadInfo": "Download this encrypted copy from your XMPP file service. The service can see when you connect. Conest checks the file before saving it.",
   "xmppCopyUnavailable": "The XMPP copy could not be confirmed. The regular transfer is still available.",
+  "mailCopyRequest": "Request email copy",
+  "mailCopySend": "Send email copy",
+  "mailCopyDownload": "Download email copy",
+  "mailCopyRequestInfo": "Ask the sender to email an encrypted copy to your personal mailbox. If they agree, you can choose to download it here. The request expires after 15 minutes.",
+  "mailCopySendInfo": "Send one encrypted copy to the requested mailbox. Both email services can see the addresses and may keep the message. Conest won’t automatically retry or delete it.",
+  "mailCopyDownloadInfo": "Read the requested encrypted copy from your inbox and save the file. The email will stay in your inbox.",
+  "mailCopyUnavailable": "This email request is no longer available. You can still use the ordinary transfer.",
+  "@mailCopyRequest": {
+    "description": "Receiver action to request one encrypted email copy of a pending file."
+  },
+  "@mailCopySend": {
+    "description": "Sender action to approve a requested encrypted email copy."
+  },
+  "@mailCopyDownload": {
+    "description": "Receiver action to review a requested encrypted copy before accessing the inbox."
+  },
+  "@mailCopyRequestInfo": {
+    "description": "Request disclosure for the receiver, including the 15 minute expiry."
+  },
+  "@mailCopySendInfo": {
+    "description": "Sender disclosure before an individual email is submitted, covering address visibility, retention and retries."
+  },
+  "@mailCopyDownloadInfo": {
+    "description": "Receiver disclosure before reading the requested message and saving the file."
+  },
+  "@mailCopyUnavailable": {
+    "description": "Status when a personal email copy request is unavailable and the ordinary transfer remains usable."
+  },
   "@groupMembershipConflict": {
     "description": "Group details when competing signed membership updates block device approval."
   },

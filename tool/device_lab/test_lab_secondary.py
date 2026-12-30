@@ -92,7 +92,24 @@ if [[ -f prepared && $MODE = 1 ]]; then
 fi
 scope="run-as $PACKAGE"
 if [[ "$MODE" = 1 ]]; then scope+=" --user $selected"; fi
+command='set -eu; u=$(am get-current-user); test "$u" = '"$selected"'; echo "$u"; '
+command+='echo __conest_part__; pm list users; echo __conest_part__; dumpsys user; echo __conest_part__; '
+command+="pm list packages -U --user $selected $PACKAGE; echo __conest_end__"
+answer() {
 case "$*" in
+  "shell $command")
+    [[ "$#" = 2 ]] || exit 92
+    answer shell am get-current-user
+    echo __conest_part__
+    answer shell pm list users
+    echo __conest_part__
+    [[ $FAULT != omitted ]] || echo __conest_part__
+    answer shell dumpsys user
+    echo __conest_part__
+    answer shell pm list packages -U --user "$selected" "$PACKAGE"
+    [[ $FAULT = truncated ]] || echo __conest_end__
+    [[ $FAULT != failed ]] || exit 42
+    [[ $FAULT != extra_line ]] || echo suffix ;;
   get-serialno)
     if [[ -f prepared && $FAULT = device ]]; then echo other; else echo fixture; fi ;;
   'shell am get-current-user')
@@ -161,6 +178,8 @@ case "$*" in
   'reverse --remove tcp:4242') : >removed ;;
   *) echo unexpected >>trace; exit 97 ;;
 esac
+}
+answer "$@"
 """
 
 
@@ -214,6 +233,52 @@ class SecondaryAndroidTest(unittest.TestCase):
                     self.assertNotIn(f"run-as {PACKAGE} id", after)
                 else:
                     self.assertNotIn("dumpsys", trace)
+
+    def test_one_fresh_identity_call_per_target(self):
+        result, trace = self.run_lab()
+        self.assertEqual(result.returncode, 0, (result.stderr, trace))
+        lines = trace.splitlines()
+        serial = lines.count("get-serialno")
+        batches = [x for x in lines if x.startswith("shell set -eu; u=$(am get-current-user)")]
+        self.assertGreater(serial, 8)
+        self.assertEqual(len(batches), serial)
+        self.assertTrue(all(x.count("echo __conest_part__") == 3 for x in batches))
+        self.assertFalse(any(x.startswith(("shell pm list", "shell dumpsys user")) for x in lines))
+        self.assertEqual(sum(x.endswith(" id -u") for x in lines), serial)
+
+    def test_identity_refuses_missing_or_extra_frames_and_remote_failure(self):
+        for fault in ("omitted", "truncated", "extra_line", "failed"):
+            with self.subTest(fault=fault):
+                result, trace = self.run_lab(fault)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("owner prepare", trace)
+                self.assertNotIn("run-as", trace)
+
+    def test_real_identity_command_checks_each_android_exit(self):
+        capture = function("strict_android_identity") + r"""
+strict_adb() { [[ "$1" = shell && "$#" = 2 ]] || exit 91; echo "$2" >&3; return 1; }
+strict_android_identity 3>&1
+"""
+        got = subprocess.run(["/bin/bash", "-c", capture], capture_output=True,
+                             text=True, timeout=4, env=dict(PACKAGE=PACKAGE, android_user="10"))
+        self.assertNotEqual(got.returncode, 0)
+        self.assertTrue(got.stdout.startswith("set -eu; u=$(am get-current-user)"))
+        fake = r"""
+am() { echo "$FOREGROUND"; [[ "$FAIL" != am ]]; }
+pm() { echo "$2"; [[ "$FAIL" != "$2" ]]; }
+dumpsys() { echo dump; [[ "$FAIL" != dump ]]; }
+"""
+        for failure, current in (("", "10"), ("am", "10"), ("users", "10"),
+                                 ("dump", "10"), ("packages", "10"), ("", "0")):
+            with self.subTest(failure=failure, current=current):
+                result = subprocess.run(["/bin/bash", "-c", fake + got.stdout],
+                                        capture_output=True, text=True, timeout=4,
+                                        env=dict(FOREGROUND=current, FAIL=failure))
+                success = not failure and current == "10"
+                self.assertEqual(result.returncode == 0, success)
+                self.assertEqual("__conest_end__" in result.stdout, success)
+                if current != "10" or failure == "am":
+                    self.assertNotIn("users", result.stdout)
 
     def test_primary_display_label_can_differ_from_null_stored_name(self):
         result, trace = self.run_lab("owner_label")

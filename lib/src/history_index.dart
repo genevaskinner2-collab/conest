@@ -17,6 +17,8 @@ export 'conversation_group_projection.dart'
 export 'conversation_mutation.dart' show HistoryMutation, HistoryChange, HistoryArrival, SeenLedger;
 export 'conversation_plain_matrix.dart' show PlainMatrixAction, PlainMatrixStage, plainMatrixAction;
 export 'conversation_album_plan.dart' show AlbumRoute, AlbumAction, albumClaim, albumActions;
+export 'conversation_attachment_cancel_plan.dart'
+    show CanceledParent, canceledParent, canceledParentClaim;
 export 'conversation_read.dart'
     show ReadSelection, selectRead, ReadBoundary, readBoundary;
 export 'conversation_ordered_read.dart' show selectOrderedRead;

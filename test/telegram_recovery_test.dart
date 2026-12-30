@@ -28,6 +28,7 @@ class _Engine extends FakeTdEngine {
   bool foreground = true;
   bool pauseAfterIdentity = false;
   bool malformed = false;
+  final cursors = <int>[];
   final calls = <String>[];
   int count(String type) => calls.where((name) => name == type).length;
   void connection(String type) => emit({
@@ -49,6 +50,9 @@ class _Engine extends FakeTdEngine {
   }) async {
     final type = request['@type'] as String;
     calls.add(type);
+    if (type == 'getChatHistory') {
+      cursors.add(request['from_message_id'] as int);
+    }
     if (type == failure) {
       await release?.future;
       throw TdError(errorCode, 'offline detail');
@@ -253,7 +257,11 @@ void main() {
   });
 
   Finder key(String id) => find.byKey(ValueKey('telegram-$id'));
-  Future<void> show(WidgetTester tester, String failure) async {
+  Future<void> show(
+    WidgetTester tester,
+    String? failure, {
+    bool canary = false,
+  }) async {
     engine.failure = failure;
     final owner = _Owner(client);
     await client.start();
@@ -265,16 +273,171 @@ void main() {
           listenable: client,
           builder: (_, _) => client.bridgeLogin == null
               ? const SizedBox.shrink()
-              : TelegramChatScreen(controller: owner, chatId: 10),
+              : TelegramChatScreen(
+                  controller: owner,
+                  chatId: 10,
+                  canaryFeatures: canary,
+                ),
         ),
       ),
     );
     await tester.pumpAndSettle();
-    expect(key('retry-open'), findsOneWidget);
+    expect(key('retry-open'), failure == null ? findsNothing : findsOneWidget);
     expect(find.textContaining('offline detail'), findsNothing);
     await tester.enterText(key('composer'), 'Unsent');
     await tester.pumpAndSettle();
   }
+
+  group('M30 interrupted older page', () {
+    Future<void> press(WidgetTester tester, {bool canary = true}) async {
+      await show(tester, null, canary: canary);
+      expect(engine.cursors, [0]);
+      engine.calls.clear();
+      engine.history[10]!.insert(
+        0,
+        FakeTdEngine.message(id: 41, chatId: 10, text: 'Older'),
+      );
+      engine.failure = 'getChatHistory';
+      await tester.tap(key('load-older'));
+      await tester.pumpAndSettle();
+      expect(engine.cursors, [0, 42]);
+      expect(key('message-41'), findsNothing);
+      expect(find.textContaining('offline detail'), findsNothing);
+      expect(
+        find.text(
+          engine.release == null
+              ? 'Retry loading messages'
+              : 'Loading history…',
+        ),
+        findsOneWidget,
+      );
+    }
+
+    for (final late in [false, true]) {
+      testWidgets('resumes that cursor once with late=$late', (tester) async {
+        if (late) engine.release = Completer<void>();
+        await press(tester);
+        engine.restore();
+        await tester.pumpAndSettle();
+        if (late) {
+          expect(engine.cursors, [0, 42]);
+          engine.release!.complete();
+          await tester.pumpAndSettle();
+        }
+        expect(engine.cursors, [0, 42, 42]);
+        expect(key('message-41'), findsOneWidget);
+        expect(find.text('Unsent'), findsOneWidget);
+        expect(engine.count('openChat'), 0);
+        engine.restore();
+        await tester.pumpAndSettle();
+        expect(engine.cursors, [0, 42, 42]);
+        noWrite();
+      });
+    }
+
+    testWidgets('does not block a deliberate send or start two page reads', (
+      tester,
+    ) async {
+      final gate = engine.release = Completer<void>();
+      await press(tester);
+      try {
+        expect(tester.widget<TextButton>(key('load-older')).onPressed, isNull);
+        expect(tester.widget<IconButton>(key('send')).onPressed, isNotNull);
+        await tester.tap(key('send'));
+        await tester.pumpAndSettle();
+        expect(engine.count('sendMessage'), 1);
+        expect(engine.cursors, [0, 42]);
+      } finally {
+        gate.complete();
+      }
+      await tester.pumpAndSettle();
+      expect(engine.count('sendMessage'), 1);
+    });
+
+    testWidgets('a failed reconnect leaves the next attempt to the user', (
+      tester,
+    ) async {
+      await press(tester);
+      engine.connection('WaitingForNetwork');
+      engine.connection('Ready');
+      await tester.pumpAndSettle();
+      expect(engine.cursors, [0, 42, 42]);
+      expect(find.text('Retry loading messages'), findsOneWidget);
+      expect(find.textContaining('offline detail'), findsNothing);
+      engine.restore();
+      await tester.pumpAndSettle();
+      expect(engine.cursors, [0, 42, 42]);
+      await tester.tap(key('load-older'));
+      await tester.pumpAndSettle();
+      expect(engine.cursors, [0, 42, 42, 42]);
+      expect(key('message-41'), findsOneWidget);
+      noWrite();
+    });
+
+    testWidgets('manual retry retires an interrupted attempt', (tester) async {
+      await press(tester);
+      engine.failure = null;
+      engine.connection('Ready');
+      await tester.pumpAndSettle();
+      expect(engine.cursors, [0, 42]);
+      await tester.tap(key('load-older'));
+      await tester.pumpAndSettle();
+      expect(key('message-41'), findsOneWidget);
+      engine.restore();
+      await tester.pumpAndSettle();
+      expect(engine.cursors, [0, 42, 42]);
+      noWrite();
+    });
+
+    for (final reason in [
+      'pause',
+      'covered',
+      'denied',
+      'flood',
+      'logout',
+      'cursor',
+      'stable',
+      'policy',
+    ]) {
+      testWidgets('no replay after $reason', (tester) async {
+        if (reason == 'denied') engine.errorCode = 403;
+        if (reason == 'flood') engine.errorCode = 429;
+        await press(tester, canary: reason != 'stable');
+        switch (reason) {
+          case 'pause':
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.inactive,
+            );
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.resumed,
+            );
+          case 'covered':
+            unawaited(
+              showDialog<void>(
+                context: tester.element(key('composer')),
+                builder: (_) => const AlertDialog(content: Text('Covered')),
+              ),
+            );
+            await tester.pumpAndSettle();
+          case 'logout':
+            client.retireSession();
+            client.refresh();
+          case 'cursor':
+            engine.failure = null;
+            await client.loadOlder(10);
+            await tester.pumpAndSettle();
+            expect(client.visibleMessage(10, 41), isNotNull);
+          case 'policy':
+            engine.foreground = false;
+        }
+        final before = [...engine.cursors];
+        engine.restore();
+        await tester.pumpAndSettle();
+        expect(engine.cursors, before);
+        noWrite();
+      });
+    }
+  });
 
   for (final failed in ['openChat', 'getChatHistory']) {
     testWidgets(

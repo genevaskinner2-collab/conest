@@ -1,7 +1,7 @@
 part of '../../messenger_controller.dart';
 
-/// Local trial handoff. No new field is added to the deployed wire offer.
-/// The selected mailbox receives only the signed descriptor and sealed bytes.
+/// The authenticated direct control carries this signature and descriptor.
+/// The personal mailbox receives only the sealed bytes.
 final class SignedRetainedEmail {
   const SignedRetainedEmail({
     required this.senderDeviceId,
@@ -30,7 +30,7 @@ final class SignedRetainedEmail {
 }
 
 /// The account owner independently checks the exact descriptor and the
-/// selected recipient. This trial port has no installed SMTP implementation.
+/// selected recipient. Personal mailbox copies require a prior request.
 typedef RetainedEmailOwner =
     ({AccountSmtp account, ProviderAccess access})? Function(
       SignedRetainedEmail offer,
@@ -126,6 +126,40 @@ extension RetainedEmailScheduler on MessengerController {
     if (paused == null || identical(paused, _verifying[this]?.state)) {
       _verifying[this] = null;
     }
+  }
+
+  Future<({SignedRetainedEmail offer, EncryptedAttachmentBlock block})?>
+  _prepareSignedMail(
+    _OutboundAttachmentState state,
+    String sender,
+    String object,
+    int expiresAtMs,
+    bool Function() permitted,
+  ) async {
+    final prepared = await _prepareRetainedBlock(state);
+    if (prepared == null || !permitted()) return null;
+    final descriptor = ProviderDescriptor(
+      providerId: 'email',
+      transferId: state.descriptor.id,
+      objectId: object,
+      recipientId: state.peerDeviceId,
+      length: prepared.block.ciphertext.length,
+      digest: prepared.digest,
+      expiresAtMs: expiresAtMs,
+    );
+    final signature = await _crypto.signInstallationBytes(
+      SignedRetainedEmail._bytes(sender, state.messageId, descriptor),
+    );
+    if (!permitted()) return null;
+    return (
+      block: prepared.block,
+      offer: SignedRetainedEmail(
+        senderDeviceId: sender,
+        messageId: state.messageId,
+        descriptor: descriptor,
+        signatureBase64: signature,
+      ),
+    );
   }
 
   /// Explicit trial only. Null means no send was started. Once admitted,
@@ -233,28 +267,15 @@ extension RetainedEmailScheduler on MessengerController {
           state.servesOwnDevice) {
         return MailSubmission.skipped;
       }
-      final prepared = await _prepareRetainedBlock(state);
+      final prepared = await _prepareSignedMail(
+        state,
+        me.deviceId,
+        _randomId('piece'),
+        expiresAtMs,
+        permitted,
+      );
       if (prepared == null || !permitted()) return MailSubmission.skipped;
-      final (:block, :digest) = prepared;
-      final descriptor = ProviderDescriptor(
-        providerId: 'email',
-        transferId: file.id,
-        objectId: _randomId('piece'),
-        recipientId: recipient,
-        length: block.ciphertext.length,
-        digest: digest,
-        expiresAtMs: expiresAtMs,
-      );
-      final signature = await _crypto.signInstallationBytes(
-        SignedRetainedEmail._bytes(me.deviceId, attempt.messageId, descriptor),
-      );
-      if (!permitted()) return MailSubmission.skipped;
-      final offer = SignedRetainedEmail(
-        senderDeviceId: me.deviceId,
-        messageId: attempt.messageId,
-        descriptor: descriptor,
-        signatureBase64: signature,
-      );
+      final (:block, :offer) = prepared;
       final selected = owner(offer);
       if (selected == null ||
           !identical(channel, selected.account.incarnation) ||
@@ -265,7 +286,7 @@ extension RetainedEmailScheduler on MessengerController {
       attempt._submitting = true;
       return _submitRetainedEmail(
         messageId: attempt.messageId,
-        descriptor: descriptor,
+        descriptor: offer.descriptor,
         account: _PacedTrialSmtp(selected.account, turn),
         access: selected.access,
         prepared: block,
@@ -313,6 +334,7 @@ extension RetainedEmailScheduler on MessengerController {
     required SignedRetainedEmail offer,
     required ObjectImap account,
     required ProviderAccess access,
+    void Function()? release,
   }) async {
     final descriptor = offer.descriptor;
     if (!_vaultStore.enableProviderReservationTrial ||
@@ -382,6 +404,7 @@ extension RetainedEmailScheduler on MessengerController {
         descriptor: descriptor,
         source: source,
         access: access,
+        release: release,
       );
     } catch (_) {
       return null;

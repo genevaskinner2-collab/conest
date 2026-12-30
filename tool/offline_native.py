@@ -44,6 +44,7 @@ BACKENDS = {
     'test/conversation_attachment_offer_test.dart': 'CONEST_CONVERSATION_OFFER_NATIVE',
     'test/automatic_downloads_test.dart': 'CONEST_CONVERSATION_DOWNLOAD_NATIVE',
     'test/conversation_album_test.dart': 'CONEST_CONVERSATION_ALBUM_NATIVE',
+    'test/conversation_attachment_cancel_test.dart': 'CONEST_CONVERSATION_ATTACHMENT_CANCEL_NATIVE',
     'test/conversation_transfer_test.dart': 'CONEST_CONVERSATION_TRANSFERS_NATIVE',
     'test/conversation_notice_window_test.dart': 'CONEST_NOTIFICATION_WINDOW_NATIVE',
     'test/contact_core_test.dart': 'CONEST_CONTACT_NATIVE',

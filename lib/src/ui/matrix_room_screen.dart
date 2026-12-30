@@ -1067,17 +1067,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         canForwardToConest: forwardTextToConest != null,
       );
 
-  Future<bool> _confirmMetadata(
+  Future<bool> _attachmentPrompt(
     Object generation,
-    String name,
-    bool partial,
+    WidgetBuilder builder,
   ) async {
     if (!_canAct(generation) || _roomDialog != null) return false;
-    final dialog = DialogRoute<bool>(
-      context: context,
-      builder: (_) =>
-          FileMetadataConsentDialog(fileName: name, partial: partial),
-    );
+    final dialog = DialogRoute<bool>(context: context, builder: builder);
     // Keep sends locked, but do not animate an upload behind a prompt
     // that may remain open indefinitely.
     setState(() => _roomDialog = dialog);
@@ -1143,15 +1138,80 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         );
         return;
       }
+      String? caption;
+      if (client.supportsAttachmentCaptions) {
+        // A draft belongs to the room composer. Only text explicitly entered
+        // in this review is included with the selected attachment.
+        var text = '';
+        final destination = client.room(roomId)?.name ?? roomId;
+        void decide(BuildContext context, bool accepted) {
+          // A second tap must not answer the metadata prompt behind this one.
+          if (context.mounted &&
+              _roomDialog?.isCurrent == true &&
+              identical(ModalRoute.of(context), _roomDialog)) {
+            Navigator.pop(context, accepted);
+          }
+        }
+
+        final accepted = await _attachmentPrompt(
+          generation,
+          (context) => AlertDialog(
+            scrollable: true,
+            title: Text(labels.uiSendViaMatrix062A08),
+            content: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(destination),
+                if (reply != null)
+                  Text(
+                    '↳ ${_preview(reply)}',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                const SizedBox(height: 8),
+                Text(file.name),
+                const SizedBox(height: 12),
+                TextField(
+                  key: const ValueKey('matrix-attachment-caption'),
+                  decoration: InputDecoration(
+                    labelText: labels.uiCaption3428D9,
+                  ),
+                  minLines: 1,
+                  maxLines: 5,
+                  onChanged: (value) => text = value,
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => decide(context, false),
+                child: Text(labels.actionCancel),
+              ),
+              FilledButton(
+                key: const ValueKey('matrix-attachment-send'),
+                onPressed: () => decide(context, true),
+                child: Text(labels.uiSendViaMatrix638038),
+              ),
+            ],
+          ),
+        );
+        if (!accepted || !current()) return;
+        if (text.trim().isNotEmpty) caption = text;
+      }
       final sent = await client.sendFile(
         roomId,
         path: path,
         name: file.name,
         mimeType: _mimeFor(file.name),
+        caption: caption,
         replyTo: thread == null ? reply : null,
         thread: thread,
         visible: current,
-        confirm: (partial) => _confirmMetadata(generation, file.name, partial),
+        confirm: (partial) => _attachmentPrompt(
+          generation,
+          (_) =>
+              FileMetadataConsentDialog(fileName: file.name, partial: partial),
+        ),
       );
       // The upload does not include composer text. Leave any unsent text
       // attached to the same reply, including typing during the upload.
@@ -2229,13 +2289,26 @@ String _shortName(String userId) {
       : userId;
 }
 
+// A Matrix media body is a caption only when a distinct filename is set.
+// Old senders often set body alone or repeat the filename in both fields.
+bool _hasCaption(MatrixTimelineItem item) =>
+    item.fileName?.isNotEmpty == true &&
+    item.fileName != item.body &&
+    item.body.isNotEmpty;
+
+String _mediaLabel(MatrixTimelineItem item) => _hasCaption(item)
+    ? '${item.body} · ${item.fileName}'
+    : item.fileName?.isNotEmpty == true
+    ? item.fileName!
+    : item.body;
+
 String _preview(MatrixTimelineItem item) => switch (item.kind) {
   MatrixItemKind.redacted => 'Message deleted',
   MatrixItemKind.undecryptable => 'Unable to decrypt',
-  MatrixItemKind.image => '📷 ${item.body}',
+  MatrixItemKind.image => '📷 ${_mediaLabel(item)}',
   MatrixItemKind.file ||
   MatrixItemKind.audio ||
-  MatrixItemKind.video => '📎 ${item.fileName ?? item.body}',
+  MatrixItemKind.video => '📎 ${_mediaLabel(item)}',
   _ => item.body,
 };
 
@@ -2600,6 +2673,20 @@ class _MatrixBubble extends StatelessWidget {
               ),
             ),
           _content(context, foreground, meta),
+          if (item.media != null &&
+              _hasCaption(item) &&
+              (item.kind == MatrixItemKind.image ||
+                  item.kind == MatrixItemKind.file ||
+                  item.kind == MatrixItemKind.audio ||
+                  item.kind == MatrixItemKind.video))
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: LinkedText(
+                item.body,
+                openUrl: PlatformBridge.openUrl,
+                style: TextStyle(color: foreground),
+              ),
+            ),
           if (onThread != null)
             TextButton.icon(
               key: ValueKey('matrix-thread-${item.eventId}'),

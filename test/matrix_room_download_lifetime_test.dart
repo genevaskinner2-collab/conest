@@ -85,7 +85,8 @@ Future<_Client> _show(
         ..._file,
         'content': {
           'msgtype': 'm.image',
-          'body': 'photo.png',
+          'body': 'Sunset at the coast',
+          'filename': 'photo.png',
           'url': 'mxc://test/image',
         },
       },
@@ -112,6 +113,7 @@ void main() {
   ) async {
     final client = await _show(tester, image: true);
     expect(client.lookups, hasLength(1));
+    expect(find.text('Sunset at the coast'), findsOneWidget);
     final provider = tester.widget<Image>(find.byType(Image)).image;
     client.incoming();
     await tester.pump();
@@ -122,6 +124,7 @@ void main() {
     client.lookups.single.completeError(StateError('thumbnail unavailable'));
     await tester.pumpAndSettle();
     expect(find.textContaining('Image unavailable'), findsOneWidget);
+    expect(find.text('Sunset at the coast'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

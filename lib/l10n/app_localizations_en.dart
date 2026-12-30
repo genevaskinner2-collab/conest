@@ -7565,6 +7565,31 @@ class AppLocalizationsEn extends AppLocalizations {
       'The XMPP copy could not be confirmed. The regular transfer is still available.';
 
   @override
+  String get mailCopyRequest => 'Request email copy';
+
+  @override
+  String get mailCopySend => 'Send email copy';
+
+  @override
+  String get mailCopyDownload => 'Download email copy';
+
+  @override
+  String get mailCopyRequestInfo =>
+      'Ask the sender to email an encrypted copy to your personal mailbox. If they agree, you can choose to download it here. The request expires after 15 minutes.';
+
+  @override
+  String get mailCopySendInfo =>
+      'Send one encrypted copy to the requested mailbox. Both email services can see the addresses and may keep the message. Conest won’t automatically retry or delete it.';
+
+  @override
+  String get mailCopyDownloadInfo =>
+      'Read the requested encrypted copy from your inbox and save the file. The email will stay in your inbox.';
+
+  @override
+  String get mailCopyUnavailable =>
+      'This email request is no longer available. You can still use the ordinary transfer.';
+
+  @override
   String get devicesSyncHistoryAccounting =>
       'Automatic history sync is waiting for a verified data allowance. You can use an unmetered network.';
 

@@ -38,14 +38,7 @@ void _disposeAfterTrialSaves(MessengerController controller) {
   });
 }
 
-/// Two real controllers and a file-backed sender vault. Only the server
-/// sockets and the XMPP service's private HTTPS storage are faked.
-class _XmppCopyPair {
-  final network = FakeXmppServer()
-    ..addAccount('sender', 'synthetic')
-    ..addAccount('receiver', 'synthetic')
-    ..addAccount('other', 'synthetic');
-  final http = FakeXmppUpload();
+abstract class _CopyPair {
   final relay = _FakeRelayClient();
   late MessengerController sender;
   late MessengerController receiver;
@@ -55,11 +48,66 @@ class _XmppCopyPair {
   int requests = 0;
   Duration elapsed = Duration.zero;
   DateTime get now => DateTime.now().toUtc().add(elapsed);
+  String get deliveryDiagnostics => '';
 
   ChatMessage get row => sender
       .messagesFor(receiver.identity!.deviceId)
       .singleWhere((message) => message.attachment?.id == id);
 
+  Future<void> waitForDelivery() async {
+    const deadline = Duration(seconds: 5);
+    final elapsed = Stopwatch()..start();
+    // The fake mailbox has no long poll. Drain on arrival, allowing the
+    // verification checkpoint and receipt to finish between batches.
+    var pending = true;
+    var changed = Completer<void>();
+    void wake() {
+      if (!changed.isCompleted) changed.complete();
+    }
+
+    relay.onEnqueued = () {
+      pending = true;
+      wake();
+    };
+    sender.addListener(wake);
+    try {
+      do {
+        if (pending) {
+          pending = false;
+          await Future.wait([sender.pollNow(), receiver.pollNow()]);
+        }
+        if (row.state == DeliveryState.delivered ||
+            row.state == DeliveryState.read) {
+          expect(receiver.attachmentBytesFor(id), bytes);
+          return;
+        }
+        final remaining = deadline - elapsed.elapsed;
+        if (remaining <= Duration.zero) break;
+        await changed.future.timeout(remaining, onTimeout: () {});
+        changed = Completer<void>();
+      } while (elapsed.elapsed < deadline);
+    } finally {
+      sender.removeListener(wake);
+      relay.onEnqueued = null;
+    }
+    fail(
+      'No verified file completion. Sender ${row.state}, '
+      'receiver local ${receiver.attachmentAvailableLocally(id)}, '
+      'peer requests $requests, '
+      'stored ${relay.storedEnvelopes.map((e) => e.kind).toSet()}'
+      '$deliveryDiagnostics',
+    );
+  }
+}
+
+/// Two real controllers and a file-backed sender vault. Only the server
+/// sockets and the XMPP service's private HTTPS storage are faked.
+class _XmppCopyPair extends _CopyPair {
+  final network = FakeXmppServer()
+    ..addAccount('sender', 'synthetic')
+    ..addAccount('receiver', 'synthetic')
+    ..addAccount('other', 'synthetic');
+  final http = FakeXmppUpload();
   Future<void> start({
     int size = 71023,
     int? limit = 131088,
@@ -174,49 +222,140 @@ class _XmppCopyPair {
   }
 
   Future<bool> download() => http.run(receiver.reviewXmppCopy(id)!.confirm);
+}
 
-  Future<void> waitForDelivery() async {
-    const deadline = Duration(seconds: 5);
-    final elapsed = Stopwatch()..start();
-    // The fake mailbox has no long poll. Drain on arrival, allowing the
-    // verification checkpoint and receipt to finish between batches.
-    var pending = true;
-    var changed = Completer<void>();
-    void wake() {
-      if (!changed.isCompleted) changed.complete();
-    }
+class _PersonalMailPair extends _CopyPair {
+  static const from = 'sender@personal.test';
+  static const to = 'receiver@personal.test';
+  late FakeMailServer server;
+  List<FakeMail> get copies =>
+      server.mailboxes[to]!.where((mail) => mail.isPersonalCopy).toList();
 
-    relay.onEnqueued = () {
-      pending = true;
-      wake();
-    };
-    sender.addListener(wake);
-    try {
-      do {
-        if (pending) {
-          pending = false;
-          await Future.wait([sender.pollNow(), receiver.pollNow()]);
-        }
-        if (row.state == DeliveryState.delivered ||
-            row.state == DeliveryState.read) {
-          expect(receiver.attachmentBytesFor(id), bytes);
-          return;
-        }
-        final remaining = deadline - elapsed.elapsed;
-        if (remaining <= Duration.zero) break;
-        await changed.future.timeout(remaining, onTimeout: () {});
-        changed = Completer<void>();
-      } while (elapsed.elapsed < deadline);
-    } finally {
-      sender.removeListener(wake);
-      relay.onEnqueued = null;
-    }
-    fail(
-      'No verified file completion. Sender ${row.state}, '
-      'receiver local ${receiver.attachmentAvailableLocally(id)}, '
-      'peer requests $requests, '
-      'stored ${relay.storedEnvelopes.map((e) => e.kind).toSet()}',
+  @override
+  String get deliveryDiagnostics =>
+      ', mailbox ${receiver.emailChannel?.state}, '
+      'read-only selections ${server.readOnlySelections}, '
+      'searches ${server.objectSearches}, headers ${server.headersPeeked}, '
+      'objects ${copies.map((mail) => mail.uid).toList()}, '
+      'bodies ${server.fetched}';
+
+  Future<void> start({
+    int size = 71023,
+    bool senderEnabled = true,
+    bool receiverEnabled = true,
+    String? chatmail,
+    EnergyPolicy? senderEnergy,
+    EnergyPolicy? receiverEnergy,
+  }) async {
+    final old = MessengerController.blobLeaveDelay;
+    MessengerController.blobLeaveDelay = const Duration(minutes: 2);
+    addTearDown(() => MessengerController.blobLeaveDelay = old);
+    server = await FakeMailServer.start(
+      requireEncryption: false,
+      preprovisionedOnly: true,
     );
+    server.passwords.addAll({from: 'synthetic', to: 'synthetic'});
+    addTearDown(server.close);
+    vault = await _retainedTrialVault('conest-mail-copy-', senderEnabled);
+    Future<MessengerController> open(String name, VaultStore store) async {
+      final controller = await _createController(
+        relayClient: relay,
+        vaultStore: store,
+        displayName: name,
+        nowProvider: () => now,
+        lanAddresses: const [],
+        mailConnector: server.connect,
+        energyPolicy:
+            (identical(store, vault) ? senderEnergy : receiverEnergy) ??
+            EnergyPolicy.fixed(EnergyMode.unconstrained),
+      );
+      _disposeAfterTrialSaves(controller);
+      return controller;
+    }
+
+    Future<void> connect(MessengerController controller, String mail) async {
+      await controller.enableOwnEmailCarrier(
+        mail: mail,
+        password: 'synthetic',
+        imapHost: 'personal.test',
+        smtpHost: 'personal.test',
+        chatmail: chatmail == mail,
+      );
+      await _waitForIroh(
+        () => controller.emailChannel?.state == EmailCarrierState.connected,
+      );
+      await controller.flushPendingChanges();
+    }
+
+    sender = await open('Sender', vault);
+    receiver = await open('Receiver', _TrialVault(receiverEnabled));
+    await _pairControllers(sender, receiver);
+    // Keep approval on the original relay. Only the authenticated contacts
+    // may learn the two mailbox addresses used by the optional transfer.
+    await Future.wait([connect(sender, from), connect(receiver, to)]);
+    await receiver.updateGlobalConnectivity(
+      receiver.identity!.connectivity.copyWith(
+        autoDownloadPreset: AutoDownloadPreset.custom,
+      ),
+    );
+    await _waitForIroh(() {
+      unawaited(sender.pollNow());
+      unawaited(receiver.pollNow());
+      return [sender, receiver].every(
+        (controller) =>
+            controller.contacts.single.carrierAddress(
+              TransportKind.deltaChat,
+            ) !=
+            null,
+      );
+    }, reason: 'Paired mailboxes were not advertised');
+    relay.shouldFailStore = (_, _, _, _, envelope) {
+      if (envelope.kind == 'attachment_chunk_request') {
+        requests++;
+        return true;
+      }
+      return envelope.kind == 'attachment_chunk';
+    };
+    bytes = Uint8List(size)..last = 29;
+    await sender.sendAttachment(
+      contact: sender.contacts.single,
+      bytes: bytes,
+      fileName: 'private-report.bin',
+    );
+    id = sender
+        .messagesFor(receiver.identity!.deviceId)
+        .singleWhere((message) => message.hasAttachment)
+        .attachment!
+        .id;
+    await _waitForIroh(() {
+      unawaited(receiver.pollNow());
+      return receiver.attachmentAwaitingAcceptance(id) &&
+          (row.state == DeliveryState.relayed ||
+              row.state == DeliveryState.local);
+    }, reason: 'No ordinary direct mail-copy offer');
+  }
+
+  Future<void> request() async {
+    expect(receiver.emailCopyAction(id), RetainedEmailAction.request);
+    final review = receiver.reviewEmailCopy(id)!;
+    expect(review.account, to);
+    expect(review.otherMailbox, from);
+    expect(await review.confirm(), isTrue);
+    await _waitForIroh(() {
+      unawaited(sender.pollNow());
+      return sender.emailCopyAction(id) == RetainedEmailAction.send;
+    }, reason: 'No authenticated email copy request');
+  }
+
+  Future<void> send() async {
+    final review = sender.reviewEmailCopy(id)!;
+    expect(review.account, from);
+    expect(review.otherMailbox, to);
+    expect(await review.confirm(), isTrue);
+    await _waitForIroh(() {
+      unawaited(receiver.pollNow());
+      return receiver.emailCopyAction(id) == RetainedEmailAction.download;
+    }, reason: 'No signed email copy notice');
   }
 }
 
@@ -679,6 +818,63 @@ class _InterruptedRelay extends _FakeRelayClient {
   }
 }
 
+class _CopyDialogs {
+  final WidgetTester tester;
+  final updates = _createUpdateService();
+  final theme = app.ConestThemeController.memory();
+  _CopyDialogs(this.tester) {
+    addTearDown(updates.dispose);
+    addTearDown(theme.dispose);
+  }
+
+  Future<void> open(MessengerController controller, String action) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        key: ValueKey(controller),
+        home: ListenableBuilder(
+          listenable: controller,
+          builder: (context, _) => app.HomeScreen(
+            controller: controller,
+            updateService: updates,
+            buildInfo: _createBuildInfo(),
+            themeController: theme,
+            palette: app.ConestPalette(),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.menu).first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    final transfers = find.descendant(
+      of: find.byType(Drawer),
+      matching: find.text('Transfers'),
+    );
+    await tester.ensureVisible(transfers);
+    await tester.tap(transfers);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    final button = find.text(action);
+    expect(button, findsOneWidget);
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, action), findsOneWidget);
+  }
+
+  Future<void> dismiss() async {
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.byType(AlertDialog), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 200));
+  }
+}
+
 void registerProviderControllerCases() {
   const block = 128 * 1024;
 
@@ -1025,52 +1221,399 @@ void registerProviderControllerCases() {
     });
   }
 
+  group('M53 personal mailbox', () {
+    testWidgets('Transfers shows both mailboxes before each choice', (
+      tester,
+    ) async {
+      final pair = _PersonalMailPair();
+      await tester.runAsync(pair.start);
+      final dialogs = _CopyDialogs(tester);
+      Future<void> open(
+        MessengerController controller,
+        String action,
+        String info,
+      ) async {
+        await dialogs.open(controller, action);
+        final dialog = find.byType(AlertDialog);
+        for (final text in [
+          '${_PersonalMailPair.from} → ${_PersonalMailPair.to}',
+          'private-report.bin',
+          info,
+        ]) {
+          expect(
+            find.descendant(of: dialog, matching: find.textContaining(text)),
+            findsOneWidget,
+          );
+        }
+        expect(pair.server.readOnlySelections, 0);
+      }
+
+      await open(pair.receiver, 'Request email copy', '15 minutes');
+      await dialogs.dismiss();
+      expect(pair.sender.emailCopyAction(pair.id), isNull);
+      await tester.runAsync(pair.request);
+      await open(pair.sender, 'Send email copy', 'may keep the message');
+      await dialogs.dismiss();
+      expect(pair.copies, isEmpty);
+      await tester.runAsync(pair.send);
+      await open(pair.receiver, 'Download email copy', 'stay in your inbox');
+      await tester.runAsync(pair.receiver.disableEmailCarrier);
+      await tester.pump();
+      expect(find.textContaining('no longer available'), findsOneWidget);
+      final button = tester.widget<FilledButton>(
+        find.widgetWithText(FilledButton, 'Download email copy'),
+      );
+      expect(button.onPressed, isNull);
+      await dialogs.dismiss();
+      expect(pair.server.readOnlySelections, 0);
+      expect(pair.copies.single.deleted, isFalse);
+      expect(pair.receiver.attachmentAwaitingAcceptance(pair.id), isTrue);
+    });
+
+    test('a receiver request and two approvals precede delivery', () async {
+      final pair = _PersonalMailPair();
+      await pair.start(size: 128 * 1024);
+      final sender = pair.sender;
+      final receiver = pair.receiver;
+      final id = pair.id;
+      expect(sender.emailCopyAction(id), isNull);
+      final first = receiver.reviewEmailCopy(id)!;
+      first.cancel();
+      expect(await first.confirm(), isFalse);
+      expect(pair.copies, isEmpty);
+      await pair.request();
+      expect(pair.copies, isEmpty);
+      final review = sender.reviewEmailCopy(id)!;
+      review.cancel();
+      expect(await review.confirm(), isFalse);
+      expect(pair.copies, isEmpty);
+      await pair.send();
+      final copy = pair.copies.single;
+      final raw = latin1.decode(copy.raw);
+      for (final blocked in [
+        'private-report.bin',
+        id,
+        pair.row.id,
+        pair.row.attachment!.encryptionKeyBase64,
+        pair.row.attachment!.fileHashBase64,
+      ]) {
+        expect(raw, isNot(contains(blocked)));
+      }
+      final notices = pair.relay.storedEnvelopes.where(
+        (e) => e.kind == 'attachment_blobs',
+      );
+      expect(notices, hasLength(2));
+      for (final envelope in notices) {
+        expect(envelope.ciphertextBase64, isNotEmpty);
+        expect(envelope.payloadBase64, isNull);
+        expect(jsonEncode(envelope), isNot(contains('personal.test')));
+      }
+      expect(pair.row.state.awaitsRecipientAck, isTrue);
+      final download = receiver.reviewEmailCopy(id)!;
+      expect(download.action, RetainedEmailAction.download);
+      download.cancel();
+      expect(await download.confirm(), isFalse);
+      expect(pair.server.readOnlySelections, 0);
+      expect(pair.server.fetched, isNot(contains(copy.uid)));
+      expect(receiver.attachmentAwaitingAcceptance(id), isTrue);
+      expect(await receiver.reviewEmailCopy(id)!.confirm(), isTrue);
+      await pair.waitForDelivery();
+      expect(pair.requests, 0);
+      expect(pair.server.readOnlySelections, 1);
+      expect(pair.server.objectSearches, 1);
+      expect(pair.server.headersPeeked, [copy.uid]);
+      expect(pair.server.fetched.where((uid) => uid == copy.uid), [copy.uid]);
+      expect(pair.copies.single, same(copy));
+      expect(copy.deleted, isFalse);
+      expect(sender.emailCopyAction(id), isNull);
+      expect(receiver.emailCopyAction(id), isNull);
+    });
+
+    test(
+      'a lost SMTP reply cannot trigger a second send after restart',
+      () async {
+        final pair = _PersonalMailPair();
+        await pair.start();
+        await pair.request();
+        final sender = pair.sender;
+        final receiver = pair.receiver;
+        final id = pair.id;
+        pair.server.loseNextCopyReply = true;
+        expect(await sender.reviewEmailCopy(id)!.confirm(), isFalse);
+        expect(pair.server.loseNextCopyReply, isFalse);
+        final copy = pair.copies.single;
+        expect(pair.row.state.awaitsRecipientAck, isTrue);
+        expect(sender.emailCopyAction(id), isNull);
+        expect(receiver.emailCopyAction(id), isNull);
+        await sender.flushPendingChanges();
+        await sender.initialize(requireUnlock: true);
+        await sender.resumeAttachment(id);
+        await _waitForIroh(
+          () => sender.emailChannel?.state == EmailCarrierState.connected,
+        );
+        expect(sender.emailCopyAction(id), isNull);
+        // Reconstructing the receiver's request and the sender's active
+        // transfer must not grant a second handoff against an uncertain claim.
+        receiver.onConnectivityChanged(interfaceLabel: 'none');
+        receiver.onConnectivityChanged(interfaceLabel: 'wifi');
+        await _waitForIroh(
+          () => receiver.emailChannel?.state == EmailCarrierState.connected,
+        );
+        await pair.request();
+        expect(await sender.reviewEmailCopy(id)!.confirm(), isFalse);
+        expect(pair.copies.single, same(copy));
+        expect(copy.deleted, isFalse);
+        expect(pair.row.state.awaitsRecipientAck, isTrue);
+        expect(pair.server.readOnlySelections, 0);
+        expect(receiver.attachmentAwaitingAcceptance(id), isTrue);
+      },
+    );
+
+    for (final reason in [
+      'disabled sender',
+      'disabled receiver',
+      'chatmail sender',
+      'chatmail receiver',
+      'metered receiver',
+      'two blocks',
+    ]) {
+      test('ordinary file delivery survives $reason', () async {
+        final pair = _PersonalMailPair();
+        await pair.start(
+          senderEnabled: reason != 'disabled sender',
+          receiverEnabled: reason != 'disabled receiver',
+          chatmail: switch (reason) {
+            'chatmail sender' => _PersonalMailPair.from,
+            'chatmail receiver' => _PersonalMailPair.to,
+            _ => null,
+          },
+          size: reason == 'two blocks' ? 131073 : 1701,
+        );
+        if (reason == 'metered receiver') {
+          pair.receiver.onConnectivityChanged(interfaceLabel: 'wifi,metered');
+        }
+        if (reason == 'disabled sender' || reason == 'chatmail sender') {
+          expect(
+            await pair.receiver.reviewEmailCopy(pair.id)!.confirm(),
+            isTrue,
+          );
+          await pair.sender.pollNow();
+        }
+        expect(pair.receiver.emailCopyAction(pair.id), isNull);
+        expect(pair.sender.emailCopyAction(pair.id), isNull);
+        pair.relay.shouldFailStore = null;
+        await pair.receiver.acceptIncomingAttachment(pair.id);
+        await pair.waitForDelivery();
+        expect(pair.copies, isEmpty);
+        expect(pair.server.readOnlySelections, 0);
+      });
+    }
+
+    for (final change in [
+      'expiry',
+      'network',
+      'pause',
+      'permission',
+      'power',
+    ]) {
+      test('a stale sender review cannot survive $change', () async {
+        final pair = _PersonalMailPair();
+        const plugged = PowerState(charging: true, hasBattery: true);
+        final power = _MutablePower(plugged);
+        final energy = EnergyPolicy(source: power, isPhone: false);
+        await energy.refresh(force: true);
+        await pair.start(senderEnergy: energy);
+        await pair.request();
+        final sender = pair.sender;
+        final review = sender.reviewEmailCopy(pair.id)!;
+        switch (change) {
+          case 'expiry':
+            pair.elapsed += const Duration(minutes: 16);
+          case 'network':
+            sender.onConnectivityChanged(interfaceLabel: 'none');
+            sender.onConnectivityChanged(interfaceLabel: 'wifi');
+          case 'pause':
+            await sender.pauseAttachment(pair.id);
+            await sender.resumeAttachment(pair.id);
+          case 'permission':
+            final before = sender.identity!.connectivity;
+            await sender.updateGlobalConnectivity(
+              before.copyWith(onlineEnabled: false),
+            );
+            await sender.updateGlobalConnectivity(before);
+          case 'power':
+            power.state = const PowerState(
+              charging: true,
+              hasBattery: true,
+              batterySaver: true,
+            );
+            await energy.refresh(force: true);
+            power.state = plugged;
+            await energy.refresh(force: true);
+        }
+        expect(review.available, isFalse);
+        expect(await review.confirm(), isFalse);
+        review.cancel();
+        expect(pair.copies, isEmpty);
+        expect(pair.server.readOnlySelections, 0);
+      });
+    }
+
+    test('an alias refresh keeps the same approved mailbox', () async {
+      final pair = _PersonalMailPair();
+      await pair.start();
+      await pair.request();
+      await pair.send();
+      final receiver = pair.receiver;
+      final original = receiver.contacts.single;
+      pair.server.beforeHeaderFetch = (_) => receiver.updateContactProfile(
+        deviceId: original.deviceId,
+        alias: 'A new label',
+        bio: '',
+      );
+      expect(await receiver.reviewEmailCopy(pair.id)!.confirm(), isTrue);
+      await pair.waitForDelivery();
+      expect(receiver.contacts.single.alias, 'A new label');
+      expect(receiver.contacts.single, isNot(same(original)));
+      expect(pair.requests, 0);
+      expect(pair.server.readOnlySelections, 1);
+      expect(pair.copies.single.deleted, isFalse);
+    });
+
+    test('a signing key change before the body revokes the read', () async {
+      final pair = _PersonalMailPair();
+      await pair.start();
+      await pair.request();
+      await pair.send();
+      final receiver = pair.receiver;
+      final original = receiver.contacts.single;
+      final copy = pair.copies.single;
+      final changed = Completer<void>();
+      pair.server.beforeHeaderFetch = (_) async {
+        await receiver.setContactSigningKeyForTesting(
+          original.deviceId,
+          receiver.identity!.signingPublicKeyBase64!,
+        );
+        changed.complete();
+      };
+      expect(await receiver.reviewEmailCopy(pair.id)!.confirm(), isTrue);
+      await changed.future.timeout(const Duration(seconds: 5));
+      await _waitForIroh(() => pair.requests > 0);
+      expect(pair.server.readOnlySelections, 1);
+      expect(pair.server.fetched, isNot(contains(copy.uid)));
+      expect(receiver.attachmentAvailableLocally(pair.id), isFalse);
+      expect(pair.row.state.awaitsRecipientAck, isTrue);
+      expect(copy.deleted, isFalse);
+    });
+
+    test('a signed notice cannot satisfy a later receiver request', () async {
+      final pair = _PersonalMailPair();
+      await pair.start();
+      await pair.request();
+      final receiver = pair.receiver;
+      final sender = pair.sender;
+      final id = pair.id;
+      final queued = Completer<void>();
+      final deliver = Completer<void>();
+      pair.relay.storeGateFor = (envelope) {
+        if (envelope.kind != 'attachment_blobs' ||
+            envelope.senderDeviceId != sender.identity!.deviceId) {
+          return null;
+        }
+        if (!queued.isCompleted) queued.complete();
+        return deliver.future;
+      };
+      final sending = sender.reviewEmailCopy(id)!.confirm();
+      try {
+        await queued.future.timeout(const Duration(seconds: 5));
+        expect(pair.copies, hasLength(1));
+        receiver.onConnectivityChanged(interfaceLabel: 'none');
+        receiver.onConnectivityChanged(interfaceLabel: 'wifi');
+        await _waitForIroh(
+          () => receiver.emailCopyAction(id) == RetainedEmailAction.request,
+        );
+        expect(await receiver.reviewEmailCopy(id)!.confirm(), isTrue);
+      } finally {
+        deliver.complete();
+      }
+      expect(await sending, isTrue);
+      await receiver.pollNow();
+      expect(receiver.emailCopyAction(id), isNull);
+      expect(receiver.attachmentAwaitingAcceptance(id), isTrue);
+      expect(pair.server.readOnlySelections, 0);
+      expect(pair.copies.single.deleted, isFalse);
+    });
+
+    test(
+      'pause retires a blocked inbox read and resumes via the peer',
+      () async {
+        final pair = _PersonalMailPair();
+        await pair.start();
+        await pair.request();
+        await pair.send();
+        final receiver = pair.receiver;
+        final id = pair.id;
+        final copy = pair.copies.single;
+        final reading = Completer<void>();
+        final reply = Completer<void>();
+        pair.server.beforeBodyFetch = (message) async {
+          if (identical(message, copy)) {
+            if (!reading.isCompleted) reading.complete();
+            await reply.future;
+          }
+        };
+        try {
+          expect(await receiver.reviewEmailCopy(id)!.confirm(), isTrue);
+          await reading.future.timeout(const Duration(seconds: 5));
+          await receiver.pauseAttachment(id);
+        } finally {
+          reply.complete();
+        }
+        expect(receiver.attachmentAvailableLocally(id), isFalse);
+        expect(pair.row.state.awaitsRecipientAck, isTrue);
+        pair.relay.shouldFailStore = (_, _, _, _, envelope) {
+          if (envelope.kind == 'attachment_chunk_request') pair.requests++;
+          return false;
+        };
+        await receiver.resumeAttachment(id);
+        await pair.waitForDelivery();
+        expect(pair.requests, greaterThan(0));
+        expect(pair.server.readOnlySelections, 1);
+        expect(pair.server.fetched.where((uid) => uid == copy.uid), [copy.uid]);
+        expect(copy.deleted, isFalse);
+      },
+    );
+
+    test('a damaged stored block falls back to the original peer', () async {
+      final pair = _PersonalMailPair();
+      await pair.start();
+      await pair.request();
+      await pair.send();
+      final copy = pair.copies.single;
+      final offset = latin1.decode(copy.raw).indexOf('\r\n\r\n') + 4;
+      copy.raw[offset] = copy.raw[offset] == 65 ? 66 : 65;
+      pair.relay.shouldFailStore = (_, _, _, _, envelope) {
+        if (envelope.kind == 'attachment_chunk_request') pair.requests++;
+        return false;
+      };
+      expect(await pair.receiver.reviewEmailCopy(pair.id)!.confirm(), isTrue);
+      await pair.waitForDelivery();
+      expect(pair.requests, greaterThan(0));
+      expect(pair.server.readOnlySelections, 1);
+      expect(copy.deleted, isFalse);
+      expect(pair.copies.single, same(copy));
+    });
+  });
+
   group('M53 XMPP retained copy', () {
     testWidgets('Transfers asks before disclosure and retires a stale choice', (
       tester,
     ) async {
       final pair = _XmppCopyPair();
       await tester.runAsync(pair.start);
-      final updates = _createUpdateService();
-      final theme = app.ConestThemeController.memory();
-      addTearDown(updates.dispose);
-      addTearDown(theme.dispose);
-
+      final dialogs = _CopyDialogs(tester);
       Future<void> open(MessengerController controller, String action) async {
-        await tester.pumpWidget(
-          MaterialApp(
-            key: ValueKey(controller),
-            home: ListenableBuilder(
-              listenable: controller,
-              builder: (context, _) => app.HomeScreen(
-                controller: controller,
-                updateService: updates,
-                buildInfo: _createBuildInfo(),
-                themeController: theme,
-                palette: app.ConestPalette(),
-              ),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.tap(find.byIcon(Icons.menu).first);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 500));
-        final transfers = find.descendant(
-          of: find.byType(Drawer),
-          matching: find.text('Transfers'),
-        );
-        await tester.ensureVisible(transfers);
-        await tester.tap(transfers);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 500));
-        final button = find.text(action);
-        expect(button, findsOneWidget);
-        await tester.ensureVisible(button);
-        await tester.tap(button);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 500));
-        expect(find.byType(AlertDialog), findsOneWidget);
+        await dialogs.open(controller, action);
         expect(find.text('upload.xmpp.test'), findsOneWidget);
         expect(find.textContaining('piece.bin'), findsNothing);
         // The transfer tile underneath may show its ordinary relay route.
@@ -1083,22 +1626,12 @@ void registerProviderControllerCases() {
           findsNothing,
         );
         expect(find.textContaining('https://upload.xmpp.test'), findsNothing);
-        expect(find.widgetWithText(FilledButton, action), findsOneWidget);
-      }
-
-      Future<void> dismiss() async {
-        await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 500));
-        expect(find.byType(AlertDialog), findsNothing);
-        await tester.pumpWidget(const SizedBox.shrink());
-        await tester.pump(const Duration(milliseconds: 200));
       }
 
       await open(pair.sender, 'Offer an XMPP copy');
       expect(find.text('sender@xmpp.test'), findsOneWidget);
       expect(find.textContaining('service may keep'), findsOneWidget);
-      await dismiss();
+      await dialogs.dismiss();
       expect(pair.network.uploads, isEmpty);
       expect(pair.http.opened, 0);
       await tester.runAsync(() async {
@@ -1118,7 +1651,7 @@ void registerProviderControllerCases() {
         find.widgetWithText(FilledButton, 'Download via XMPP'),
       );
       expect(button.onPressed, isNull);
-      await dismiss();
+      await dialogs.dismiss();
       expect(pair.http.gets, 0);
       expect(pair.receiver.attachmentAwaitingAcceptance(pair.id), isTrue);
     });

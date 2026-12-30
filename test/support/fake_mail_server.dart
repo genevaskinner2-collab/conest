@@ -48,6 +48,13 @@ class FakeMailServer {
   final List<int> fetched = [];
   final List<int> fetchedSizes = [];
   Future<void> Function(FakeMail mail)? beforeBodyFetch;
+  Future<void> Function(FakeMail mail)? beforeHeaderFetch;
+  final List<int> headersPeeked = [];
+  int readOnlySelections = 0;
+  int readOnlyValidity = 7;
+  int objectSearches = 0;
+  void Function()? beforeDataReply;
+  bool loseNextCopyReply = false;
 
   /// Refuses every login with this answer (a server at its limit).
   String? refuseLogin;
@@ -137,6 +144,11 @@ class FakeMailServer {
             for (final recipient in to) {
               deliver(recipient, message);
             }
+            if (loseNextCopyReply && FakeMail._personalCopy(message)) {
+              loseNextCopyReply = false;
+              socket.destroy();
+              return;
+            }
             reply('250 OK queued');
           }
           to.clear();
@@ -182,6 +194,7 @@ class FakeMailServer {
         reply('250 OK');
       } else if (upper == 'DATA') {
         inData = true;
+        beforeDataReply?.call();
         reply('354 go');
       } else if (upper == 'QUIT') {
         reply('221 bye');
@@ -349,6 +362,11 @@ class FakeMailServer {
         } else if (upper == 'CAPABILITY') {
           reply('* CAPABILITY IMAP4rev1 UIDPLUS${idle ? ' IDLE' : ''}');
           reply('$tag OK');
+        } else if (upper == 'EXAMINE "INBOX"') {
+          readOnlySelections++;
+          reply('* ${box().length} EXISTS');
+          reply('* OK [UIDVALIDITY $readOnlyValidity] ok');
+          reply('$tag OK [READ-ONLY] selected');
         } else if (upper.startsWith('SELECT')) {
           reported = newest();
           reply('* ${box().length} EXISTS');
@@ -367,7 +385,8 @@ class FakeMailServer {
         } else if (upper.startsWith('UID SEARCH HEADER ')) {
           final parts = command.split(' ');
           final name = parts[3].toLowerCase();
-          final value = parts.sublist(4).join(' ');
+          if (name == 'message-id') objectSearches++;
+          final value = parts.sublist(4).join(' ').replaceAll('"', '');
           final uids = box()
               .where(
                 (mail) => latin1
@@ -384,10 +403,12 @@ class FakeMailServer {
           final encryptedOnly = upper.contains(
             'HEADER CONTENT-TYPE "MULTIPART/ENCRYPTED"',
           );
-          final uids = box()
+          // A reversed n:* range still applies the HEADER predicate.
+          final first = box().isEmpty ? from : min(from, box().last.uid);
+          final all = box()
               .where(
                 (mail) =>
-                    mail.uid >= from &&
+                    mail.uid >= first &&
                     (!encryptedOnly ||
                         latin1
                             .decode(mail.raw)
@@ -395,9 +416,6 @@ class FakeMailServer {
                             .contains('content-type: multipart/encrypted')),
               )
               .map((m) => m.uid);
-          final all = uids.isEmpty && box().isNotEmpty
-              ? [box().last.uid]
-              : uids;
           reply('* SEARCH ${all.join(' ')}'.trimRight());
           reply('$tag OK');
         } else if (upper.startsWith('UID FETCH ')) {
@@ -405,7 +423,8 @@ class FakeMailServer {
           final index = box().indexWhere((mail) => mail.uid == uid);
           if (index >= 0) {
             final mail = box()[index];
-            if (!upper.contains('RFC822.SIZE')) {
+            final headers = upper.contains('BODY.PEEK[HEADER]');
+            if (!upper.contains('RFC822.SIZE') && !headers) {
               fetched.add(uid);
               fetchedSizes.add(mail.raw.length);
             }
@@ -413,6 +432,18 @@ class FakeMailServer {
               reply(
                 '* ${index + 1} FETCH (UID $uid RFC822.SIZE ${reportedSizes[uid] ?? mail.raw.length})',
               );
+            } else if (headers) {
+              headersPeeked.add(uid);
+              await beforeHeaderFetch?.call(mail);
+              final split = latin1.decode(mail.raw).indexOf('\r\n\r\n');
+              final count = split == -1 ? mail.raw.length : split + 4;
+              send(
+                latin1.encode(
+                  '* ${index + 1} FETCH (UID $uid BODY[HEADER] {$count}\r\n',
+                ),
+              );
+              send(Uint8List.sublistView(mail.raw, 0, count));
+              reply(')');
             } else {
               await beforeBodyFetch?.call(mail);
               send(
@@ -470,6 +501,18 @@ class FakeMailServer {
 
 class FakeMail {
   FakeMail(this.uid, this.raw);
+
+  bool get isPersonalCopy => _personalCopy(latin1.decode(raw));
+  static bool _personalCopy(String message) {
+    final end = message.indexOf('\r\n\r\n');
+    return end > 0 &&
+        message
+            .substring(0, end)
+            .toLowerCase()
+            .split('\r\n')
+            .contains('content-type: application/octet-stream');
+  }
+
   final int uid;
   final Uint8List raw;
   bool deleted = false;

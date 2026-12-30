@@ -558,6 +558,8 @@ class MatrixClientService extends ChangeNotifier {
   bool _threads = false;
   bool get supportsThreads => _threads;
   bool _attachmentReplies = false;
+  bool _attachmentCaptions = false;
+  bool get supportsAttachmentCaptions => signedIn && _attachmentCaptions;
   bool _directHandoffs = false;
   bool _reviewedLeave = false;
   bool _roomMembers = false;
@@ -924,6 +926,7 @@ class MatrixClientService extends ChangeNotifier {
       _messageCommands = started['messageCommands'] == 1;
       _threads = _messageCommands && started['threads'] == 1;
       _attachmentReplies = started['attachmentReplies'] == 1;
+      _attachmentCaptions = started['attachmentCaptions'] == 1;
       _notificationSupport = started['notifications'] == 1;
       _roomAlerts = started['roomAlerts'] == 1;
       _shareTyping = started['shareTyping'] == 1;
@@ -1047,6 +1050,7 @@ class MatrixClientService extends ChangeNotifier {
     _messageCommands = false;
     _threads = false;
     _attachmentReplies = false;
+    _attachmentCaptions = false;
     _directHandoffs = false;
     _reviewedLeave = false;
     _roomMembers = false;
@@ -1465,12 +1469,14 @@ class MatrixClientService extends ChangeNotifier {
   }
 
   /// Returns null if consent was declined or the original view or reply
-  /// target retired. The SDK reads only the approved file and name.
+  /// target retired. The SDK receives only the approved file, name and
+  /// explicitly supplied attachment caption.
   Future<String?> sendFile(
     String roomId, {
     required String path,
     required String name,
     String? mimeType,
+    String? caption,
     MatrixTimelineItem? replyTo,
     MatrixThreadReply? thread,
     required bool Function() visible,
@@ -1479,6 +1485,7 @@ class MatrixClientService extends ChangeNotifier {
     final session = sessionIncarnation;
     final membership = roomIncarnation(roomId);
     final targeted = replyTo != null || thread != null;
+    if (caption != null && caption.trim().isEmpty) return null;
     final revision = replyTo?.contentRevision;
     bool current() =>
         session != null &&
@@ -1486,6 +1493,7 @@ class MatrixClientService extends ChangeNotifier {
         identical(session, sessionIncarnation) &&
         identical(membership, roomIncarnation(roomId)) &&
         room(roomId)?.invited == false &&
+        (caption == null || supportsAttachmentCaptions) &&
         (!targeted ||
             (revision == replyTo?.contentRevision &&
                 canReplyWithAttachment(
@@ -1498,15 +1506,21 @@ class MatrixClientService extends ChangeNotifier {
     String? eventId;
     Future<void> upload(String source, String outgoing) async {
       if (!current()) return;
-      // Older libraries ignore unknown fields on send_file. A separate
-      // command ensures a reply can never be accepted as a plain post.
+      // Older libraries ignore unknown fields on send_file. Use distinct
+      // commands so neither a caption nor a reply can be discarded.
       final sent = await _api.request(
-        targeted ? 'send_file_reply' : 'send_file',
+        switch ((caption != null, targeted)) {
+          (false, false) => 'send_file',
+          (false, true) => 'send_file_reply',
+          (true, false) => 'send_file_caption',
+          (true, true) => 'send_file_caption_reply',
+        },
         {
           'roomId': roomId,
           'path': source,
           'name': sanitizeAttachmentFileName(outgoing),
           'mimeType': ?mimeType,
+          'caption': ?caption,
           if (thread != null) ...{
             'kind': 'thread',
             'root': thread.root.eventId,

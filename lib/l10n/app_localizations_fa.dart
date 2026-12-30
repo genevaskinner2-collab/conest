@@ -7568,6 +7568,31 @@ class AppLocalizationsFa extends AppLocalizations {
       'تأیید نسخه XMPP ممکن نشد. انتقال معمول همچنان در دسترس است.';
 
   @override
+  String get mailCopyRequest => 'درخواست نسخه از طریق ایمیل';
+
+  @override
+  String get mailCopySend => 'ارسال نسخه با ایمیل';
+
+  @override
+  String get mailCopyDownload => 'دانلود نسخه از ایمیل';
+
+  @override
+  String get mailCopyRequestInfo =>
+      'از فرستنده بخواهید یک نسخهٔ رمزگذاری‌شده به ایمیل شخصی شما بفرستد. اگر موافقت کند، می‌توانید آن را از همین‌جا دانلود کنید. درخواست پس از ۱۵ دقیقه منقضی می‌شود.';
+
+  @override
+  String get mailCopySendInfo =>
+      'یک نسخهٔ رمزگذاری‌شده به نشانی درخواستی بفرستید. هر دو سرویس ایمیل می‌توانند نشانی‌ها را ببینند و ممکن است پیام را نگه دارند. Conest به‌طور خودکار پیام را دوباره نمی‌فرستد و آن را حذف نمی‌کند.';
+
+  @override
+  String get mailCopyDownloadInfo =>
+      'نسخهٔ رمزگذاری‌شدهٔ درخواستی را از صندوق ورودی بخوانید و فایل را ذخیره کنید. ایمیل در صندوق ورودی می‌ماند.';
+
+  @override
+  String get mailCopyUnavailable =>
+      'این درخواست ایمیل دیگر در دسترس نیست. همچنان می‌توانید از روش انتقال معمول استفاده کنید.';
+
+  @override
   String get devicesSyncHistoryAccounting =>
       'همگام‌سازی خودکار تاریخچه در انتظار تأیید سهمیه داده است. می‌توانید از شبکه بدون محدودیت داده استفاده کنید.';
 

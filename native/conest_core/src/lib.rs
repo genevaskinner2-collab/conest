@@ -23,6 +23,7 @@ pub mod conversation_direct;
 pub mod conversation_attachment_offer;
 pub mod conversation_download;
 pub mod conversation_album;
+pub mod conversation_attachment_cancel;
 pub mod conversation_rewrite;
 pub mod conversation_ordered_read;
 pub mod conversation_text_retry;

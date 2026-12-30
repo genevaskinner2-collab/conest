@@ -8,6 +8,180 @@ class _AlbumVault extends _MemoryVaultStore {
 }
 
 void _registerConversationCacheControllerTests() {
+  for (final scenario in [
+    'caption',
+    'empty',
+    'group twin',
+    'duplicate ID',
+    'duplicate empty',
+    'settled',
+    'reused file ID',
+    'replacement',
+    'wrong author',
+  ]) {
+    test(
+      'a restored file cancellation preserves $scenario ownership',
+      () async {
+        final vault = _MemoryVaultStore();
+        final relay = _FakeRelayClient();
+        final first = await _createController(
+          relayClient: relay,
+          displayName: 'Receiver',
+          vaultStore: vault,
+        );
+        final sender = await _createController(
+          relayClient: relay,
+          displayName: 'Sender',
+        );
+        addTearDown(sender.dispose);
+        await _pairControllers(first, sender);
+        await first.saveForUpdate();
+        final me = first.identity!.deviceId;
+        final peer = sender.identity!;
+        final id = peer.deviceId;
+        final crypto = CryptoService(identityProvider: () => peer);
+        final conversation = crypto.conversationIdFor(me);
+        first.dispose();
+        final at = DateTime.now().toUtc();
+        AttachmentDescriptor file(String key, int byte) => AttachmentDescriptor(
+          id: key,
+          fileName: '$key.bin',
+          mimeType: 'application/octet-stream',
+          sizeBytes: 3,
+          chunkSize: 128 * 1024,
+          chunkCount: 1,
+          chunkHashes: const [],
+          fileHashBase64: base64Encode(List<int>.filled(32, byte)),
+          encryptionKeyBase64: base64Encode(List<int>.filled(32, byte + 1)),
+          noncePrefixBase64: base64Encode(List<int>.filled(16, byte + 2)),
+          createdAt: at,
+        );
+        final offered = file('incoming-file', 7);
+        final other = file('later-file', 17);
+        const parent = 'shared-parent';
+        const tag = 'incoming-album';
+        final captioned = [
+          'caption',
+          'group twin',
+          'duplicate ID',
+        ].contains(scenario);
+        final primary = ChatMessage(
+          id: parent,
+          conversationId: conversation,
+          senderDeviceId: scenario == 'wrong author' ? 'different-author' : id,
+          recipientDeviceId: me,
+          body: captioned ? 'the caption' : '',
+          outbound: false,
+          state: scenario == 'settled'
+              ? DeliveryState.delivered
+              : DeliveryState.pending,
+          createdAt: at,
+          attachment: scenario == 'replacement'
+              ? other
+              : scenario == 'reused file ID'
+              ? file(offered.id, 23)
+              : AttachmentDescriptor.fromJson(offered.toJson()),
+          albumId: tag,
+        );
+        final twin = primary.copyWith(body: 'other', attachment: other);
+        vault._snapshot = vault._snapshot.copyWith(
+          conversations: [
+            if (scenario == 'group twin')
+              ConversationRecord(
+                id: id,
+                peerDeviceId: id,
+                kind: ConversationKind.group,
+                messages: [twin],
+              ),
+            ConversationRecord(
+              id: conversation,
+              peerDeviceId: id,
+              kind: ConversationKind.direct,
+              messages: [primary, if (scenario.startsWith('duplicate')) twin],
+            ),
+          ],
+          transferSessions: [
+            TransferSession(
+              id: offered.id,
+              attachment: offered,
+              peerDeviceIds: [id],
+              state: TransferState.pending,
+              completedChunks: const [],
+              createdAt: at,
+              updatedAt: at,
+              direction: TransferDirection.inbound,
+              messageId: parent,
+              sourceKind: TransferSourceKind.partialFile,
+            ),
+          ],
+        );
+        final receiver = await _createController(
+          relayClient: relay,
+          displayName: 'Receiver',
+          vaultStore: vault,
+          createIdentity: false,
+        );
+        addTearDown(receiver.dispose);
+        expect(receiver.attachmentAwaitingAcceptance(offered.id), isTrue);
+        final cancel = await crypto.encryptPayloadEnvelope(
+          kind: 'attachment_cancel',
+          messageId: 'cancel-on-restore',
+          conversationId: conversation,
+          senderDeviceId: id,
+          senderAccountId: peer.accountId,
+          recipientDeviceId: me,
+          contact: sender.contacts.single,
+          plaintext: jsonEncode({'attachmentId': offered.id}),
+        );
+        await receiver.processEnvelopesForTesting([
+          cancel,
+        ], failOnProcessingError: true);
+        await receiver.saveForUpdate();
+        expect(
+          vault._snapshot.transferSessions.where((s) => s.id == offered.id),
+          isEmpty,
+        );
+        final chats = vault._snapshot.conversations;
+        final direct = chats.singleWhere(
+          (c) => c.kind == ConversationKind.direct && c.peerDeviceId == id,
+        );
+        if (scenario == 'group twin') {
+          final group = chats.singleWhere(
+            (c) => c.kind == ConversationKind.group && c.id == id,
+          );
+          expect(group.messages.single.attachment?.id, other.id);
+        }
+        if (scenario.startsWith('duplicate')) {
+          expect(
+            direct.messages
+                .singleWhere((m) => m.body == 'other')
+                .attachment
+                ?.id,
+            other.id,
+          );
+        }
+        if (scenario == 'empty') {
+          expect(direct.messages, isEmpty);
+        } else if (scenario == 'duplicate empty') {
+          expect(direct.messages.single.body, 'other');
+        } else if (captioned) {
+          final text = direct.messages.singleWhere(
+            (m) => m.body == 'the caption',
+          );
+          expect(text.attachment, isNull);
+          expect(text.albumId, isNull);
+        } else {
+          expect(direct.messages.single.attachment?.id, primary.attachment!.id);
+          expect(
+            direct.messages.single.attachment?.fileHashBase64,
+            primary.attachment!.fileHashBase64,
+          );
+          expect(direct.messages.single.state, primary.state);
+        }
+      },
+    );
+  }
+
   test('saved album validates the displayed run before any deletion', () async {
     final vault = _AlbumVault();
     final alice = await _createController(

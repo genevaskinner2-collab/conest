@@ -50,6 +50,7 @@ class _Native extends FakeMatrixNative {
   bool messageCommands = false;
   bool threads = false;
   bool attachmentReplies = false;
+  bool attachmentCaptions = false;
   final files = <(String, Map<String, Object?>)>[];
   final commands = <Map<String, Object?>>[];
   bool privateRooms = false;
@@ -97,6 +98,7 @@ class _Native extends FakeMatrixNative {
     }
     if (op == 'start_sync' &&
         (messageCommands ||
+            attachmentCaptions ||
             privateRooms ||
             localDrafts ||
             reviewedLeave ||
@@ -110,6 +112,7 @@ class _Native extends FakeMatrixNative {
         if (messageCommands) 'messageCommands': 1,
         if (threads) 'threads': 1,
         if (attachmentReplies) 'attachmentReplies': 1,
+        if (attachmentCaptions) 'attachmentCaptions': 1,
         if (privateRooms) 'privateRooms': 1,
         if (localDrafts) 'localDrafts': 1,
         if (reviewedLeave) 'reviewedLeave': 1,
@@ -229,7 +232,10 @@ class _Native extends FakeMatrixNative {
       transactions.add(parameters['transaction'] as String);
       commands.add(parameters);
     }
-    if (op == 'send_file' || op == 'send_file_reply') {
+    if (op == 'send_file' ||
+        op == 'send_file_reply' ||
+        op == 'send_file_caption' ||
+        op == 'send_file_caption_reply') {
       files.add((op, parameters));
     }
     if (op == 'join_address') joins.add(parameters['address'] as String);
@@ -1381,6 +1387,43 @@ void main() {
     },
   );
 
+  testWidgets('Matrix attachment captions appear beside the correct files', (
+    tester,
+  ) async {
+    final native = _Native();
+    final client = await _client(native);
+    client.timeline(_roomId).appendAll([
+      for (final kind in ['file', 'video', 'audio'])
+        {
+          ..._message,
+          'event_id': kind,
+          'content': {
+            'msgtype': 'm.$kind',
+            'body': 'Notes for $kind',
+            'filename': 'Evening.$kind',
+            'url': 'mxc://test/$kind',
+          },
+        },
+      {
+        ..._message,
+        'event_id': 'plain',
+        'content': {
+          'msgtype': 'm.file',
+          'body': 'plain.txt',
+          'filename': 'plain.txt',
+          'url': 'mxc://test/plain',
+        },
+      },
+    ]);
+    await _show(tester, client);
+    for (final kind in ['file', 'video', 'audio']) {
+      expect(find.text('Evening.$kind'), findsOneWidget);
+      expect(find.text('Notes for $kind'), findsOneWidget);
+    }
+    expect(find.text('plain.txt'), findsOneWidget);
+    expect(native.ops, isNot(contains('download')));
+  });
+
   testWidgets('Matrix room attachment filters never fetch or mark media read', (
     tester,
   ) async {
@@ -1952,6 +1995,126 @@ void main() {
     'origin_server_ts': 2,
     'content': <String, dynamic>{},
   };
+
+  for (final outcome in [
+    'send',
+    'plain',
+    'cancel',
+    'redaction',
+    'room switch',
+  ]) {
+    testWidgets('Matrix attachment caption review handles $outcome', (
+      tester,
+    ) async {
+      final native = _Native()
+        ..messageCommands = true
+        ..attachmentReplies = true
+        ..attachmentCaptions = true;
+      final client = await _client(native);
+      client.timeline(_roomId).appendAll([
+        {..._message, 'event_id': r'$parent'},
+      ]);
+      await _show(tester, client, pick: () async => attachment());
+      await startTarget(tester);
+      await tester.enterText(field, 'keep in composer');
+      await tester.tap(attach);
+      await tester.pumpAndSettle();
+      final caption = find.byKey(const ValueKey('matrix-attachment-caption'));
+      expect(caption, findsOneWidget);
+      expect(find.text('note.txt'), findsOneWidget);
+      expect(find.text('keep in composer'), findsOneWidget);
+      expect(native.files, isEmpty);
+      await tester.enterText(caption, outcome == 'plain' ? ' ' : 'Extra notes');
+      if (outcome == 'redaction') {
+        native.emit({
+          'type': 'timeline',
+          'roomId': _roomId,
+          'events': [removeParent],
+        });
+      } else if (outcome == 'room switch') {
+        await _show(tester, client, roomId: _otherId);
+      } else if (outcome == 'cancel') {
+        await tester.tap(find.byType(TextButton));
+      } else {
+        final operation = outcome == 'plain'
+            ? 'send_file_reply'
+            : 'send_file_caption_reply';
+        final upload = native.hold(operation);
+        await tester.tap(find.byKey(const ValueKey('matrix-attachment-send')));
+        await tester.pump();
+        final (op, request) = native.files.single;
+        expect(op, operation);
+        expect(request['target'], r'$parent');
+        expect(request['kind'], 'reply');
+        expect(request['name'], 'note.txt');
+        expect(request['caption'], outcome == 'plain' ? null : 'Extra notes');
+        expect(request.values, isNot(contains('keep in composer')));
+        upload.complete({'eventId': r'$file'});
+      }
+      await tester.pumpAndSettle();
+      expect(caption, findsNothing);
+      if (outcome != 'send' && outcome != 'plain') {
+        expect(native.files, isEmpty);
+      }
+      if (outcome != 'room switch') {
+        expect(composerText(tester), 'keep in composer');
+      }
+      expect(native.commands, isEmpty);
+    });
+  }
+
+  for (final approve in [false, true]) {
+    testWidgets(
+      'Matrix caption leaves metadata consent separate, approve=$approve',
+      (tester) async {
+        final native = _Native()..attachmentCaptions = true;
+        final client = await _client(
+          native,
+          uploadPolicy: ExternalAttachmentPolicy(
+            clean: (_, name, {acceptPartial = false}) async =>
+                throw FileMetadataException(name),
+            rename: (_) => 'approved.txt',
+          ),
+        );
+        await _show(tester, client, pick: () async => attachment());
+        await tester.tap(attach);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('matrix-attachment-caption')),
+          'Notes',
+        );
+        final button = find.byKey(const ValueKey('matrix-attachment-send'));
+        final confirm = tester.widget<FilledButton>(button).onPressed!;
+        confirm();
+        await tester.pump();
+        confirm();
+        await tester.pumpAndSettle();
+        final dialog = find.byType(FileMetadataConsentDialog);
+        expect(dialog, findsOneWidget);
+        expect(native.files, isEmpty);
+        final upload = approve ? native.hold('send_file_caption') : null;
+        await tester.tap(
+          find.descendant(
+            of: dialog,
+            matching: find.byType(approve ? FilledButton : TextButton),
+          ),
+        );
+        await tester.pump();
+        if (upload == null) {
+          expect(native.files, isEmpty);
+        } else {
+          final (operation, request) = native.files.single;
+          expect(operation, 'send_file_caption');
+          expect(request['caption'], 'Notes');
+          expect(request['name'], 'approved.txt');
+          expect(request.containsKey('target'), isFalse);
+          upload.complete({'eventId': r'$file'});
+        }
+        await tester.pumpAndSettle();
+        expect(dialog, findsNothing);
+      },
+    );
+  }
 
   for (final outcome in [
     'sent',

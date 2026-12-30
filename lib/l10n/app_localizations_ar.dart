@@ -7683,6 +7683,31 @@ class AppLocalizationsAr extends AppLocalizations {
       'تعذر تأكيد نسخة XMPP. لا يزال النقل المعتاد متاحًا.';
 
   @override
+  String get mailCopyRequest => 'طلب نسخة بالبريد الإلكتروني';
+
+  @override
+  String get mailCopySend => 'إرسال نسخة بالبريد الإلكتروني';
+
+  @override
+  String get mailCopyDownload => 'تنزيل نسخة من البريد الإلكتروني';
+
+  @override
+  String get mailCopyRequestInfo =>
+      'اطلب من المرسل إرسال نسخة مشفرة إلى بريدك الإلكتروني الشخصي. إذا وافق، يمكنك اختيار تنزيلها هنا. تنتهي صلاحية الطلب بعد 15 دقيقة.';
+
+  @override
+  String get mailCopySendInfo =>
+      'أرسل نسخة مشفرة واحدة إلى صندوق البريد المطلوب. يمكن لخدمتَي البريد الإلكتروني الاطلاع على العنوانين وقد تحتفظان بالرسالة. لن يعيد Conest الإرسال أو يحذف الرسالة تلقائيًا.';
+
+  @override
+  String get mailCopyDownloadInfo =>
+      'اقرأ النسخة المشفرة التي طلبتها من صندوق الوارد واحفظ الملف. ستبقى الرسالة في صندوق الوارد.';
+
+  @override
+  String get mailCopyUnavailable =>
+      'لم يعد طلب النسخة بالبريد الإلكتروني متاحًا. لا يزال بإمكانك استخدام طريقة النقل المعتادة.';
+
+  @override
   String get devicesSyncHistoryAccounting =>
       'تنتظر مزامنة السجل التلقائية التحقق من رصيد البيانات المتاح. يمكنك استخدام شبكة غير محدودة البيانات.';
 

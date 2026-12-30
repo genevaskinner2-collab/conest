@@ -2044,6 +2044,13 @@
   "xmppCopyUploadInfo": "将加密副本上传到此 XMPP 服务，并向接收者发送私密链接。该服务可能保留副本，Conest 无法将其删除。",
   "xmppCopyDownloadInfo": "从 XMPP 文件服务下载此加密副本。该服务可以看到您的连接时间。Conest 会在保存前验证文件。",
   "xmppCopyUnavailable": "无法确认 XMPP 副本。仍可使用常规传输。",
+  "mailCopyRequest": "请求邮件副本",
+  "mailCopySend": "发送邮件副本",
+  "mailCopyDownload": "下载邮件副本",
+  "mailCopyRequestInfo": "请发送者将一份加密副本发送到你的个人邮箱。对方同意后，你可以选择在这里下载。请求将在 15 分钟后过期。",
+  "mailCopySendInfo": "向指定的邮箱发送一份加密副本。双方的邮件服务商都能看到邮箱地址，也可能保留邮件。Conest 不会自动重试发送或删除邮件。",
+  "mailCopyDownloadInfo": "从收件箱中读取你请求的加密副本并保存文件。邮件将保留在收件箱中。",
+  "mailCopyUnavailable": "此邮件请求已失效。你仍可使用常规方式传输文件。",
   "devicesSyncHistoryAccounting": "自动历史同步正在等待验证流量额度。您可以使用不计费的网络。",
   "telegramRelayPaused": "之前的 Telegram 中继选择已暂停。",
   "telegramRelayReview": "选择要从此账号中继的聊天。保存将替换之前的选择，包括此处不可用的聊天。"

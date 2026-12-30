@@ -222,4 +222,186 @@ extension _ConversationAttachmentOffer on MessengerController {
     );
     return ownsInbox();
   }
+
+  void _cancelOfferedAttachment(
+    ContactRecord sender,
+    Map<String, dynamic> payload,
+  ) {
+    final id = payload['attachmentId'];
+    if (id is! String ||
+        id.isEmpty ||
+        !_outboundReceiptAllowed(id, sender, cancel: true)) {
+      return;
+    }
+    final peer = sender.deviceId;
+    _earlyBlobs.discard(peer, id);
+    final inbound = _inboundAttachments[id];
+    final outbound = _outboundAttachments[id];
+    if (inbound == null && outbound == null) {
+      if (_settleMissingRelayTransfer(id, peer, DeliveryState.canceled)) {
+        unawaited(_saveSnapshotSilently(notify: false));
+      }
+      return;
+    }
+    if ((inbound != null && inbound.peerDeviceId != peer) ||
+        (outbound != null && outbound.peerDeviceId != peer)) {
+      return;
+    }
+
+    final owner = appModeOwner;
+    final file = inbound?.descriptor ?? outbound!.descriptor;
+    final message = inbound?.messageId ?? outbound!.messageId;
+    // An own device declining to serve a file never withdraws the original
+    // message. Other transfers must still own the exact direct parent.
+    final own = inbound?.fromOwnDevice ?? false;
+    final action = own
+        ? CanceledParent.missing
+        : _retireFileParent(peer, message, file, outbound: outbound != null);
+    if (owner == null || !identical(owner, appModeOwner)) return;
+    if (!identical(inbound, _inboundAttachments[id]) ||
+        !identical(outbound, _outboundAttachments[id])) {
+      // Ordinary unique-row deletion already owns its cleanup. A listener
+      // may also have replaced the transfer while publishing that change.
+      if (action == CanceledParent.remove) notifyListeners();
+      return;
+    }
+    _inboundAttachments.remove(id)?.retryTimer?.cancel();
+    _outboundAttachments.remove(id);
+    _dropLeftBlobs(id, fromDeviceId: peer);
+    _removeTransferSession(id);
+    final released =
+        own ||
+        action == CanceledParent.remove ||
+        action == CanceledParent.caption ||
+        action == CanceledParent.cancelOutbound;
+    if (released) {
+      _assembledAttachments.remove(id);
+      _locallyAvailableAttachments.remove(id);
+    }
+    unawaited(
+      _deleteAttachmentArtifacts(
+        id,
+        inbound: inbound,
+        outbound: outbound,
+        // A replacement row can still own the same cache key.
+        removed: released ? null : file,
+      ),
+    );
+    if (outbound != null) {
+      _outboundRetryTimers.remove(id)?.cancel();
+      _clearActiveOutbound(peer, id);
+      _outboundQueueByContact[peer]?.remove(id);
+      final live = _contactByDeviceId(peer);
+      if (live != null) _pumpOutboundQueue(live);
+    }
+    notifyListeners();
+  }
+
+  CanceledParent _retireFileParent(
+    String peer,
+    String message,
+    AttachmentDescriptor file, {
+    required bool outbound,
+  }) {
+    final source = _snapshot.conversations;
+    final index = source.indexWhere(
+      (c) => c.kind == ConversationKind.direct && c.peerDeviceId == peer,
+    );
+    if (index < 0) return CanceledParent.missing;
+    final chat = source[index];
+    final rows = chat.messages;
+    final immutable = _hasImmutableHistory(chat);
+    Iterable<int> candidates() sync* {
+      if (immutable && _historyIds.hasCompleteOrdinals(rows)) {
+        final index = _historyIds.uniqueOrdinal(rows, message, immutable: true);
+        if (index != null) {
+          if (index >= 0) yield index;
+          return;
+        }
+      }
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].id == message) yield i;
+      }
+    }
+
+    final device = identity?.deviceId;
+    final resolution = canceledParent(
+      candidates(),
+      outbound: outbound,
+      claim: (slot) {
+        final row = rows[slot];
+        final held = row.attachment;
+        return canceledParentClaim(
+          file:
+              identical(file, held) ||
+              held != null &&
+                  held.id == file.id &&
+                  held.sizeBytes == file.sizeBytes &&
+                  held.fileHashBase64 == file.fileHashBase64 &&
+                  held.encryptionKeyBase64 == file.encryptionKeyBase64 &&
+                  held.noncePrefixBase64 == file.noncePrefixBase64 &&
+                  held.createdAt.isAtSameMomentAs(file.createdAt),
+          author: row.senderDeviceId == (outbound ? device : peer),
+          recipient: row.recipientDeviceId == (outbound ? peer : device),
+          outbound: row.outbound,
+          deleted: row.deleted,
+          caption: row.body.isNotEmpty,
+          settled:
+              row.state == DeliveryState.read ||
+              row.state == DeliveryState.delivered,
+          canceled: row.state == DeliveryState.canceled,
+        );
+      },
+    );
+    final action = resolution.action;
+    final slot = resolution.ordinal;
+    if (slot < 0 || action == CanceledParent.preserve) return action;
+    if (action == CanceledParent.remove && !resolution.duplicate) {
+      _deleteMessage(peer, message);
+      return action;
+    }
+    final original = rows[slot];
+    final base = rows is _OwnedChatHistory ? rows._rows : rows;
+    if (action == CanceledParent.cancelOutbound) {
+      final updated = original.copyWith(state: DeliveryState.canceled);
+      final changed = immutable
+          ? HistoryChange.replaceOrdinal(base, slot, updated)
+          : (List.of(rows)..[slot] = updated);
+      _publishReceiptRows(
+        index,
+        chat,
+        changed,
+        immutable: immutable,
+        replaced: slot,
+      );
+      _clearOutboundAttempt(peer, message);
+    } else {
+      // Changing the file changes the preview. Retain ordinals only for a
+      // caption, and never apply an ID-wide deletion to mixed legacy rows.
+      final List<ChatMessage> changed;
+      if (action == CanceledParent.caption) {
+        final updated = original.copyWith(clearAttachment: true);
+        changed = immutable
+            ? HistoryChange.replaceOrdinal(base, slot, updated)
+            : (List.of(rows)..[slot] = updated);
+      } else {
+        changed = HistoryChange.plan(rows.length, slot, remove: true).apply(
+          base,
+          (row) => identical(row, original),
+          indexedFirst: immutable ? slot : null,
+          unique: true,
+        );
+      }
+      final next = _OwnedChatHistory(changed);
+      if (immutable && action == CanceledParent.caption) {
+        _historyIds.receipted(rows, next);
+        _historyTimes.receipted(rows, next);
+      }
+      final chats = List.of(source)..[index] = chat.copyWith(messages: next);
+      _digestCache = null;
+      _snapshot = _snapshot.copyWith(conversations: chats);
+    }
+    _markConversationMutationForBatch();
+    return action;
+  }
 }

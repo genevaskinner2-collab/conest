@@ -3359,7 +3359,7 @@ class ChatMessage {
       groupHistorySequence: groupHistorySequence ?? this.groupHistorySequence,
       groupHistoryEventId: groupHistoryEventId ?? this.groupHistoryEventId,
       groupHistoryClaimed: groupHistoryClaimed ?? this.groupHistoryClaimed,
-      albumId: albumId ?? this.albumId,
+      albumId: clearAttachment ? null : (albumId ?? this.albumId),
       transportKind: transportKind ?? this.transportKind,
       transportPath: transportPath ?? this.transportPath,
       transportDetail: transportDetail ?? this.transportDetail,

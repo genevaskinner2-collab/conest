@@ -7204,6 +7204,29 @@ class AppLocalizationsZh extends AppLocalizations {
   String get xmppCopyUnavailable => '无法确认 XMPP 副本。仍可使用常规传输。';
 
   @override
+  String get mailCopyRequest => '请求邮件副本';
+
+  @override
+  String get mailCopySend => '发送邮件副本';
+
+  @override
+  String get mailCopyDownload => '下载邮件副本';
+
+  @override
+  String get mailCopyRequestInfo =>
+      '请发送者将一份加密副本发送到你的个人邮箱。对方同意后，你可以选择在这里下载。请求将在 15 分钟后过期。';
+
+  @override
+  String get mailCopySendInfo =>
+      '向指定的邮箱发送一份加密副本。双方的邮件服务商都能看到邮箱地址，也可能保留邮件。Conest 不会自动重试发送或删除邮件。';
+
+  @override
+  String get mailCopyDownloadInfo => '从收件箱中读取你请求的加密副本并保存文件。邮件将保留在收件箱中。';
+
+  @override
+  String get mailCopyUnavailable => '此邮件请求已失效。你仍可使用常规方式传输文件。';
+
+  @override
   String get devicesSyncHistoryAccounting => '自动历史同步正在等待验证流量额度。您可以使用不计费的网络。';
 
   @override

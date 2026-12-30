@@ -5,17 +5,23 @@ import 'dart:io' show SocketException;
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
 
 import 'carrier.dart';
 import 'email/carrier_mail.dart';
+import 'email/copy_message.dart';
 import 'email/imap.dart';
 import 'email/mail_socket.dart';
 import 'email/smtp.dart';
 import 'limits/network_budgets.dart';
 import 'limits/network_limiter.dart';
 import 'network_errors.dart';
+import 'transfer/file_providers/email_object_io.dart'
+    show AccountSmtp, ObjectImap;
+import 'transfer/file_providers/provider.dart' show ProviderDescriptor;
 import 'transport_models.dart';
+
+part 'email/personal_copy.dart';
 
 /// Chatmail servers a new email carrier can create an account on. Any
 /// chatmail server works; these are run by different operators (from
@@ -518,6 +524,21 @@ class EmailCarrierChannel
   bool _started = false;
   int _generation = 0;
   Completer<void>? _wake;
+  Object? _selection;
+  final _copySockets = <bool, _PersonalMailSocket>{};
+
+  /// One connected, personal, TLS mailbox selection. Replaced on reconnect.
+  Object? get personalMailSelection {
+    final validity = _config.uidValidity;
+    return _started &&
+            tls &&
+            !_config.chatmail &&
+            validity != null &&
+            validity > 0 &&
+            validity <= 0xffffffff
+        ? _selection
+        : null;
+  }
 
   EmailCarrierConfig get config => _config;
   EmailCarrierState get state => _state;
@@ -691,7 +712,9 @@ class EmailCarrierChannel
     if (to.isEmpty) return;
     final generation = _generation;
     await _paced(() {
-      if (!_started || generation != _generation || !(current?.call() ?? true)) {
+      if (!_started ||
+          generation != _generation ||
+          !(current?.call() ?? true)) {
         throw StateError('The mailbox changed while waiting to send.');
       }
       return SmtpSender.send(
@@ -892,6 +915,12 @@ class EmailCarrierChannel
   void _setState(EmailCarrierState state) {
     if (_state == state) return;
     _state = state;
+    _selection = state == EmailCarrierState.connected ? Object() : null;
+    if (_copySockets.isNotEmpty) {
+      for (final socket in _copySockets.values.toList(growable: false)) {
+        unawaited(socket.close());
+      }
+    }
     onStatusChanged?.call();
   }
 }

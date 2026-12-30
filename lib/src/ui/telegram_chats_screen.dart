@@ -914,7 +914,10 @@ class _TelegramChatScreenState extends State<_ChatSession>
   bool _openedInTd = false;
   bool _openFailed = false;
   final _openingRecovery = TelegramRecovery();
-  TelegramConnection? _openingConnection;
+  late final _olderRecovery = TelegramRecovery();
+  bool Function()? _olderPage;
+  bool _readingOlder = false;
+  TelegramConnection? _historyConnection;
   TgChat? _openingChat;
   int _openTurn = 0;
   int? _initialUnreadAnchor;
@@ -1045,6 +1048,87 @@ class _TelegramChatScreenState extends State<_ChatSession>
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
+  void _forgetOlder() {
+    _olderRecovery.finish();
+    _olderPage = null;
+    _readingOlder = false;
+  }
+
+  void _resumeOlder(TelegramClient client, TgChat chat, bool Function() page) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted &&
+          identical(_olderPage, page) &&
+          page() &&
+          client.connection == TelegramConnection.online) {
+        unawaited(_readOlder(client, chat, automatic: true));
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  // Keep the composer available during this read. Only an explicit page
+  // action can arm a single reconnect, and only for the same visible chat.
+  Future<void> _readOlder(
+    TelegramClient client,
+    TgChat chat, {
+    bool automatic = false,
+  }) async {
+    final samePage = client.retainOlderPage(chat);
+    bool mayResume() =>
+        widget.canaryFeatures &&
+        chat.supportsHistoryPages &&
+        client.canAutoRecover &&
+        _service.ownsClient(client);
+    bool current() =>
+        mounted &&
+        identical(client, _client) &&
+        identical(_service, widget.controller.telegram) &&
+        samePage() &&
+        _visible &&
+        (!automatic || mayResume());
+    if (_busy || _readingOlder || !current()) return;
+    setState(() {
+      _olderPage = current;
+      _readingOlder = true;
+      _historyConnection = client.connection;
+      _olderRecovery.finish();
+      if (!automatic && widget.canaryFeatures) {
+        _olderRecovery.start(
+          offline: client.connection == TelegramConnection.offline,
+        );
+      }
+      if (automatic) {
+        _blockAutoRead = true;
+        _requireScrollAfterHistory = true;
+        _scrollingHistory = false;
+        _userReached = null;
+      }
+    });
+    var transient = false;
+    try {
+      await client.loadOlder(
+        chat.id,
+        stillCurrent: () => identical(_olderPage, current) && current(),
+      );
+    } catch (error) {
+      // The retry button replaces diagnostics that may contain private data.
+      transient = TelegramRecovery.transient(error);
+    }
+    if (!mounted || !identical(_olderPage, current)) return;
+    if (!current()) {
+      setState(_forgetOlder);
+      return;
+    }
+    // The cursor didn't advance. Always retain a manual retry, even after
+    // incomplete data, permission errors, flood limits or a failed recovery.
+    setState(() => _readingOlder = false);
+    if (transient && !automatic && mayResume()) {
+      if (_olderRecovery.failed()) _resumeOlder(client, chat, current);
+    } else {
+      _olderRecovery.finish();
+    }
+  }
+
   Future<void> _open(
     TelegramClient client, {
     bool retry = false,
@@ -1056,9 +1140,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
     }
     final turn = ++_openTurn;
     final original = _openingChat = client.chats[widget.chatId];
-    _openingConnection = client.connection;
+    _historyConnection = client.connection;
     _openingRecovery.start(
-      offline: _openingConnection == TelegramConnection.offline,
+      offline: _historyConnection == TelegramConnection.offline,
     );
     bool active() =>
         _current() &&
@@ -1147,6 +1231,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
     if (!widget.canaryFeatures) {
       if (_earlier?.searching == true) _earlier?.close();
       _historyTarget = null;
+      if (oldWidget.canaryFeatures) _forgetOlder();
     }
   }
 
@@ -1184,13 +1269,27 @@ class _TelegramChatScreenState extends State<_ChatSession>
     } else if (!_ready && client != null) {
       if (!identical(chat, _openingChat)) {
         _openingRecovery.finish();
-      } else if (_openingConnection != client.connection) {
-        _openingConnection = client.connection;
-        if (_openingConnection == TelegramConnection.offline) {
+      } else if (_historyConnection != client.connection) {
+        _historyConnection = client.connection;
+        if (_historyConnection == TelegramConnection.offline) {
           _openingRecovery.disconnected();
-        } else if (_openingConnection == TelegramConnection.online &&
+        } else if (_historyConnection == TelegramConnection.online &&
             _openingRecovery.connected()) {
           _recoverOpening(client);
+        }
+      }
+    }
+    final older = _olderPage;
+    if (older != null) {
+      if (client == null || chat == null || !older()) {
+        _forgetOlder();
+      } else if (_historyConnection != client.connection) {
+        _historyConnection = client.connection;
+        if (_historyConnection == TelegramConnection.offline) {
+          _olderRecovery.disconnected();
+        } else if (_historyConnection == TelegramConnection.online &&
+            _olderRecovery.connected()) {
+          _resumeOlder(client, chat, older);
         }
       }
     }
@@ -1201,6 +1300,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _scheduleVisible();
+    } else if (_olderPage != null) {
+      setState(_forgetOlder);
     } else if (!_ready) {
       _openTurn++;
       _openingRecovery.finish();
@@ -3097,27 +3198,18 @@ class _TelegramChatScreenState extends State<_ChatSession>
             ),
           );
         }
-        bool current() =>
-            mounted &&
-            identical(client, _client) &&
-            identical(chat, client.chats[id]) &&
-            _visible &&
-            !client.historyComplete(id) &&
-            !client.historyWindowFull(id);
-        void loadOlder() {
-          if (_busy || !current()) return;
-          unawaited(
-            _run(
-              () => client.loadOlder(id, stillCurrent: current),
-              stillCurrent: current,
-            ),
-          );
-        }
-
         return TextButton(
           key: const ValueKey('telegram-load-older'),
-          onPressed: _busy ? null : loadOlder,
-          child: Text(l10n.telegramLoadOlder),
+          onPressed: _busy || _readingOlder
+              ? null
+              : () => unawaited(_readOlder(client, chat)),
+          child: Text(
+            _readingOlder
+                ? l10n.uiLoadingHistory02CB12
+                : _olderPage != null
+                ? l10n.telegramRetryOpen
+                : l10n.telegramLoadOlder,
+          ),
         );
       }
       final at = messages.length - 1 - index;

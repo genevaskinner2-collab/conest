@@ -12314,6 +12314,48 @@ abstract class AppLocalizations {
   /// **'The XMPP copy could not be confirmed. The regular transfer is still available.'**
   String get xmppCopyUnavailable;
 
+  /// Receiver action to request one encrypted email copy of a pending file.
+  ///
+  /// In en, this message translates to:
+  /// **'Request email copy'**
+  String get mailCopyRequest;
+
+  /// Sender action to approve a requested encrypted email copy.
+  ///
+  /// In en, this message translates to:
+  /// **'Send email copy'**
+  String get mailCopySend;
+
+  /// Receiver action to review a requested encrypted copy before accessing the inbox.
+  ///
+  /// In en, this message translates to:
+  /// **'Download email copy'**
+  String get mailCopyDownload;
+
+  /// Request disclosure for the receiver, including the 15 minute expiry.
+  ///
+  /// In en, this message translates to:
+  /// **'Ask the sender to email an encrypted copy to your personal mailbox. If they agree, you can choose to download it here. The request expires after 15 minutes.'**
+  String get mailCopyRequestInfo;
+
+  /// Sender disclosure before an individual email is submitted, covering address visibility, retention and retries.
+  ///
+  /// In en, this message translates to:
+  /// **'Send one encrypted copy to the requested mailbox. Both email services can see the addresses and may keep the message. Conest won’t automatically retry or delete it.'**
+  String get mailCopySendInfo;
+
+  /// Receiver disclosure before reading the requested message and saving the file.
+  ///
+  /// In en, this message translates to:
+  /// **'Read the requested encrypted copy from your inbox and save the file. The email will stay in your inbox.'**
+  String get mailCopyDownloadInfo;
+
+  /// Status when a personal email copy request is unavailable and the ordinary transfer remains usable.
+  ///
+  /// In en, this message translates to:
+  /// **'This email request is no longer available. You can still use the ordinary transfer.'**
+  String get mailCopyUnavailable;
+
   /// Own-device history status while authenticated metered accounting recovery is required; ordinary messaging and unmetered sync remain available.
   ///
   /// In en, this message translates to:

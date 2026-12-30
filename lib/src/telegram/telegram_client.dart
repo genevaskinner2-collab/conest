@@ -604,6 +604,20 @@ class TelegramClient extends ChangeNotifier {
   bool historyWindowFull(int chatId) =>
       (_messages[chatId]?.length ?? 0) >= maxTelegramMessagesPerChat;
 
+  /// Tie a page action to the original raw cursor, even when filters hide
+  /// the first row. Keep only the cursor, never a copy of the message list.
+  bool Function() retainOlderPage(TgChat chat) {
+    final login = bridgeLogin;
+    final first = _messages[chat.id]?.firstOrNull?.id;
+    return () =>
+        login != null &&
+        identical(login, bridgeLogin) &&
+        identical(chat, chats[chat.id]) &&
+        !historyComplete(chat.id) &&
+        !historyWindowFull(chat.id) &&
+        first == _messages[chat.id]?.firstOrNull?.id;
+  }
+
   TelegramDirectory? _memberDirectory;
 
   TelegramDirectory? memberDirectory(TgChat chat) {

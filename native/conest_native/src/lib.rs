@@ -35,6 +35,7 @@ mod conversation_direct;
 mod conversation_attachment_offer;
 mod conversation_download;
 mod conversation_album;
+mod conversation_attachment_cancel;
 mod conversation_rewrite;
 mod conversation_ordered_read;
 mod conversation_text_retry;

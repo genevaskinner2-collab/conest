@@ -110,6 +110,7 @@ import 'matrix_media.dart';
 import 'matrix_timeline.dart' show MatrixItemKind;
 import 'verified_cache_file.dart';
 import 'email/carrier_mail.dart';
+import 'email/copy_message.dart';
 import 'email/mail_socket.dart';
 import 'email_carrier.dart';
 import 'meshtastic_carrier.dart';
@@ -313,6 +314,7 @@ part 'transfer/file_providers/matrix_cache_controller.dart';
 part 'transfer/file_providers/matrix_reuse.dart';
 part 'transfer/file_providers/retained_email_cleanup.dart';
 part 'transfer/file_providers/retained_email_scheduler.dart';
+part 'transfer/file_providers/retained_personal_email.dart';
 part 'transfer/file_providers/retained_xmpp.dart';
 part 'transfer/file_providers/group_recipient.dart';
 part 'history_recovery.dart';
@@ -844,6 +846,7 @@ class MessengerController extends ChangeNotifier {
         }
         if (_vaultStore.enableProviderReservationTrial && !_blobUploadAllowed) {
           _reviewRetainedPermissions(detached: TransportKind.xmpp);
+          _reviewPersonalCopies(retire: true);
         }
         _wakeBlobWaiters();
         _refreshOwnInboundPolicy();
@@ -21453,7 +21456,7 @@ class MessengerController extends ChangeNotifier {
         await _handleAttachmentComplete(contact, payload);
         return true;
       case 'attachment_cancel':
-        _handleAttachmentCancel(contact, payload);
+        _cancelOfferedAttachment(contact, payload);
         return true;
       case 'attachment_pause_control':
         _handleAttachmentPauseControl(contact, payload);
@@ -21462,6 +21465,15 @@ class MessengerController extends ChangeNotifier {
         _handleAttachmentProgress(contact, payload);
         return true;
       case 'attachment_blobs':
+        if (_vaultStore.enableProviderReservationTrial &&
+            payload.length == 1 &&
+            payload['retainedEmailV1'] is Map<String, dynamic>) {
+          _stagePersonalCopy(
+            contact,
+            payload['retainedEmailV1'] as Map<String, dynamic>,
+          );
+          return true;
+        }
         if (_vaultStore.enableProviderReservationTrial &&
             payload.length == 1 &&
             payload['retainedXmppV1'] is Map<String, dynamic>) {
@@ -21888,6 +21900,7 @@ class MessengerController extends ChangeNotifier {
     _blockNetwork = Object();
     if (_vaultStore.enableProviderReservationTrial) {
       _reviewRetainedPermissions(detached: TransportKind.xmpp);
+      _reviewPersonalCopies(retire: true);
     }
     _stopRelayRecoveries();
     for (final striper in _blockStripers.values) {
@@ -24352,113 +24365,6 @@ class MessengerController extends ChangeNotifier {
     if (!current()) return;
     notifyListeners();
     _pumpOutboundQueue(sender);
-  }
-
-  void _handleAttachmentCancel(
-    ContactRecord sender,
-    Map<String, dynamic> payload,
-  ) {
-    final attachmentId = payload['attachmentId'] as String?;
-    if (attachmentId == null) {
-      return;
-    }
-    if (!_outboundReceiptAllowed(attachmentId, sender, cancel: true)) return;
-    _earlyBlobs.discard(sender.deviceId, attachmentId);
-    final inbound = _inboundAttachments[attachmentId];
-    final outbound = _outboundAttachments[attachmentId];
-    if (inbound == null &&
-        outbound == null &&
-        _settleMissingRelayTransfer(
-          attachmentId,
-          sender.deviceId,
-          DeliveryState.canceled,
-        )) {
-      unawaited(_saveSnapshotSilently(notify: false));
-      return;
-    }
-    if ((inbound == null && outbound == null) ||
-        (inbound != null && inbound.peerDeviceId != sender.deviceId) ||
-        (outbound != null && outbound.peerDeviceId != sender.deviceId)) {
-      return;
-    }
-    // Find the inbound parent ChatMessage so the bubble can transition to a
-    // sensible end-state (text-only if there was a caption; removed entirely
-    // otherwise — leaving an empty "Transferring 0%" bubble is the bug we
-    // came here to fix).
-    final inboundState = _inboundAttachments.remove(attachmentId);
-    inboundState?.retryTimer?.cancel();
-    final outboundState = _outboundAttachments.remove(attachmentId);
-    // Declined or cancelled by the receiver: take the blobs back.
-    _dropLeftBlobs(attachmentId, fromDeviceId: sender.deviceId);
-    _assembledAttachments.remove(attachmentId);
-    _locallyAvailableAttachments.remove(attachmentId);
-    _removeTransferSession(attachmentId);
-    unawaited(_deleteAttachmentArtifacts(
-      attachmentId,
-      inbound: inboundState,
-      outbound: outboundState,
-    ));
-    // If the peer canceled an attachment we were actively shipping, free
-    // the queue slot so the next item dispatches.
-    if (outboundState != null) {
-      // Cancel retry state as well as the active slot so it cannot be
-      // re-enqueued after the receiver has already torn the transfer down.
-      // Also flip the parent ChatMessage to
-      // `canceled` so the sender's bubble visually mirrors the peer's
-      // cancel.
-      _outboundRetryTimers.remove(attachmentId)?.cancel();
-      _clearActiveOutbound(outboundState.peerDeviceId, attachmentId);
-      _outboundQueueByContact[outboundState.peerDeviceId]?.remove(attachmentId);
-      _updateMessageState(
-        outboundState.peerDeviceId,
-        outboundState.messageId,
-        DeliveryState.canceled,
-      );
-      final peerContact = _contactByDeviceId(outboundState.peerDeviceId);
-      if (peerContact != null) _pumpOutboundQueue(peerContact);
-    }
-    if (inboundState != null) {
-      // An own device that cannot serve the file does not take the message
-      // away; it just stays without the file.
-      final parent = inboundState.fromOwnDevice
-          ? null
-          : _messageById(inboundState.chatId, inboundState.messageId);
-      if (parent != null) {
-        if (parent.body.isEmpty) {
-          _deleteMessage(inboundState.chatId, inboundState.messageId);
-        } else {
-          _clearAttachmentOnMessage(
-            inboundState.chatId,
-            inboundState.messageId,
-          );
-        }
-      }
-    }
-    notifyListeners();
-  }
-
-  /// Replaces the attachment field on a specific message with null so its
-  /// bubble downgrades from "Transferring…" to a plain text row. Used when
-  /// the sender canceled the attachment but the caption remains visible.
-  void _clearAttachmentOnMessage(String peerDeviceId, String messageId) {
-    final conversations = List<ConversationRecord>.from(
-      _snapshot.conversations,
-    );
-    final idx = conversations.indexWhere((c) => c.peerDeviceId == peerDeviceId);
-    if (idx < 0) return;
-    final updated = <ChatMessage>[];
-    var changed = false;
-    for (final m in conversations[idx].messages) {
-      if (m.id == messageId && m.attachment != null) {
-        updated.add(m.copyWith(clearAttachment: true));
-        changed = true;
-      } else {
-        updated.add(m);
-      }
-    }
-    if (!changed) return;
-    conversations[idx] = conversations[idx].copyWith(messages: updated);
-    _snapshot = _snapshot.copyWith(conversations: conversations);
   }
 
   @visibleForTesting

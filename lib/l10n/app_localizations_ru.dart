@@ -7711,6 +7711,31 @@ class AppLocalizationsRu extends AppLocalizations {
       'Не удалось подтвердить копию XMPP. Обычная передача по-прежнему доступна.';
 
   @override
+  String get mailCopyRequest => 'Запросить копию по почте';
+
+  @override
+  String get mailCopySend => 'Отправить копию по почте';
+
+  @override
+  String get mailCopyDownload => 'Скачать копию из почты';
+
+  @override
+  String get mailCopyRequestInfo =>
+      'Попросите отправителя прислать зашифрованную копию на вашу личную почту. Если он согласится, вы сможете скачать её здесь. Запрос действует 15 минут.';
+
+  @override
+  String get mailCopySendInfo =>
+      'Отправить одну зашифрованную копию на указанный адрес. Обе почтовые службы увидят адреса и могут сохранить письмо. Conest не будет автоматически повторять отправку или удалять письмо.';
+
+  @override
+  String get mailCopyDownloadInfo =>
+      'Прочитать запрошенную зашифрованную копию во входящих и сохранить файл. Письмо останется во входящих.';
+
+  @override
+  String get mailCopyUnavailable =>
+      'Запрос копии по почте больше недоступен. Вы по-прежнему можете получить файл обычным способом.';
+
+  @override
   String get devicesSyncHistoryAccounting =>
       'Для автоматической синхронизации истории нужно подтвердить доступный лимит трафика. Можно использовать сеть без тарификации.';
 
