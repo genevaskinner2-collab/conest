@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Metered recovery, strict M33 and Telegram compatibility on 84d9c62e
+run-name: Restored quota evidence, integrated settings and audio, M33 and spoilers on c4adea43
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,11 +18,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      CONEST_BUILD_ID: 84d9c62e7cdaab247e9eca518906bf806fe2e3f5
+      CONEST_BUILD_ID: c4adea43c5a636036cd47326ec7ba4021c29547c
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 84d9c62e7cdaab247e9eca518906bf806fe2e3f5
+          ref: c4adea43c5a636036cd47326ec7ba4021c29547c
           fetch-depth: 2
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -38,7 +38,7 @@ jobs:
       - name: Verify original integration checkout and lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "84d9c62e7cdaab247e9eca518906bf806fe2e3f5"
+          test "$(git rev-parse HEAD)" = "c4adea43c5a636036cd47326ec7ba4021c29547c"
           git diff --check HEAD^ HEAD || echo "::warning::Integration diff has whitespace issues"
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD
@@ -65,6 +65,7 @@ jobs:
                   done[e['testID']]='skipped' if e['skipped'] else e['result']
               if k=='print' and 'RECOVERY ' in e.get('message',''): print(e['message'])
               if k=='error': print('test error',e.get('testID'),str(e.get('error'))[:350])
+              if k=='error': print(str(e.get('stackTrace',''))[:450])
               if k=='done': ok=e.get('success')
           counts=collections.Counter()
           for i,result in done.items():
@@ -75,10 +76,12 @@ jobs:
           assert len({tests[i] for i in done})==len(done)
           if mode=='negative':
               assert ok is False and len(done)==2 and all(v in ('failure','error') for v in done.values())
+          elif mode=='integrated':
+              assert counts=={'settings_core_test.dart':5, 'telegram_voice_playback_test.dart':13}
           elif mode=='spoiler':
               assert counts=={'telegram_spoilers_test.dart':24}
           elif mode=='quota':
-              assert counts['sync_accounting_recovery_test.dart']==43 and counts['sync_accounting_storage_test.dart']==24 and counts['sync_accounting_reconcile_test.dart']==6 and counts['sync_quota_test.dart']==50
+              assert counts['sync_accounting_recovery_test.dart']==47 and counts['sync_accounting_storage_test.dart']==24 and counts['sync_accounting_reconcile_test.dart']==6 and counts['sync_quota_test.dart']==50
           if mode!='negative': assert ok is True and set(done.values())=={'success'}
           PY
           cat > "$RUNNER_TEMP/run-suite" <<'SH'
@@ -163,22 +166,15 @@ jobs:
           assert len(seen) == 13 and outcomes.keys() == expected and set(outcomes.values()) == {'success'}
           PY
           exit "$status"
-      - name: Rust accounting checks
+      - name: Verify integrated shared settings and Telegram playback
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
           set -euo pipefail
-          runner=$(mktemp)
-          trap 'rm -f "$runner"' EXIT
-          cat >"$runner" <<'SH'
-          #!/bin/bash
-          exec sudo unshare --net /bin/bash -ec 'ip link set lo up; exec sudo -H -u "$1" -- "${@:2}"' offline "$(id -un)" "$@"
-          SH
-          chmod 700 "$runner"
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner"
-          cargo test --locked -p conest_core -p conest_native --lib -- accounting:: | tee "$RUNNER_TEMP/rust"
-          grep -F 'clock_reversal_never_retires_a_newer_day ... ok' "$RUNNER_TEMP/rust"
-          grep -F 'invalid_lengths_pointers_and_capacity_leave_output_untouched ... ok' "$RUNNER_TEMP/rust"
-          cargo clippy --locked -p conest_core -p conest_native --lib
+          status=0
+          for flag in 0 1; do
+            "$RUNNER_TEMP/run-suite" integrated "$flag" test/settings_core_test.dart test/telegram_voice_playback_test.dart || status=1
+          done
+          exit "$status"
       - name: Default metered prepayment and companion recovery with both backends
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
@@ -287,6 +283,58 @@ jobs:
                 }
               });
             }
+
+            for (final stale in [false, true]) {
+              for (final edit in [false, true]) {
+                test('restore original checkpoint after backup=$stale edit=$edit', () async {
+                  Future<void> spend(int bytes) async {
+                    final ticket = quota.reserve(first, outgoing, metered, bytes, now, batch: false)!;
+                    expect(await ticket.ensure(persist), isTrue);
+                    expect(ticket.permits(metered, now), isTrue);
+                    ticket.commit();
+                  }
+
+                  await spend(mib);
+                  final older = await vault.readAsBytes();
+                  await spend(6 * mib);
+                  final paid = await usage().readAsBytes();
+                  final right = await receipt().readAsBytes();
+                  final originalMarker = (await body())['syncAccountingV2'];
+                  quota.close();
+                  if (stale) {
+                    await File('${vault.path}.bak').writeAsBytes(older, flush: true);
+                    await vault.writeAsBytes([123], flush: true);
+                  }
+                  await usage().delete();
+                  final disk = store();
+                  final image = await disk.load();
+                  final held = disk.openSyncQuota(owner, image.syncQuota);
+                  expect(held.meteredHeld(now), isTrue);
+                  expect(held.reserve(first, outgoing, metered, 1, now), isNull);
+                  final before = held.usage(now, metered)!.sentHistory;
+                  expect(before, stale ? mib : 7 * mib);
+                  if (edit) {
+                    await disk.save(image.copyWith(localeCode: 'de'));
+                    final written = await body();
+                    expect(written['localeCode'], 'de');
+                    final witness = written['syncAccountingV2'] as List;
+                    stdout.writeln('RECOVERY backup=$stale edit=$edit latestWitness=${jsonEncode(witness.last) == jsonEncode(originalMarker)} before=$before');
+                  }
+                  expect(await receipt().readAsBytes(), orderedEquals(right));
+                  await usage().writeAsBytes(paid, flush: true);
+                  final restored = await reopen();
+                  final blocked = restored.meteredHeld(now);
+                  final charged = restored.usage(now, metered)!.sentHistory;
+                  stdout.writeln('RECOVERY backup=$stale edit=$edit blocked=$blocked charged=$charged');
+                  expect(restored.reserve(other, outgoing, metered, mib + 1, now), isNull);
+                  expect(blocked, isFalse);
+                  expect(charged, 7 * mib);
+                  final remaining = restored.reserve(other, outgoing, metered, mib, now);
+                  expect(remaining, isNotNull);
+                  remaining!.refund();
+                });
+              }
+            }
           DART
           python3 - <<'PY'
           from pathlib import Path
@@ -297,6 +345,7 @@ jobs:
           p.write_text(s[:pos]+(Path(os.environ['RUNNER_TEMP'])/'probe').read_text()+'\n'+s[pos:])
           PY
           dart format "$file"
+          grep -nE "expect\(restored.meteredHeld|expect\(blocked,|expect\(charged," "$file"
           git diff --check
           status=0
           flutter analyze --no-pub "$file" || status=1
