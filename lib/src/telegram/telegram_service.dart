@@ -18,6 +18,14 @@ part 'telegram_accounts.dart';
 part 'telegram_notifications.dart';
 part 'telegram_relay_review.dart';
 
+/// Apply just the selected account's notification choice to the latest
+/// preferences at vault publication. Other settings may change meanwhile.
+typedef TelegramNotificationCommit =
+    Future<void> Function(
+      Map<String, Object?> Function(Object? source) update,
+      bool Function() current,
+    );
+
 /// Owns the Telegram client for the app: whether it is available in this
 /// build, its on/off state and TDLib's database key (kept in the vault by
 /// the caller), and the mod settings.
@@ -31,6 +39,7 @@ class TelegramService extends ChangeNotifier {
     this.writeRemoval,
     required this.readMods,
     required this.writeMods,
+    this.commitNotificationSetting,
     this.languageCode = 'en',
     this.log,
     this.readBridge,
@@ -86,6 +95,7 @@ class TelegramService extends ChangeNotifier {
   writeRemoval;
   final Object? Function() readMods;
   final void Function(Map<String, Object?> mods) writeMods;
+  final TelegramNotificationCommit? commitNotificationSetting;
   final String languageCode;
   final void Function(String line)? log;
 
@@ -126,6 +136,14 @@ class TelegramService extends ChangeNotifier {
         client.mods.notificationActor == client.selfUserId;
   }
 
+  Object? _notificationDecision;
+  TelegramBridgeLogin? _silencedLogin;
+
+  // The switch reflects the saved setting. A failed disable stays retryable,
+  // but must not show any more alerts during this login.
+  bool get _deliverNotifications =>
+      notificationsEnabled && !identical(_silencedLogin, _client?.bridgeLogin);
+
   /// Whether this engine still belongs to the selected account. This can be
   /// checked before getMe confirms a login and during a profile replacement.
   bool ownsClient(TelegramClient client) =>
@@ -155,9 +173,62 @@ class TelegramService extends ChangeNotifier {
         !_currentLogin(client, login)) {
       return;
     }
-    client.mods.notificationActor = on ? client.selfUserId : null;
-    await saveMods();
-    if (_currentLogin(client, login)) notifyListeners();
+    final session = _Sessions.read(readAccount())?.active;
+    if (session == null) return;
+    final actor = on ? client.selfUserId : null;
+    final decision = _notificationDecision = Object();
+    bool current() =>
+        identical(decision, _notificationDecision) &&
+        _currentLogin(client, login);
+    if (!on) _silencedLogin = login;
+    retireNotifications();
+    try {
+      final commit = commitNotificationSetting;
+      if (commit == null) {
+        // Standalone embedders retain their synchronous settings writer.
+        final next = client.mods.toJson();
+        _setNotificationActor(next, actor);
+        writeMods(_updatedMods(session, next));
+      } else {
+        // A later actor's notification choice must win. Ignore edits to
+        // unrelated preferences so the vault can rebase them at publication.
+        final prior = _notificationRecord(
+          readMods(),
+          session,
+        )?['notificationActor'];
+        bool unchanged(Object? source) {
+          final value = _notificationRecord(
+            source,
+            session,
+          )?['notificationActor'];
+          return value.runtimeType == prior.runtimeType && value == prior;
+        }
+
+        await commit((source) {
+          if (!unchanged(source)) {
+            throw StateError('Telegram notification setting changed.');
+          }
+          return _notificationSettings(source, session, actor);
+        }, () => current() && unchanged(readMods()));
+        if (!current()) return;
+        final record = _notificationRecord(readMods(), session);
+        if (record == null ||
+            record['notificationActor'] != actor ||
+            actor != null && record['notificationActor'] is! int) {
+          throw StateError('Telegram notification setting not saved.');
+        }
+      }
+      if (!current()) return;
+      client.mods.notificationActor = actor;
+      _silencedLogin = null;
+      notifyListeners();
+    } catch (_) {
+      if (current()) rethrow;
+    } finally {
+      if (identical(_notificationDecision, decision)) {
+        _notificationDecision = null;
+      }
+    }
   }
 
   void retireNotifications() => _notices?.dismissAll();

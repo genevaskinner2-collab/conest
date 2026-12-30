@@ -1,7 +1,10 @@
 //! Build Matrix message-like events from composer intent. Transport,
 //! encryption and server-side transaction deduplication stay with matrix-sdk.
 
-use matrix_sdk::ruma::{OwnedEventId, OwnedTransactionId};
+use matrix_sdk::{
+    room::edit::EditedContent,
+    ruma::{OwnedEventId, OwnedTransactionId},
+};
 use serde_json::{Value, json};
 
 pub struct Outbound {
@@ -31,6 +34,45 @@ pub(super) fn reply_relation(command: &Value) -> Option<Value> {
     }
 }
 
+fn transaction_id(value: &Value) -> Option<OwnedTransactionId> {
+    let id = value.as_str()?;
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(OwnedTransactionId::from(format!("conest-{id}")))
+}
+
+/// Only a deliberate null removes a caption. Media, encryption metadata
+/// and the filename come exclusively from the SDK's original event.
+pub(super) fn caption_edit(
+    command: &Value,
+) -> Option<(OwnedEventId, EditedContent, OwnedTransactionId)> {
+    if command.as_object()?.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "op" | "clientScope" | "requestId" | "roomId" | "eventId" | "caption" | "transaction"
+        )
+    }) {
+        return None;
+    }
+    let target = command["eventId"].as_str()?.parse().ok()?;
+    let transaction = transaction_id(&command["transaction"])?;
+    let caption = match command.get("caption")? {
+        Value::Null => None,
+        Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+        _ => return None,
+    };
+    Some((
+        target,
+        EditedContent::MediaCaption {
+            caption,
+            formatted_caption: None,
+            mentions: None,
+        },
+        transaction,
+    ))
+}
+
 pub fn compose(command: &Value) -> Option<Outbound> {
     let kind = command["kind"].as_str()?;
     if kind != "thread" && (command.get("root").is_some() || command.get("fallback").is_some()) {
@@ -39,13 +81,7 @@ pub fn compose(command: &Value) -> Option<Outbound> {
     let target = || command["target"].as_str()?.parse::<OwnedEventId>().ok();
     let transaction = match command.get("transaction") {
         None => None,
-        Some(value) => {
-            let id = value.as_str()?;
-            if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            Some(OwnedTransactionId::from(format!("conest-{id}")))
-        }
+        Some(value) => Some(transaction_id(value)?),
     };
     let (event_type, content) = match kind {
         "text" | "reply" | "edit" | "thread" => {
@@ -93,6 +129,53 @@ pub fn compose(command: &Value) -> Option<Outbound> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_edits_describe_only_a_target_and_explicit_change() {
+        let mut command = json!({
+            "requestId":"request", "clientScope":"session", "roomId":"!one:example.org",
+            "op":"edit_attachment_caption", "eventId":"$media",
+            "transaction":"0123456789abcdef0123456789abcdef"
+        });
+        assert!(caption_edit(&command).is_none());
+        for value in [json!("Note\n<plain text> 👋"), Value::Null] {
+            command["caption"] = value.clone();
+            let (target, edit, transaction) = caption_edit(&command).unwrap();
+            assert_eq!(target.as_str(), "$media");
+            let EditedContent::MediaCaption {
+                caption,
+                formatted_caption,
+                mentions,
+            } = edit
+            else {
+                panic!("expected an SDK caption edit");
+            };
+            assert_eq!(caption.as_deref(), value.as_str());
+            assert!(formatted_caption.is_none() && mentions.is_none());
+            assert_eq!(
+                transaction.as_str(),
+                "conest-0123456789abcdef0123456789abcdef"
+            );
+        }
+        for (field, invalid) in [
+            ("eventId", json!("!room:x")),
+            ("caption", json!("\n ")),
+            ("caption", json!(false)),
+            ("transaction", Value::Null),
+            ("transaction", json!("not-an-id")),
+            ("source", json!({"file":{}})),
+            ("url", json!("mxc://different/file")),
+            ("name", json!("rename")),
+            ("path", json!("upload")),
+            ("target", json!("$second")),
+            ("kind", json!("reply")),
+            ("body", json!("ordinary text")),
+        ] {
+            let mut other = command.clone();
+            other[field] = invalid;
+            assert!(caption_edit(&other).is_none(), "{field}");
+        }
+    }
 
     #[test]
     fn forms_one_event_per_intent() {

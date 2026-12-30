@@ -282,6 +282,7 @@ part 'conversation_attachment_offer.dart';
 part 'conversation_attachment_manual.dart';
 part 'conversation_attachment_restore.dart';
 part 'conversation_attachment_send.dart';
+part 'conversation_attachment_live.dart';
 part 'conversation_outgoing.dart';
 part 'conversation_dispatch.dart';
 part 'conversation_edits.dart';
@@ -5834,7 +5835,7 @@ class MessengerController extends ChangeNotifier {
       if (!current()) return;
       await _discardInterruptedDebugFileTests(current);
       if (!current()) return;
-      await _restoreTransferSessionsAndCleanAttachments(current);
+      await _recoverTransferJournal(current);
       if (!current()) return;
       if (!conestActive) _suspendFileRoutes();
       await _ingestSignedDefaultRelaysIfNeeded();
@@ -7004,7 +7005,7 @@ class MessengerController extends ChangeNotifier {
       onFrame: adapter.receiveFrame,
       connector: _xmppNetwork.connector,
       webSocketConnector: _xmppNetwork.webSocketConnector,
-      onStatusChanged: notifyListeners,
+      onStatusChanged: () => _xmppTransferStatusChanged(channel),
       onEndpoint: (endpoint) {
         if (identical(channel, _xmppChannel) &&
             (current() || _retainedCarrierCurrent(channel))) {
@@ -7253,6 +7254,15 @@ class MessengerController extends ChangeNotifier {
     writeRemoval: _writeTelegramAccount,
     readMods: () => _snapshot.networkChats['telegramMods'],
     writeMods: _writeTelegramMods,
+    commitNotificationSetting: (update, current) => _publishVaultDecision(
+      current: current,
+      apply: (source) => source.copyWith(
+        networkChats: {
+          ...source.networkChats,
+          'telegramMods': update(source.networkChats['telegramMods']),
+        },
+      ),
+    ),
     readBridge: () => _snapshot.networkChats['telegramBridgeSettings'],
     writeBridge: _writeTelegramBridgeSettings,
     commitBridgeReview: (settings, current) => _publishVaultDecision(
@@ -7515,7 +7525,8 @@ class MessengerController extends ChangeNotifier {
     if (config == null || _xmppChatClient != null || !_xmppChatsAllowed) {
       return;
     }
-    final session = XmppSession(
+    late final XmppSession session;
+    session = XmppSession(
       jid: config.jid,
       password: config.password,
       resource: config.resource,
@@ -7527,7 +7538,7 @@ class MessengerController extends ChangeNotifier {
       ],
       connector: _xmppNetwork.connector,
       webSocketConnector: _xmppNetwork.webSocketConnector,
-      onStateChanged: notifyListeners,
+      onStateChanged: () => _xmppTransferStatusChanged(session),
       log: appendDebugLog,
     );
     final omemo = XmppOmemo(
@@ -11248,68 +11259,6 @@ class MessengerController extends ChangeNotifier {
     } catch (error) {
       appendDebugLog('Copying files from the shared folder failed: $error');
     }
-  }
-
-  Future<void> _restoreTransferSessionsAndCleanAttachments(
-    bool Function() current,
-  ) async {
-    final inventory = await _prepareAttachmentInventory(current);
-    if (inventory == null || !current()) return;
-    final recovery = _TransferRecovery(this, inventory, current);
-
-    final retainedSessions = <TransferSession>[];
-    var restoredSessionsChanged = false;
-    for (final session in _snapshot.transferSessions) {
-      if (!current()) return;
-      if (session.state == TransferState.canceled) {
-        retainedSessions.add(session);
-        continue;
-      }
-      if (session.state == TransferState.preparing) {
-        final peerId = session.peerDeviceIds.firstOrNull;
-        if (peerId != null && session.messageId.isNotEmpty) {
-          _updateMessageState(peerId, session.messageId, DeliveryState.failed);
-        }
-        appendDebugLog(
-          'Preparation for ${session.id} was interrupted; source was not sent.',
-        );
-        continue;
-      }
-      if (session.state == TransferState.completed &&
-          session.sourceKind == TransferSourceKind.originalPath) {
-        final path = session.sourcePath;
-        if (path != null && await File(path).exists()) {
-          retainedSessions.add(session);
-        }
-        continue;
-      }
-      final peerId = session.peerDeviceIds.firstOrNull;
-      final contact = peerId == null ? null : _contactByDeviceId(peerId);
-      if (peerId == null ||
-          contact == null ||
-          _messageById(session.chatDeviceId ?? peerId, session.messageId) ==
-              null ||
-          session.attachment.fileHashBase64.isEmpty) {
-        continue;
-      }
-      final pending = session.direction == TransferDirection.outbound
-          ? recovery.restoreOutgoing(session, contact)
-          : recovery.restore(session, contact);
-      final restored = pending is Future<TransferSession?>
-          ? await pending
-          : pending;
-      if (restored == null || !current()) return;
-      retainedSessions.add(restored);
-      if (!identical(restored, session)) restoredSessionsChanged = true;
-    }
-    if (!current()) return;
-    if (restoredSessionsChanged ||
-        retainedSessions.length != _snapshot.transferSessions.length) {
-      _snapshot = _snapshot.copyWith(transferSessions: retainedSessions);
-      await _saveSnapshotSilently(notify: false);
-      if (!current()) return;
-    }
-    await _finishAttachmentInventory(inventory, current);
   }
 
   /// Debug transfer authorizations and result completers are intentionally
@@ -15194,7 +15143,7 @@ class MessengerController extends ChangeNotifier {
       attachment: provisionalDescriptor,
       albumId: albumId,
     );
-    _upsertMessage(contact.deviceId, message);
+    if (!_upsertMessage(contact.deviceId, message)) return;
     _preparationProgressBytes[attachmentId] = 0;
     _upsertTransferSession(
       TransferSession(
@@ -15214,37 +15163,17 @@ class MessengerController extends ChangeNotifier {
         lanOnly: forceLanOnly,
       ),
     );
-    bool ownsRow() {
-      final row = _messageById(contact.deviceId, message.id);
-      return row != null && !row.deleted &&
-          row.state != DeliveryState.canceled &&
-          row.attachment?.id == attachmentId;
-    }
-
-    bool preparing() => current() &&
+    final copy = _LiveFile.copy(this, contact, message);
+    bool preparing() =>
+        current() &&
         !_canceledTransferPreparations.contains(attachmentId) &&
-        _transferSessionById(attachmentId)?.state == TransferState.preparing &&
-        ownsRow();
-
-    Future<void> discardPreparation() async {
-      if (!identical(owner, appModeOwner)) return;
-      final session = _transferSessionById(attachmentId);
-      if (session?.state == TransferState.canceled) return;
-      if (ownsRow()) {
-        _deleteMessage(contact.deviceId, message.id);
-      } else if (session?.state == TransferState.preparing) {
-        _removeTransferSession(attachmentId);
-      } else {
-        return;
-      }
-      await _saveSnapshotSilently(notify: true);
-    }
+        copy.decide(LiveFileStep.copy) == LiveFileAction.prepare;
 
     final _PreparedAttachmentSource prepared;
     try {
       await _saveSnapshotSilently(notify: true);
       if (!preparing()) {
-        await discardPreparation();
+        await copy.discard();
         return;
       }
       prepared = await _prepareOutboundAttachmentSource(
@@ -15266,19 +15195,18 @@ class MessengerController extends ChangeNotifier {
       );
       if (!preparing()) {
         await _discardPrivateSpool(attachmentId, prepared);
-        await discardPreparation();
+        await copy.discard();
         return;
       }
     } catch (_) {
       final stale = !preparing();
-      await discardPreparation();
+      await copy.discard();
       if (stale) return;
       rethrow;
     } finally {
       _preparationProgressBytes.remove(attachmentId);
       _canceledTransferPreparations.remove(attachmentId);
     }
-    _locallyAvailableAttachments.add(attachmentId);
     final descriptor = AttachmentDescriptor(
       id: provisionalDescriptor.id,
       fileName: provisionalDescriptor.fileName,
@@ -15299,8 +15227,14 @@ class MessengerController extends ChangeNotifier {
       voiceMetadata: provisionalDescriptor.voiceMetadata,
       createdAt: createdAt,
     );
-    message = message.copyWith(attachment: descriptor);
-    _upsertMessage(contact.deviceId, message);
+    // A caption or reaction can change while the private copy is written.
+    message = copy.row!.copyWith(attachment: descriptor);
+    if (!_upsertMessage(contact.deviceId, message)) {
+      await _discardPrivateSpool(attachmentId, prepared);
+      await copy.discard();
+      return;
+    }
+    _locallyAvailableAttachments.add(attachmentId);
     // The account's other devices show it too (and fetch it from here).
     if (debugTest == null) _syncSentMessage(contact.deviceId, message);
     final outboundState = _OutboundAttachmentState(
@@ -15354,9 +15288,14 @@ class MessengerController extends ChangeNotifier {
     _markRuntimeActivity();
     await _saveSnapshotSilently(notify: true);
 
-    if (!identical(_outboundAttachments[attachmentId], outboundState)) return;
-    if (!current() || !ownsRow()) {
-      await discardPreparation();
+    if (!identical(owner, appModeOwner) ||
+        !identical(_outboundAttachments[attachmentId], outboundState)) {
+      return;
+    }
+    final turn = _LiveFile.send(this, outboundState);
+    final action = turn.decide(LiveFileStep.enqueue);
+    if (action != LiveFileAction.queue) {
+      await turn.release(action);
       return;
     }
 
@@ -16020,166 +15959,6 @@ class MessengerController extends ChangeNotifier {
     if (wasIdle) _reschedulePolling();
     unawaited(_dispatchAttachmentOffer(contact, state));
     notifyListeners();
-  }
-
-  /// Encrypts + delivers the attachment_offer envelope for [state]. On
-  /// failure the active slot is freed and the local message flips to
-  /// Failed; the next queued item gets a chance to dispatch.
-  Future<void> _dispatchAttachmentOffer(
-    ContactRecord contact,
-    _OutboundAttachmentState state,
-  ) async {
-    if (!hasIdentity) {
-      _clearActiveOutbound(contact.deviceId, state.descriptor.id);
-      _pumpOutboundQueue(contact);
-      return;
-    }
-    final descriptor = state.descriptor;
-    final owner = appModeOwner;
-    bool ownsState() => owner != null &&
-        identical(owner, appModeOwner) &&
-        identical(_outboundAttachments[descriptor.id], state);
-
-    bool valid() => ownsState() &&
-        !state.paused &&
-        _isActiveOutbound(contact.deviceId, descriptor.id) &&
-        _acceptedFileRecipient(state.recipient) != null &&
-        _attachmentRecipientCurrent(contact);
-
-    Future<void> retireIfReplaced() async {
-      if (!ownsState() || _attachmentRecipientCurrent(state.recipient)) return;
-      final session = _transferSessionById(descriptor.id);
-      state.retainedTrial?.cancel();
-      _outboundRetryTimers.remove(descriptor.id)?.cancel();
-      _dropLeftBlobs(descriptor.id);
-      _outboundAttachments.remove(descriptor.id);
-      _clearActiveOutbound(contact.deviceId, descriptor.id);
-      _setTransferSessionState(descriptor.id, TransferState.canceled, notify: false);
-      if (_messageById(contact.deviceId, state.messageId)?.attachment?.id ==
-          descriptor.id) {
-        _updateMessageState(contact.deviceId, state.messageId, DeliveryState.canceled);
-      }
-      final closing = state.closeFile().catchError((Object error) {
-        appendDebugLog('Retiring an attachment failed: ${error.runtimeType}');
-      });
-      await _saveSnapshotSilently(notify: true);
-      await closing;
-      if (session != null) {
-        await _reclaimRetiredSpool(session, () => identical(owner, appModeOwner));
-      }
-      if (!identical(owner, appModeOwner)) return;
-      final live = _indexedContactByDeviceId(contact.deviceId);
-      if (live != null) _pumpOutboundQueue(live);
-    }
-
-    if (!ownsState()) return;
-    final accepted = _acceptedFileRecipient(state.recipient);
-    if (accepted != null) contact = accepted;
-    final message = _messageById(contact.deviceId, state.messageId);
-    if (message == null || message.deleted ||
-        message.attachment?.id != descriptor.id) {
-      // Parent ChatMessage was deleted between enqueue + dispatch.
-      _outboundRetryTimers.remove(descriptor.id)?.cancel();
-      _closeRemovedOutbound(descriptor.id);
-      _clearActiveOutbound(contact.deviceId, descriptor.id);
-      _pumpOutboundQueue(contact);
-      return;
-    }
-    if (!valid()) {
-      await retireIfReplaced();
-      return;
-    }
-    try {
-      final me = _requireIdentity();
-      // Keep encryption inside the queue's recovery boundary too: crypto
-      // worker failures must free this slot just like route failures.
-      final lanHint = _localLanDirectHintPayload(contact);
-      final debugTest = _outboundDebugAttachmentTests[descriptor.id];
-      final envelope = await _crypto.encryptPayloadEnvelope(
-        kind: 'attachment_offer',
-        messageId: _randomId('aoff'),
-        conversationId: message.conversationId,
-        senderAccountId: me.accountId,
-        senderDeviceId: me.deviceId,
-        recipientDeviceId: contact.deviceId,
-        contact: contact,
-        plaintext: jsonEncode({
-          'descriptor': descriptor.toJson(),
-          'parentMessageId': message.id,
-          'caption': message.body,
-          if (message.albumId != null) 'albumId': message.albumId,
-          if (_videoPosters[descriptor.id] != null &&
-              _videoPosters[descriptor.id]!.length <= 32 * 1024)
-            'posterBase64': base64Encode(_videoPosters[descriptor.id]!),
-          if (debugTest != null) 'debugFileTest': debugTest.toJson(),
-          ...lanHint,
-        }),
-        createdAt: message.createdAt,
-      );
-      void check() {
-        if (!valid()) {
-          throw const TransportSendCancelled('Attachment recipient changed.');
-        }
-      }
-
-      check();
-      final route = await _deliverToContact(
-        beforeHandoff: check,
-        contact: contact,
-        recipientDeviceId: contact.deviceId,
-        envelope: envelope,
-        allowRelayedPaths:
-            debugTest?.irohOnly != true || debugTest?.allowIrohRelay == true,
-        allowLegacyRoutes: debugTest?.irohOnly != true,
-        allowedUnifiedKinds: debugTest?.irohOnly == true
-            ? {TransportKind.iroh}
-            : null,
-      );
-      if (!valid()) {
-        await retireIfReplaced();
-        return;
-      }
-      _updateMessageState(
-        contact.deviceId,
-        message.id,
-        route.kind == PeerRouteKind.lan
-            ? DeliveryState.local
-            : DeliveryState.relayed,
-        route: route,
-      );
-      if (state.retainedTrial case final trial?) {
-        unawaited(trial._dispatch(state));
-      }
-      if (relayCopyAnnounced(descriptor.id)) {
-        await _repeatRelayAnnouncement(contact, state);
-        if (!valid()) {
-          await retireIfReplaced();
-          return;
-        }
-        if (relayCopyAnnounced(descriptor.id)) {
-          _parkRelayCopy(contact, state);
-          return;
-        }
-      }
-      _scheduleBlobLeave(
-        contact,
-        state,
-        viaRelay: route.transportKind == TransportKind.conestRelay &&
-            route.kind == PeerRouteKind.relay,
-      );
-    } catch (error) {
-      if (!valid()) {
-        await retireIfReplaced();
-        return;
-      }
-      state.retainedTrial?.cancel();
-      _statusMessage = 'Attachment is waiting for a route: $error';
-      appendDebugLog(
-        'sendAttachment offer failed for ${descriptor.id} '
-        '(${descriptor.fileName}): $error',
-      );
-      _scheduleOutboundReconnect(contact, state, error.toString());
-    }
   }
 
   void _armOutboundStallTimer(
@@ -18991,22 +18770,7 @@ class MessengerController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    final contact = _contactByDeviceId(state.peerDeviceId);
-    if (contact == null) return;
-    state.autoRetries = 0;
-    state.servedBlocks.clear();
-    state.peerReceivedCount = null;
-    state.peerReceivedBytes = null;
-    state.peerProgressAt = null;
-    _updateMessageState(
-      state.peerDeviceId,
-      state.messageId,
-      DeliveryState.pending,
-    );
-    appendDebugLog('User tapped retry for $attachmentId — re-enqueueing.');
-    _enqueueOutbound(contact, attachmentId);
-    _pumpOutboundQueue(contact);
-    notifyListeners();
+    _retryOutgoingFile(state);
   }
 
   Future<void> deleteMessage({
@@ -29447,6 +29211,7 @@ class MessengerController extends ChangeNotifier {
       final health = _routeHealthTracker.healthFor(route);
       return health != null &&
           health.available &&
+          !health.checkedAt.isAfter(now) &&
           now.difference(health.checkedAt.toUtc()) <
               const Duration(minutes: 10);
     });
@@ -29460,16 +29225,7 @@ class MessengerController extends ChangeNotifier {
         _cable?.allowsScopedFile(endpoint.host, endpoint.port) != true) {
       return false;
     }
-    if (endpoint.demotedUntil != null &&
-        endpoint.demotedUntil!.isAfter(DateTime.now().toUtc())) {
-      return false;
-    }
-    // nightly.12: freshness cap 5 min → 30 min via `_lanDirectFreshness`.
-    if (DateTime.now().toUtc().difference(endpoint.cachedAt) >
-        _lanDirectFreshness) {
-      return false;
-    }
-    return true;
+    return endpoint.usableAt(DateTime.now().toUtc(), _lanDirectFreshness);
   }
 
   /// Parses the LAN-direct hint embedded in incoming `attachment_offer`

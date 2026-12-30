@@ -34,6 +34,28 @@ Future<int> _putRaw(int port, RelayEnvelope envelope, HttpClient client) async {
 }
 
 void main() {
+  test('clock correction never revives or extends a LAN endpoint', () {
+    final sent = DateTime.utc(2026, 12, 30);
+    const lifetime = Duration(minutes: 30);
+    const tick = Duration(microseconds: 1);
+    final endpoint = LanDirectEndpoint(
+      host: '10.0.0.5',
+      port: 7117,
+      cachedAt: sent,
+    );
+    expect(endpoint.usableAt(sent.subtract(tick), lifetime), isFalse);
+    expect(endpoint.usableAt(sent, lifetime), isTrue);
+    final deadline = sent.add(lifetime);
+    expect(endpoint.usableAt(deadline, lifetime), isTrue);
+    expect(endpoint.usableAt(deadline.add(tick), lifetime), isFalse);
+    endpoint.demotedUntil = deadline;
+    expect(endpoint.usableAt(deadline.subtract(tick), lifetime), isFalse);
+    expect(endpoint.usableAt(deadline, lifetime), isTrue);
+    expect(endpoint.usableAt(deadline.add(tick), lifetime), isFalse);
+    expect(endpoint.demotedUntil, deadline);
+    expect(endpoint.cachedAt, sent);
+  });
+
   test(
     'an authenticated cable keeps its numeric zone only on the socket',
     () async {

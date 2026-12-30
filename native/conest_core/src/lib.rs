@@ -27,6 +27,8 @@ pub mod conversation_attachment_cancel;
 pub mod conversation_attachment_manual;
 pub mod conversation_attachment_restore;
 pub mod conversation_attachment_send;
+pub mod conversation_attachment_journal;
+pub mod conversation_attachment_live;
 pub mod conversation_rewrite;
 pub mod conversation_ordered_read;
 pub mod conversation_text_retry;

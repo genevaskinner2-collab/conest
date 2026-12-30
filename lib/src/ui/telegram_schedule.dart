@@ -67,9 +67,9 @@ class TelegramScheduleScreen extends StatefulWidget {
 
 // A second review of the same message must not revive the first confirmation.
 final class _ScheduleReview {
-  _ScheduleReview.sendNow(this.row) : target = null;
-  _ScheduleReview.reschedule(this.row, DateTime when) : target = when;
+  _ScheduleReview(this.row, this.action, [this.target]);
   final TelegramScheduledMessage row;
+  final TelegramScheduleAction action;
   final DateTime? target;
 }
 
@@ -109,7 +109,10 @@ class _ScheduleScreenState extends State<TelegramScheduleScreen> {
         _review = null;
         _rows = const [];
       });
-    } else if (!widget.schedule.chat.canPost && _review != null) {
+    } else if (_review != null &&
+        (!widget.schedule.chat.canPost ||
+            _review!.action == TelegramScheduleAction.cancelSending &&
+                !widget.schedule.canCancelSending(_review!.row))) {
       setState(() => _review = null);
     }
   }
@@ -133,7 +136,7 @@ class _ScheduleScreenState extends State<TelegramScheduleScreen> {
 
   Future<void> _choose(
     TelegramScheduledMessage selected, {
-    bool now = false,
+    TelegramScheduleAction action = TelegramScheduleAction.reschedule,
   }) async {
     bool valid() =>
         _visible &&
@@ -143,9 +146,14 @@ class _ScheduleScreenState extends State<TelegramScheduleScreen> {
         _rows.contains(selected) &&
         widget.schedule.chat.canPost;
     if (!valid()) return;
-    if (now) {
-      if (!widget.canaryFeatures || !selected.canSendNow) return;
-      setState(() => _review = _ScheduleReview.sendNow(selected));
+    if (action != TelegramScheduleAction.reschedule) {
+      if (!widget.canaryFeatures ||
+          (action == TelegramScheduleAction.sendNow
+              ? !selected.canSendNow
+              : !widget.schedule.canCancelSending(selected))) {
+        return;
+      }
+      setState(() => _review = _ScheduleReview(selected, action));
       return;
     }
     final target = await pickTelegramTime(
@@ -154,7 +162,7 @@ class _ScheduleScreenState extends State<TelegramScheduleScreen> {
       previous: selected.time,
     );
     if (!valid() || target == null || target == selected.time) return;
-    setState(() => _review = _ScheduleReview.reschedule(selected, target));
+    setState(() => _review = _ScheduleReview(selected, action, target));
   }
 
   Future<void> _confirm(_ScheduleReview review) async {
@@ -168,15 +176,22 @@ class _ScheduleScreenState extends State<TelegramScheduleScreen> {
     setState(() => _busy = true);
     var result = TelegramScheduleResult.unavailable;
     try {
-      if (target == null) {
-        result = await widget.schedule.sendNow(selected, stillCurrent: valid);
-      } else if (await widget.schedule.reschedule(
-        selected,
-        target,
-        stillCurrent: valid,
-      )) {
-        result = TelegramScheduleResult.accepted;
-      }
+      result = switch (review.action) {
+        TelegramScheduleAction.cancelSending =>
+          await widget.schedule.cancelSending(selected, stillCurrent: valid),
+        TelegramScheduleAction.sendNow => await widget.schedule.sendNow(
+          selected,
+          stillCurrent: valid,
+        ),
+        TelegramScheduleAction.reschedule =>
+          await widget.schedule.reschedule(
+                selected,
+                target!,
+                stillCurrent: valid,
+              )
+              ? TelegramScheduleResult.accepted
+              : TelegramScheduleResult.unavailable,
+      };
     } catch (_) {
       // The confirmation is spent even if the permission check failed.
     }
@@ -185,7 +200,10 @@ class _ScheduleScreenState extends State<TelegramScheduleScreen> {
       final labels = l10nOf(context);
       final status = switch (result) {
         TelegramScheduleResult.unavailable => labels.telegramStaleTarget,
-        TelegramScheduleResult.unconfirmed => labels.telegramPollUnconfirmed,
+        TelegramScheduleResult.unconfirmed =>
+          review.action == TelegramScheduleAction.cancelSending
+              ? labels.telegramJoinUnknown
+              : labels.telegramPollUnconfirmed,
         TelegramScheduleResult.accepted =>
           target == null
               ? null
@@ -210,6 +228,13 @@ class _ScheduleScreenState extends State<TelegramScheduleScreen> {
     final labels = l10nOf(context);
     final review = _review;
     final target = review?.target;
+    final cancelling = review?.action == TelegramScheduleAction.cancelSending;
+    final action = switch (review?.action) {
+      TelegramScheduleAction.cancelSending => labels.menuCancelSending,
+      TelegramScheduleAction.sendNow => labels.uiSendNowDAE330,
+      TelegramScheduleAction.reschedule => labels.uiReschedule34B2DC,
+      null => '',
+    };
     final active = _active;
     return Scaffold(
       appBar: AppBar(
@@ -249,7 +274,7 @@ class _ScheduleScreenState extends State<TelegramScheduleScreen> {
                   Text(review.row.message.content.text),
                   const SizedBox(height: 16),
                   Text(
-                    '${_time(review.row.time!)} → ${target == null ? labels.uiSendNowDAE330 : _time(target)}',
+                    '${_time(review.row.time!)} → ${target == null ? action : _time(target)}',
                   ),
                   const SizedBox(height: 16),
                   OverflowBar(
@@ -262,18 +287,23 @@ class _ScheduleScreenState extends State<TelegramScheduleScreen> {
                             setState(() => _review = null);
                           }
                         },
-                        child: Text(labels.actionCancel),
+                        child: Text(
+                          cancelling ? labels.actionBack : labels.actionCancel,
+                        ),
                       ),
                       FilledButton(
-                        key: target == null
-                            ? const ValueKey('telegram-confirm-send-now')
-                            : const ValueKey('telegram-confirm-reschedule'),
+                        key: switch (review.action) {
+                          TelegramScheduleAction.cancelSending =>
+                            const ValueKey('telegram-confirm-cancel-scheduled'),
+                          TelegramScheduleAction.sendNow => const ValueKey(
+                            'telegram-confirm-send-now',
+                          ),
+                          TelegramScheduleAction.reschedule => const ValueKey(
+                            'telegram-confirm-reschedule',
+                          ),
+                        },
                         onPressed: () => _confirm(review),
-                        child: Text(
-                          target == null
-                              ? labels.uiSendNowDAE330
-                              : labels.uiReschedule34B2DC,
-                        ),
+                        child: Text(action),
                       ),
                     ],
                   ),
@@ -311,13 +341,32 @@ class _ScheduleScreenState extends State<TelegramScheduleScreen> {
                                   ),
                                   icon: const Icon(Icons.send_outlined),
                                   tooltip: labels.uiSendNowDAE330,
-                                  onPressed: () => _choose(row, now: true),
+                                  onPressed: () => _choose(
+                                    row,
+                                    action: TelegramScheduleAction.sendNow,
+                                  ),
                                 ),
                               IconButton(
                                 icon: const Icon(Icons.edit_calendar_outlined),
                                 tooltip: labels.uiReschedule34B2DC,
                                 onPressed: () => _choose(row),
                               ),
+                              if (widget.canaryFeatures &&
+                                  widget.schedule.canCancelSending(row))
+                                IconButton(
+                                  key: ValueKey(
+                                    'telegram-scheduled-cancel-${row.message.id}',
+                                  ),
+                                  icon: const Icon(
+                                    Icons.cancel_schedule_send_outlined,
+                                  ),
+                                  tooltip: labels.menuCancelSending,
+                                  onPressed: () => _choose(
+                                    row,
+                                    action:
+                                        TelegramScheduleAction.cancelSending,
+                                  ),
+                                ),
                             ],
                           )
                         : null,

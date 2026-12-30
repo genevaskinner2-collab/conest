@@ -94,6 +94,71 @@ final class MatrixTextAttempt {
   }
 }
 
+/// An edit belongs to one visible version of a file. The SDK looks up the
+/// original attachment so the editor never sends its path, URL or key.
+final class MatrixCaptionEdit {
+  MatrixCaptionEdit._(this._client, this._roomId, this._item)
+    : _session = _client.sessionIncarnation!,
+      _membership = _client.roomIncarnation(_roomId)!,
+      _revision = _item.contentRevision,
+      fileName = _item.fileName!,
+      caption = _item.attachmentCaption;
+
+  final MatrixClientService _client;
+  final String _roomId;
+  final MatrixTimelineItem _item;
+  final Object _session;
+  final Object _membership;
+  final int _revision;
+  final String fileName;
+  final String? caption;
+  bool _sending = false;
+  bool _sent = false;
+  String? _lastCaption;
+  String? _transaction;
+
+  bool get current =>
+      !_sent &&
+      identical(_session, _client.sessionIncarnation) &&
+      identical(_membership, _client.roomIncarnation(_roomId)) &&
+      identical(_client.loadedTimeline(_roomId)?[_item.eventId], _item) &&
+      _revision == _item.contentRevision;
+
+  bool canSave(String? next) =>
+      current &&
+      !_sending &&
+      next != caption &&
+      next != fileName &&
+      (next == null || next.trim().isNotEmpty);
+
+  Future<void> save(String? next) async {
+    if (!canSave(next) || !_client.canEditCaption(_roomId, _item)) {
+      throw StateError('This Matrix caption is no longer editable.');
+    }
+    // Reuse the transaction after a lost response only for the same edit.
+    if (_transaction == null || next != _lastCaption) {
+      _transaction = _transactionId();
+      _lastCaption = next;
+    }
+    _sending = true;
+    try {
+      final result = await _client._api.request('edit_attachment_caption', {
+        'roomId': _roomId,
+        'eventId': _item.eventId,
+        'caption': next, // Explicit null removes an existing caption.
+        'transaction': _transaction,
+      });
+      final eventId = result['eventId'];
+      if (eventId is! String || eventId.isEmpty) {
+        throw StateError('Missing Matrix edit confirmation.');
+      }
+      _sent = true;
+    } finally {
+      _sending = false;
+    }
+  }
+}
+
 /// A single-use confirmation tied to one Matrix login. A lost response
 /// cannot be retried by resubmitting the same review.
 final class MatrixRoomPlan {
@@ -559,6 +624,7 @@ class MatrixClientService extends ChangeNotifier {
   bool get supportsThreads => _threads;
   bool _attachmentReplies = false;
   bool _attachmentCaptions = false;
+  bool _attachmentCaptionEdits = false;
   bool get supportsAttachmentCaptions => signedIn && _attachmentCaptions;
   bool _directHandoffs = false;
   bool _reviewedLeave = false;
@@ -927,6 +993,7 @@ class MatrixClientService extends ChangeNotifier {
       _threads = _messageCommands && started['threads'] == 1;
       _attachmentReplies = started['attachmentReplies'] == 1;
       _attachmentCaptions = started['attachmentCaptions'] == 1;
+      _attachmentCaptionEdits = started['attachmentCaptionEdits'] == 1;
       _notificationSupport = started['notifications'] == 1;
       _roomAlerts = started['roomAlerts'] == 1;
       _shareTyping = started['shareTyping'] == 1;
@@ -1051,6 +1118,7 @@ class MatrixClientService extends ChangeNotifier {
     _threads = false;
     _attachmentReplies = false;
     _attachmentCaptions = false;
+    _attachmentCaptionEdits = false;
     _directHandoffs = false;
     _reviewedLeave = false;
     _roomMembers = false;
@@ -1445,6 +1513,23 @@ class MatrixClientService extends ChangeNotifier {
         'eventId': eventId,
         'reason': ?reason,
       });
+
+  bool canEditCaption(String roomId, MatrixTimelineItem item) =>
+      _attachmentCaptionEdits &&
+      signedIn &&
+      sessionIncarnation != null &&
+      roomIncarnation(roomId) != null &&
+      room(roomId)?.invited == false &&
+      userId == item.sender &&
+      item.sender.isNotEmpty &&
+      loadedTimeline(roomId)?.canEditAttachment(item) == true;
+
+  MatrixCaptionEdit? prepareCaptionEdit(
+    String roomId,
+    MatrixTimelineItem item,
+  ) => canEditCaption(roomId, item)
+      ? MatrixCaptionEdit._(this, roomId, item)
+      : null;
 
   bool canReplyWithAttachment(
     String roomId, {

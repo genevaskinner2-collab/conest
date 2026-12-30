@@ -11,6 +11,18 @@ final class _StartupInventory {
   final VaultSnapshot source;
   final Object? mailbox;
   final Directory root;
+  late final journals = JournalPlan(source.transferSessions.length, (index) {
+    final session = source.transferSessions[index];
+    return journalClaim(
+      state: session.state.index,
+      legacy: session.attachment.protocolVersion < 2,
+      original: session.sourceKind == TransferSourceKind.originalPath,
+      outbound: session.direction == TransferDirection.outbound,
+      routable:
+          session.peerDeviceIds.isNotEmpty &&
+          session.attachment.fileHashBase64.isNotEmpty,
+    );
+  });
   late final cache = Directory(p.join(root.path, 'cache'));
   late final partial = Directory(p.join(root.path, 'partial'));
   final sampled = DateTime.now();
@@ -173,7 +185,119 @@ Future<bool> _realDirectory(Directory directory) async =>
     await FileSystemEntity.type(directory.path, followLinks: false) ==
     FileSystemEntityType.directory;
 
+extension _InterruptedJournal on _TransferRecovery {
+  JournalAction retire(TransferSession session, {required bool legacy}) {
+    final unique = _current(session);
+    final peer = session.peerDeviceIds.singleOrNull;
+    final outbound = session.direction == TransferDirection.outbound;
+    final parent =
+        unique &&
+            peer != null &&
+            session.chatDeviceId == null &&
+            session.id == session.attachment.id &&
+            session.messageId.isNotEmpty
+        ? controller._findFileParent(
+            peer,
+            session.messageId,
+            session.attachment,
+            outbound: outbound,
+            completeOrdinals: (_counts[peer] ?? 0) >= 16,
+          )
+        : null;
+    final action = settleJournal(
+      parent: parent?.action ?? CanceledParent.missing,
+      duplicate: parent?.duplicate ?? false,
+      outbound: outbound,
+      unique: unique,
+      direct:
+          parent != null &&
+          parent.ordinal >= 0 &&
+          parent.chat.messages[parent.ordinal].attachment?.protocolVersion ==
+              session.attachment.protocolVersion,
+      legacy: legacy,
+    );
+    if (action == JournalAction.cancel || action == JournalAction.fail) {
+      if (!_current(session)) return JournalAction.drop;
+      controller._updateMessageState(
+        peer!,
+        session.messageId,
+        action == JournalAction.cancel
+            ? DeliveryState.canceled
+            : DeliveryState.failed,
+      );
+    }
+    return action;
+  }
+}
+
 extension _ConversationStartup on MessengerController {
+  Future<void> _recoverTransferJournal(bool Function() live) async {
+    final inventory = await _prepareAttachmentInventory(live);
+    if (inventory == null || !live()) return;
+    final held = inventory.source.transferSessions;
+    // A user action or inbound transfer may publish a different list while
+    // a source is being inspected. Never replace that list with old rows.
+    bool current() => live() && identical(held, _snapshot.transferSessions);
+    if (!current()) return;
+    final recovery = _TransferRecovery(this, inventory, current);
+    final retained = <TransferSession>[];
+    var changed = false;
+    for (var index = 0; index < held.length; index++) {
+      if (!current()) return;
+      final session = held[index];
+      final action = inventory.journals[index];
+      switch (action) {
+        case JournalAction.keep:
+          retained.add(session);
+        case JournalAction.drop:
+          continue;
+        case JournalAction.interrupted:
+          recovery.retire(session, legacy: false);
+          if (!current()) return;
+          appendDebugLog(
+            'Preparation for ${session.id} was interrupted; source was not sent.',
+          );
+        case JournalAction.original:
+          final path = session.sourcePath;
+          if (path != null && await File(path).exists()) {
+            if (!current()) return;
+            retained.add(session);
+          }
+        case JournalAction.incoming:
+        case JournalAction.outgoing:
+          final peer = session.peerDeviceIds.first;
+          final contact = _contactByDeviceId(peer);
+          if (contact == null ||
+              _messageById(session.chatDeviceId ?? peer, session.messageId) ==
+                  null) {
+            continue;
+          }
+          final pending = action == JournalAction.outgoing
+              ? recovery.restoreOutgoing(session, contact)
+              : recovery.restore(session, contact);
+          final restored = pending is Future<TransferSession?>
+              ? await pending
+              : pending;
+          if (restored == null || !current()) return;
+          retained.add(restored);
+          if (!identical(restored, session)) changed = true;
+        case JournalAction.migrate:
+        case JournalAction.cancel:
+        case JournalAction.fail:
+          // A legacy entry appeared while its predecessor was being saved.
+          // Leave the new queue untouched for the next recovery pass.
+          return;
+      }
+    }
+    if (!current()) return;
+    if (changed || retained.length != held.length) {
+      _snapshot = _snapshot.copyWith(transferSessions: retained);
+      await _saveSnapshotSilently(notify: false, retryOnFlush: true);
+      if (!live()) return;
+    }
+    await _finishAttachmentInventory(inventory, live);
+  }
+
   Future<_StartupInventory?> _prepareAttachmentInventory(
     bool Function() live,
   ) async {
@@ -200,60 +324,63 @@ extension _ConversationStartup on MessengerController {
     // names after the queue update is durable. Never use a restored path
     // as authority to erase an arbitrary file or a later transfer.
     final retired = <String>{};
-    final legacy = <TransferSession>{
-      for (final session in _snapshot.transferSessions)
-        if (session.attachment.protocolVersion < 2 &&
-            session.state != TransferState.completed &&
-            session.state != TransferState.canceled)
-          session,
-    };
-    if (legacy.isNotEmpty) {
-      for (final session in legacy) {
-        final peer = session.peerDeviceIds.firstOrNull;
-        if (peer != null &&
-            session.messageId.isNotEmpty &&
-            _messageById(peer, session.messageId)?.attachment?.id ==
-                session.id) {
-          _updateMessageState(peer, session.messageId, DeliveryState.canceled);
-        }
-        if (!live()) return null;
-        final path = session.relativePath;
-        if (_ownsTransferSpool(session) ||
-            (session.sourceKind == TransferSourceKind.partialFile &&
-                path ==
-                    p.join(
-                      'partial',
-                      '${attachmentStorageKey(session.id)}.part',
-                    ))) {
-          retired.add(p.normalize(p.join(root.path, path)));
-        }
-        appendDebugLog(
-          'Canceled legacy attachment ${session.id} during protocol-v2 migration. Resend required.',
-        );
-      }
-      if (!live()) return null;
-      _snapshot = _snapshot.copyWith(
-        transferSessions: [
-          for (final entry in _snapshot.transferSessions)
-            if (!legacy.contains(entry)) entry,
-        ],
-      );
-      await _saveSnapshotSilently(notify: false);
-      if (!live()) return null;
-    }
-
-    final scan = _StartupInventory(this, root);
-    final source = scan.source;
-    bool current() =>
-        live() &&
-        _cacheSourceCurrent(source, scan.mailbox) &&
-        identical(source.scheduledMessages, _snapshot.scheduledMessages);
     final reserved = <String>{};
     void protect(String path) {
       reserved.add(path);
       reserved.add('$path.tmp');
     }
 
+    final first = _StartupInventory(this, root);
+    final plan = first.journals;
+    if (plan.hasLegacy) {
+      final held = first.source.transferSessions;
+      bool owned() => live() && identical(held, _snapshot.transferSessions);
+      final recovery = _TransferRecovery(this, first, owned);
+      final retained = <TransferSession>[];
+      for (var index = 0; index < held.length; index++) {
+        final session = held[index];
+        if (plan[index] != JournalAction.migrate) {
+          retained.add(session);
+          continue;
+        }
+        final decision = recovery.retire(session, legacy: true);
+        if (!owned()) return null;
+        final path = session.relativePath;
+        if (session.sourceKind == TransferSourceKind.originalPath &&
+            session.sourcePath != null) {
+          protect(p.normalize(session.sourcePath!));
+        }
+        if (_ownsTransferSpool(session) ||
+            (session.direction == TransferDirection.inbound &&
+                session.sourceKind == TransferSourceKind.partialFile &&
+                path ==
+                    p.join(
+                      'partial',
+                      '${attachmentStorageKey(session.id)}.part',
+                    ))) {
+          final canonical = p.normalize(p.join(root.path, path));
+          if (decision == JournalAction.cancel) {
+            retired.add(canonical);
+          } else {
+            protect(canonical);
+          }
+        }
+        appendDebugLog(
+          'Canceled legacy attachment ${session.id} during protocol-v2 migration. Resend required.',
+        );
+      }
+      if (!owned()) return null;
+      _snapshot = _snapshot.copyWith(transferSessions: retained);
+      await _saveSnapshotSilently(notify: false, retryOnFlush: true);
+      if (!live()) return null;
+    }
+
+    final scan = plan.hasLegacy ? _StartupInventory(this, root) : first;
+    final source = scan.source;
+    bool current() =>
+        live() &&
+        _cacheSourceCurrent(source, scan.mailbox) &&
+        identical(source.scheduledMessages, _snapshot.scheduledMessages);
     for (final session in source.transferSessions) {
       if (session.sourceKind == TransferSourceKind.originalPath &&
           session.sourcePath != null) {

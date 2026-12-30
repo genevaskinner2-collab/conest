@@ -1,5 +1,40 @@
 use conest_core::providers::{Submission, plan};
 
+/// Exact XMPP object size including all tags, or zero to refuse this copy.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_xmpp_v1(
+    size: i64,
+    block: i64,
+    count: i64,
+    advertised: i64,
+    occupied: i64,
+    remaining_ms: i64,
+) -> i64 {
+    let [
+        Ok(size),
+        Ok(block),
+        Ok(count),
+        Ok(advertised),
+        Ok(occupied),
+        Ok(left),
+    ] = [size, block, count, advertised, occupied, remaining_ms].map(u64::try_from)
+    else {
+        return 0;
+    };
+    conest_core::providers::xmpp_bytes(size, block, count, advertised, occupied, left).unwrap_or(0)
+        as i64
+}
+
+#[test]
+fn xmpp_slot_accepts_only_positive_bounded_service_offers() {
+    let size = conest_provider_xmpp_v1;
+    assert_eq!(size(1, 131_072, 1, 17, 15, 900_000), 17);
+    assert_eq!(size(131_073, 131_072, 2, 131_105, 0, 1), 131_105);
+    assert_eq!(size(1, 131_072, 1, -1, 0, 1), 0);
+    assert_eq!(size(1, 131_072, 1, 17, -1, 1), 0);
+    assert_eq!(size(1, 131_072, 1, 17, 0, -1), 0);
+}
+
 /// Milliseconds left in a previously admitted command, or zero to stop.
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_provider_attempt_v1(

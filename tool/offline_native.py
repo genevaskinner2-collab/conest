@@ -48,6 +48,8 @@ BACKENDS = {
     'test/conversation_attachment_manual_test.dart': 'CONEST_CONVERSATION_ATTACHMENT_MANUAL_NATIVE',
     'test/conversation_attachment_restore_test.dart': 'CONEST_CONVERSATION_ATTACHMENT_RESTORE_NATIVE',
     'test/conversation_attachment_send_test.dart': 'CONEST_CONVERSATION_ATTACHMENT_SEND_NATIVE',
+    'test/conversation_attachment_journal_test.dart': 'CONEST_CONVERSATION_ATTACHMENT_JOURNAL_NATIVE',
+    'test/conversation_attachment_live_test.dart': 'CONEST_CONVERSATION_ATTACHMENT_LIVE_NATIVE',
     'test/private_path_test.dart': 'CONEST_MESH_PATH_NATIVE',
     'test/radio_sessions_test.dart': 'CONEST_MESH_RADIO_NATIVE',
     'test/conversation_transfer_test.dart': 'CONEST_CONVERSATION_TRANSFERS_NATIVE',

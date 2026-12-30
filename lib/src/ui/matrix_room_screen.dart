@@ -417,6 +417,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   String? _deferredDraft;
   Object _composerIntent = Object();
   Route<Object>? _roomDialog;
+  MatrixCaptionEdit? _captionEdit;
   bool _leaving = false;
   String? _lastRead;
   late MatrixClientService _boundClient;
@@ -684,7 +685,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       setState(() {});
       return;
     }
-    if (_sending && _roomDialog is DialogRoute<bool> && !_canAttach) {
+    if (_captionEdit?.current == false ||
+        (_sending && _roomDialog is DialogRoute<bool> && !_canAttach)) {
       _closeRoomDialog();
     }
     final partner = _partner;
@@ -1372,6 +1374,120 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     }
   }
 
+  Future<void> _editCaption(Object generation, MatrixTimelineItem item) async {
+    if (!_canAct(generation) || _roomDialog != null || _sending) return;
+    final edit = _client.prepareCaptionEdit(widget.roomId, item);
+    if (edit == null) return;
+    final labels = l10nOf(context);
+    final roomName = _client.room(widget.roomId)?.name ?? widget.roomId;
+    var next = edit.caption;
+    var saving = false;
+    String? failure;
+    late final DialogRoute<Object> dialog;
+    bool active() =>
+        mounted &&
+        identical(generation, _viewGeneration) &&
+        identical(_roomDialog, dialog) &&
+        dialog.isActive;
+    dialog = DialogRoute<Object>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) {
+          Future<void> save() async {
+            final state = WidgetsBinding.instance.lifecycleState;
+            if (!active() ||
+                !dialog.isCurrent ||
+                !_currentView ||
+                _leaving ||
+                (state != null && state != AppLifecycleState.resumed) ||
+                saving ||
+                !edit.canSave(next)) {
+              return;
+            }
+            update(() {
+              saving = true;
+              failure = null;
+            });
+            try {
+              await edit.save(next);
+              if (!active()) return;
+              if (dialog.isCurrent) {
+                dialog.navigator?.pop();
+              } else {
+                dialog.navigator?.removeRoute(dialog);
+              }
+            } catch (error) {
+              if (!active() || !context.mounted) return;
+              update(() {
+                saving = false;
+                failure = _mediaFailure(context, error);
+              });
+            }
+          }
+
+          return AlertDialog(
+            scrollable: true,
+            title: Text(labels.uiCaption3428D9),
+            content: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(roomName),
+                Text(edit.fileName),
+                const SizedBox(height: 12),
+                TextFormField(
+                  key: const ValueKey('matrix-edit-caption'),
+                  initialValue: edit.caption,
+                  autofocus: true,
+                  enabled: !saving,
+                  minLines: 1,
+                  maxLines: 5,
+                  decoration: InputDecoration(
+                    labelText: labels.uiCaption3428D9,
+                    errorText: failure,
+                  ),
+                  onChanged: (value) => update(() {
+                    next = value.trim().isEmpty ? null : value;
+                    failure = null;
+                  }),
+                ),
+                if (saving) const LinearProgressIndicator(),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: saving
+                    ? null
+                    : () {
+                        if (active() && dialog.isCurrent) {
+                          dialog.navigator?.pop();
+                        }
+                      },
+                child: Text(labels.actionCancel),
+              ),
+              FilledButton(
+                key: const ValueKey('matrix-save-caption'),
+                onPressed: !saving && edit.canSave(next) ? save : null,
+                child: Text(
+                  next == null && edit.caption != null
+                      ? labels.uiRemoveE96390
+                      : labels.uiSaveEFC007,
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    _captionEdit = edit;
+    _roomDialog = dialog;
+    try {
+      await Navigator.of(context, rootNavigator: true).push(dialog);
+    } finally {
+      if (identical(_captionEdit, edit)) _captionEdit = null;
+      if (identical(_roomDialog, dialog)) _roomDialog = null;
+    }
+  }
+
   Future<void> _actions(
     Object generation,
     MatrixTimelineItem item,
@@ -1448,7 +1564,11 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
             if (!_sending && available.contains(MessageAction.edit))
               ListTile(
                 leading: const Icon(Icons.edit_outlined),
-                title: Text(l10nOf(context).menuEdit),
+                title: Text(
+                  item.kind == MatrixItemKind.text
+                      ? l10nOf(context).menuEdit
+                      : l10nOf(context).uiCaption3428D9,
+                ),
                 onTap: () => Navigator.pop(context, 'edit'),
               ),
             if (available.contains(MessageAction.deleteForEveryone))
@@ -1493,6 +1613,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
           _startReply(item);
         case 'edit':
           if (_sending) return;
+          if (kindAtOpen != MatrixItemKind.text) {
+            await _editCaption(generation, item);
+            return;
+          }
           setState(() {
             _composerIntent = Object();
             _retry = null;
@@ -1659,6 +1783,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     final dialog = _roomDialog;
     if (dialog == null) return;
     _roomDialog = null;
+    _captionEdit = null;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (dialog.isActive) dialog.navigator?.removeRoute(dialog);
     });
@@ -2289,14 +2414,7 @@ String _shortName(String userId) {
       : userId;
 }
 
-// A Matrix media body is a caption only when a distinct filename is set.
-// Old senders often set body alone or repeat the filename in both fields.
-bool _hasCaption(MatrixTimelineItem item) =>
-    item.fileName?.isNotEmpty == true &&
-    item.fileName != item.body &&
-    item.body.isNotEmpty;
-
-String _mediaLabel(MatrixTimelineItem item) => _hasCaption(item)
+String _mediaLabel(MatrixTimelineItem item) => item.attachmentCaption != null
     ? '${item.body} · ${item.fileName}'
     : item.fileName?.isNotEmpty == true
     ? item.fileName!
@@ -2674,7 +2792,7 @@ class _MatrixBubble extends StatelessWidget {
             ),
           _content(context, foreground, meta),
           if (item.media != null &&
-              _hasCaption(item) &&
+              item.attachmentCaption != null &&
               (item.kind == MatrixItemKind.image ||
                   item.kind == MatrixItemKind.file ||
                   item.kind == MatrixItemKind.audio ||

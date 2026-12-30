@@ -11,6 +11,8 @@ typedef _Schedule = int Function(Pointer<Int64>, int, int, Pointer<Uint32>);
 
 enum TelegramScheduleResult { accepted, unavailable, unconfirmed }
 
+enum TelegramScheduleAction { reschedule, sendNow, cancelSending }
+
 final class TelegramScheduledMessage {
   TelegramScheduledMessage._(
     this.message,
@@ -132,7 +134,7 @@ final class TelegramSchedule {
         (grouped ? 16 : 0) |
         (managed ? 32 : 0) |
         (row.sendState == TgSendState.sent ? 0 : 64);
-    // Send now requires the complete payload to be visible in the review.
+    // Send now and cancellation require a complete, visible payload.
     // Rescheduling an existing post keeps its original formatting and links.
     final content = raw['content'];
     final text = content is Map ? content['text'] : null;
@@ -236,6 +238,7 @@ final class TelegramSchedule {
   }) async =>
       await _change(
         selected,
+        TelegramScheduleAction.reschedule,
         when.millisecondsSinceEpoch ~/ 1000,
         stillCurrent,
       ) ==
@@ -246,25 +249,54 @@ final class TelegramSchedule {
   Future<TelegramScheduleResult> sendNow(
     TelegramScheduledMessage selected, {
     required bool Function() stillCurrent,
-  }) => _change(selected, null, stillCurrent);
+  }) => _change(selected, TelegramScheduleAction.sendNow, null, stillCurrent);
+
+  bool canCancelSending(TelegramScheduledMessage row) =>
+      current &&
+      chat.canPost &&
+      chat.kind != TgChatKind.channel &&
+      row.message.chatId == chat.id &&
+      row.editable &&
+      row._plain &&
+      row._seconds > _now &&
+      client.separateFromHistory(chat, row.message.id);
+
+  /// Cancel only the selected future server schedule. TDLib distinguishes
+  /// scheduled IDs from delivered IDs. Never revoke, send or recreate a row.
+  Future<TelegramScheduleResult> cancelSending(
+    TelegramScheduledMessage selected, {
+    required bool Function() stillCurrent,
+  }) => _change(
+    selected,
+    TelegramScheduleAction.cancelSending,
+    null,
+    stillCurrent,
+  );
 
   Future<TelegramScheduleResult> _change(
     TelegramScheduledMessage selected,
+    TelegramScheduleAction action,
     int? seconds,
     bool Function() stillCurrent,
   ) async {
+    final cancel = action == TelegramScheduleAction.cancelSending;
+    bool eligible(TelegramScheduledMessage row, int now) => switch (action) {
+      TelegramScheduleAction.cancelSending => canCancelSending(row),
+      TelegramScheduleAction.sendNow => row.canSendNow,
+      TelegramScheduleAction.reschedule =>
+        seconds != null &&
+            seconds > now &&
+            seconds <= 0x7fffffff &&
+            seconds <= now + 365 * 86400 &&
+            seconds != row._seconds,
+    };
     bool valid() {
       final now = _now;
       return current &&
           chat.canPost &&
           stillCurrent() &&
           selected._seconds > now &&
-          (seconds == null
-              ? selected.canSendNow
-              : seconds > now &&
-                    seconds <= 0x7fffffff &&
-                    seconds <= now + 365 * 86400 &&
-                    seconds != selected._seconds) &&
+          eligible(selected, now) &&
           !client.mods.hidden(selected.message);
     }
 
@@ -286,29 +318,39 @@ final class TelegramSchedule {
       });
       if (!valid() ||
           properties['@type'] != 'messageProperties' ||
-          properties['can_edit_scheduling_state'] != true) {
+          (cancel
+              ? properties['can_be_deleted_only_for_self'] != true ||
+                    properties['can_be_deleted_for_all_users'] != false
+              : properties['can_edit_scheduling_state'] != true)) {
         return TelegramScheduleResult.unavailable;
       }
       final fresh = await _fetch();
       if (!valid() ||
-          !fresh.any(
-            (row) => selected._same(row) && (seconds != null || row.canSendNow),
-          )) {
+          !fresh.any((row) => selected._same(row) && eligible(row, _now))) {
         return TelegramScheduleResult.unavailable;
       }
       try {
-        final reply = await client.engine.send({
-          '@type': 'editMessageSchedulingState',
-          'chat_id': chat.id,
-          'message_id': id,
-          'scheduling_state': seconds == null
-              ? null
+        final reply = await client.engine.send(
+          cancel
+              ? {
+                  '@type': 'deleteMessages',
+                  'chat_id': chat.id,
+                  'message_ids': [id],
+                  'revoke': false,
+                }
               : {
-                  '@type': 'messageSchedulingStateSendAtDate',
-                  'send_date': seconds,
-                  'repeat_period': 0,
+                  '@type': 'editMessageSchedulingState',
+                  'chat_id': chat.id,
+                  'message_id': id,
+                  'scheduling_state': seconds == null
+                      ? null
+                      : {
+                          '@type': 'messageSchedulingStateSendAtDate',
+                          'send_date': seconds,
+                          'repeat_period': 0,
+                        },
                 },
-        });
+        );
         return current && reply['@type'] == 'ok'
             ? TelegramScheduleResult.accepted
             : TelegramScheduleResult.unconfirmed;
@@ -316,6 +358,10 @@ final class TelegramSchedule {
         if (seconds != null) rethrow;
         return TelegramScheduleResult.unconfirmed;
       }
+    } catch (_) {
+      // No deletion was dispatched if either preflight lookup failed.
+      if (cancel) return TelegramScheduleResult.unavailable;
+      rethrow;
     } finally {
       _busy = false;
     }

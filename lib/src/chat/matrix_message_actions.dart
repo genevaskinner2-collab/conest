@@ -36,7 +36,10 @@ Set<MessageAction> matrixMessageActions(
     if (readable) MessageAction.react,
     if (hasText) MessageAction.copyText,
     if (hasText && canForwardToConest) MessageAction.forwardTextToConest,
-    if (mine && item.kind == MatrixItemKind.text) MessageAction.edit,
+    if (mine &&
+        (item.kind == MatrixItemKind.text ||
+            client.canEditCaption(roomId, item)))
+      MessageAction.edit,
     if (mine) MessageAction.deleteForEveryone,
     if (hasMedia && item.kind == MatrixItemKind.image)
       MessageAction.previewImage,

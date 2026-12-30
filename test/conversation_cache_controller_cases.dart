@@ -7,15 +7,219 @@ class _AlbumVault extends _MemoryVaultStore {
   bool get enableSavedDeletionTrial => requireSavedIndex;
 }
 
+class _FileHandoff extends _KeepingAdapter {
+  _FileHandoff(this.acceptFirst)
+    : super(kind: TransportKind.iroh, path: TransportPathKind.direct);
+
+  final bool acceptFirst;
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  final returned = Completer<void>();
+  final sent = <RelayEnvelope>[];
+
+  @override
+  Future<DeliveryReceipt> sendEnvelope({
+    required TransportPeer peer,
+    required RouteCandidate route,
+    required TransportEnvelope envelope,
+  }) async {
+    final row = RelayEnvelope.fromJson(
+      jsonDecode(utf8.decode(envelope.bytes)) as Map<String, dynamic>,
+    );
+    final hold = row.kind == 'attachment_offer' && !entered.isCompleted;
+    try {
+      if (hold) {
+        entered.complete();
+        if (!acceptFirst) await release.future;
+      }
+      envelope.beforeHandoff?.call();
+      sent.add(row);
+      if (hold && acceptFirst) await release.future;
+      return await super.sendEnvelope(
+        peer: peer,
+        route: route,
+        envelope: envelope,
+      );
+    } finally {
+      if (hold) returned.complete();
+    }
+  }
+}
+
 void _registerConversationCacheControllerTests() {
+  for (final change in [
+    'unchanged',
+    'copy edit',
+    'route edit',
+    'accepted edit',
+    'replacement text',
+    'replacement file',
+    'cancel',
+  ]) {
+    test('a live attachment offer follows its own row after $change', () async {
+      final transport = _FileHandoff(change == 'accepted edit');
+      final alice = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Sender',
+        transportRegistryFactory: (_) async => TransportRegistry([transport]),
+      );
+      final bob = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Recipient',
+      );
+      addTearDown(() {
+        if (!transport.release.isCompleted) transport.release.complete();
+        alice.dispose();
+        bob.dispose();
+      });
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await alice.addContactFromInvite(
+        alias: 'Recipient',
+        payload: (await bob.buildInvite()).encodePayload(),
+        codephrase: '',
+      );
+      await bob.addContactFromInvite(
+        alias: 'Sender',
+        payload: (await alice.buildInvite()).encodePayload(),
+        codephrase: '',
+      );
+      await alice.acceptContactPairingForTesting(bob.identity!.deviceId);
+      await bob.acceptContactPairingForTesting(alice.identity!.deviceId);
+      final peer = alice.contacts.single;
+      final cipher = CryptoService(identityProvider: () => bob.identity!);
+      const id = 'direct-file-operation';
+      StagedAttachment source(int byte) => StagedAttachment(
+        id: 'item-$byte',
+        fileName: 'item.bin',
+        mimeType: 'application/octet-stream',
+        bytes: Uint8List.fromList([byte, 2, 3, 4]),
+        sizeBytes: 4,
+      );
+      ChatMessage current() =>
+          alice.messagesFor(peer.deviceId).singleWhere((m) => m.id == id);
+      Future<void> edit() =>
+          alice.editMessage(contact: peer, messageId: id, body: 'corrected');
+      Iterable<RelayEnvelope> kind(String name) =>
+          transport.sent.where((e) => e.kind == name);
+      Future<Map<String, dynamic>> decode(RelayEnvelope row) async =>
+          jsonDecode(
+                await cipher.decryptMessage(
+                  contact: bob.contacts.single,
+                  envelope: row,
+                ),
+              )
+              as Map<String, dynamic>;
+      final started = ReceivePort();
+      addTearDown(started.close);
+      final copying = change == 'copy edit';
+      final send = alice.sendAttachmentSource(
+        contact: peer,
+        source: copying ? _HeldDirectSource(started.sendPort) : source(1),
+        caption: 'old caption',
+        outgoingMessageId: id,
+        cleanMetadata: false,
+      );
+      const limit = Duration(seconds: 10);
+      if (copying) {
+        final release = await started.first.timeout(limit) as SendPort;
+        try {
+          await edit();
+          expect(current().body, 'corrected');
+        } finally {
+          release.send(true);
+        }
+      }
+      await transport.entered.future.timeout(limit);
+      await send;
+      final original = current().attachment!.id;
+      if (change == 'route edit' || change == 'accepted edit') {
+        await edit();
+      } else if (change == 'replacement text') {
+        await alice.sendMessage(
+          contact: peer,
+          body: 'another operation',
+          outgoingMessageId: id,
+        );
+      } else if (change == 'replacement file') {
+        await alice.sendAttachmentSource(
+          contact: peer,
+          source: source(9),
+          caption: 'another file',
+          outgoingMessageId: id,
+          cleanMetadata: false,
+        );
+        expect(current().attachment!.id, isNot(original));
+      } else if (change == 'cancel') {
+        await alice.cancelTransfer(original);
+      }
+      transport.release.complete();
+      await transport.returned.future.timeout(limit);
+      final offers = kind('attachment_offer');
+      if (change == 'replacement text' || change == 'cancel') {
+        expect(offers, isEmpty);
+        if (change == 'replacement text') {
+          expect(current().body, 'another operation');
+          expect(current().attachment, isNull);
+          final state = current().state;
+          alice.retryAttachment(original);
+          expect(current().state, state);
+        } else {
+          expect(current().state, DeliveryState.canceled);
+        }
+        return;
+      }
+      await _waitForIroh(() => offers.isNotEmpty);
+      expect(offers, hasLength(1));
+      final offer = await decode(offers.single);
+      expect(offer['parentMessageId'], id);
+      expect(offer['descriptor']['id'], current().attachment!.id);
+      if (change == 'accepted edit') {
+        expect(offer['caption'], 'old caption');
+        await _waitForIroh(
+          () => kind('message_edit').isNotEmpty,
+          reason: 'A late caption must follow an already accepted offer.',
+          timeout: const Duration(seconds: 3),
+        );
+        final revision = await decode(kind('message_edit').first);
+        expect(revision['targetMessageId'], id);
+        expect(revision['body'], 'corrected');
+        // A faster route can deliver this revision before the file itself.
+        await bob.processEnvelopesForTesting([
+          kind('message_edit').first,
+        ], failOnProcessingError: true);
+        await bob.processEnvelopesForTesting([
+          offers.single,
+        ], failOnProcessingError: true);
+        final received = bob
+            .messagesFor(alice.identity!.deviceId)
+            .singleWhere((m) => m.attachment?.id == original);
+        expect(received.body, 'corrected');
+        expect(received.editedAt, isNotNull);
+        return;
+      }
+      final expected = change == 'unchanged'
+          ? 'old caption'
+          : change == 'replacement file'
+          ? 'another file'
+          : 'corrected';
+      expect(current().body, expected);
+      expect(offer['caption'], expected);
+    });
+  }
+
   void restored(String scenario, String action) {
     final remote = action == 'wire';
     final restart = action == 'restart';
     final panel = action.startsWith('panel');
-    final outgoing = action == 'outgoing panel' || action == 'outgoing resume';
+    final outgoing = action.startsWith('outgoing ');
+    final legacy = action.endsWith(' legacy');
+    final interrupted = action == 'outgoing preparation';
+    final migrated = legacy || interrupted;
     test(
       remote
           ? 'a restored file cancellation preserves $scenario ownership'
+          : migrated
+          ? 'an interrupted file journal $action preserves $scenario ownership'
           : outgoing
           ? 'a restored outgoing transfer ${action.split(' ').last} preserves $scenario ownership'
           : restart || panel
@@ -45,6 +249,7 @@ void _registerConversationCacheControllerTests() {
         final at = DateTime.now().toUtc();
         AttachmentDescriptor file(String key, int byte) => AttachmentDescriptor(
           id: key,
+          protocolVersion: legacy ? 1 : 2,
           fileName: '$key.bin',
           mimeType: 'application/octet-stream',
           sizeBytes: 3,
@@ -65,7 +270,9 @@ void _registerConversationCacheControllerTests() {
           'group twin',
           'duplicate ID',
         ].contains(scenario);
-        final sending = outgoing && scenario != 'incoming twin';
+        final sending =
+            scenario == 'outgoing twin' ||
+            (outgoing && scenario != 'incoming twin');
         final primary = ChatMessage(
           id: parent,
           conversationId: conversation,
@@ -89,7 +296,10 @@ void _registerConversationCacheControllerTests() {
               ? other
               : scenario == 'reused file ID'
               ? file(offered.id, 23)
-              : AttachmentDescriptor.fromJson(offered.toJson()),
+              : AttachmentDescriptor.fromJson({
+                  ...offered.toJson(),
+                  if (scenario == 'replaced protocol') 'protocolVersion': 2,
+                }),
           albumId: tag,
         );
         final twin = primary.copyWith(body: 'other', attachment: other);
@@ -122,7 +332,7 @@ void _registerConversationCacheControllerTests() {
           };
         }
         var requests = 0;
-        if (restart) {
+        if (restart || legacy && !outgoing) {
           await partial.parent.create(recursive: true);
           await partial.writeAsBytes(
             foreign || corrupt ? [9, 8, 7, 6] : [1, 2, 3],
@@ -155,7 +365,9 @@ void _registerConversationCacheControllerTests() {
               id: offered.id,
               attachment: offered,
               peerDeviceIds: [id],
-              state: action == 'outgoing panel'
+              state: interrupted
+                  ? TransferState.preparing
+                  : action == 'outgoing panel'
                   ? TransferState.paused
                   : outgoing
                   ? TransferState.queued
@@ -166,7 +378,7 @@ void _registerConversationCacheControllerTests() {
                   : restart
                   ? TransferState.transferring
                   : TransferState.pending,
-              relativePath: restart
+              relativePath: restart || legacy && !outgoing
                   ? relative
                   : outgoing && !original
                   ? spool
@@ -191,6 +403,12 @@ void _registerConversationCacheControllerTests() {
             ),
           ],
         );
+        if (scenario == 'shared journal') {
+          final session = vault._snapshot.transferSessions.single;
+          vault._snapshot = vault._snapshot.copyWith(
+            transferSessions: [session, session.copyWith()],
+          );
+        }
         var allocations = 0;
         var hold = false;
         const room = StorageCapacity(freeBytes: 800000, totalBytes: 1000000);
@@ -212,6 +430,46 @@ void _registerConversationCacheControllerTests() {
         );
         addTearDown(receiver.dispose);
         final single = ['caption', 'empty', 'group twin'].contains(scenario);
+        if (migrated) {
+          await receiver.flushPendingChanges();
+          await receiver.saveForUpdate();
+          expect(vault._snapshot.transferSessions, isEmpty);
+          expect(offers, 0);
+          expect(requests, 0);
+          final chats = vault._snapshot.conversations;
+          final direct = chats.singleWhere(
+            (c) => c.kind == ConversationKind.direct && c.peerDeviceId == id,
+          );
+          if (scenario == 'group twin') {
+            final group = chats.singleWhere(
+              (c) => c.kind == ConversationKind.group && c.id == id,
+            );
+            expect(group.messages.single.state, twin.state);
+          }
+          if (scenario.startsWith('duplicate')) {
+            expect(direct.messages.last.state, twin.state);
+          }
+          final row = direct.messages.first;
+          expect(
+            row.attachment?.fileHashBase64,
+            primary.attachment!.fileHashBase64,
+          );
+          expect(
+            row.state,
+            !single
+                ? primary.state
+                : interrupted
+                ? DeliveryState.failed
+                : DeliveryState.canceled,
+          );
+          final stored = outgoing ? source : partial;
+          if (single && legacy) {
+            expect(await stored.exists(), isFalse);
+          } else {
+            expect(await stored.readAsBytes(), [1, 2, 3]);
+          }
+          return;
+        }
         if (outgoing) {
           final allowed = single || original;
           final expired = scenario == 'expired recipient';
@@ -525,6 +783,28 @@ void _registerConversationCacheControllerTests() {
     restored(scenario, 'outgoing panel');
     restored(scenario, 'outgoing resume');
   }
+  for (final scenario in [
+    'caption',
+    'group twin',
+    'duplicate ID',
+    'settled',
+    'reused file ID',
+    'replacement',
+    'wrong recipient',
+    'wrong author',
+    'shared journal',
+    'stale own device',
+    'replaced protocol',
+  ]) {
+    if (scenario != 'replaced protocol') {
+      restored(scenario, 'outgoing preparation');
+    }
+    restored(scenario, 'outgoing legacy');
+    restored(scenario, 'incoming legacy');
+  }
+  restored('incoming twin', 'outgoing preparation');
+  restored('incoming twin', 'outgoing legacy');
+  restored('outgoing twin', 'incoming legacy');
 
   test('saved album validates the displayed run before any deletion', () async {
     final vault = _AlbumVault();

@@ -130,34 +130,37 @@ void main() {
     pending = null;
   });
 
-  TelegramService make({void Function(_SessionEngine)? configure}) =>
-      TelegramService(
-        keys: const TelegramApiKeys(1, 'fixture'),
-        engineFactory: () {
-          expect(engines.every((engine) => engine.closed), isTrue);
-          engines.add(_SessionEngine(actor));
-          configure?.call(engines.last);
-          return engines.last;
-        },
-        probe: () => true,
-        canConnect: () => !offline,
-        notificationsAllowed: () => mayNotify,
-        showNotification: (id, silent, group) async {
-          shown.add((id, silent, group));
-          await pending?.future;
-        },
-        dismissNotification: (id) async => dismissed.add(id),
-        directory: () async => root,
-        bridgeOwner: () => profile,
-        readAccount: () => account,
-        writeAccount: (next) async => account = next,
-        readMods: () => mods,
-        writeMods: (next) => mods = next,
-        readBridge: () => relay,
-        writeBridge: (next) => relay = next,
-        bridgeOut: outbound.add,
-        onRetireBridge: () => withdrawals++,
-      );
+  TelegramService make({
+    void Function(_SessionEngine)? configure,
+    TelegramNotificationCommit? commitNotifications,
+  }) => TelegramService(
+    keys: const TelegramApiKeys(1, 'fixture'),
+    engineFactory: () {
+      expect(engines.every((engine) => engine.closed), isTrue);
+      engines.add(_SessionEngine(actor));
+      configure?.call(engines.last);
+      return engines.last;
+    },
+    probe: () => true,
+    canConnect: () => !offline,
+    notificationsAllowed: () => mayNotify,
+    showNotification: (id, silent, group) async {
+      shown.add((id, silent, group));
+      await pending?.future;
+    },
+    dismissNotification: (id) async => dismissed.add(id),
+    directory: () async => root,
+    bridgeOwner: () => profile,
+    readAccount: () => account,
+    writeAccount: (next) async => account = next,
+    readMods: () => mods,
+    writeMods: (next) => mods = next,
+    commitNotificationSetting: commitNotifications,
+    readBridge: () => relay,
+    writeBridge: (next) => relay = next,
+    bridgeOut: outbound.add,
+    onRetireBridge: () => withdrawals++,
+  );
 
   Future<TelegramClient> ready(TelegramService service) async {
     await service.start();
@@ -201,6 +204,156 @@ void main() {
     relay =
         restored.networkChats['telegramBridgeSettings'] as Map<String, Object?>;
   }
+
+  group('M30 notification permission', () {
+    test(
+      'waits for publication and rebases over edits to local filters',
+      () async {
+        final gate = Completer<void>();
+        final service = make(
+          commitNotifications: (update, current) async {
+            await gate.future;
+            if (current()) mods = update(mods);
+          },
+        );
+        addTearDown(service.dispose);
+        final client = await ready(service);
+        final save = service.setNotificationsEnabled(client.bridgeLogin!, true);
+        final engine = engines.single;
+        expect(service.notificationsEnabled, isFalse);
+        engine.alert(101);
+        client.mods.hiddenWords = ['August'];
+        await service.saveMods();
+        await Future<void>.delayed(Duration.zero);
+        expect(shown, isEmpty);
+        expect(mods['notificationActor'], isNull);
+        gate.complete();
+        await save;
+        expect(mods['hidden'], ['August']);
+        expect(mods['notificationActor'], actor);
+        expect(service.notificationsEnabled, isTrue);
+        engine.alert(102);
+        await Future<void>.delayed(Duration.zero);
+        expect(shown, hasLength(1));
+      },
+    );
+
+    test(
+      'a concurrent actor choice retires an older settings snapshot',
+      () async {
+        final gate = Completer<void>();
+        final service = make(
+          commitNotifications: (update, current) async {
+            final candidate = update(mods);
+            await gate.future;
+            expect(current(), isFalse);
+            if (current()) mods = candidate;
+          },
+        );
+        addTearDown(service.dispose);
+        final client = await ready(service);
+        final save = service.setNotificationsEnabled(client.bridgeLogin!, true);
+        mods = {...mods, 'notificationActor': 2};
+        gate.complete();
+        await expectLater(save, throwsStateError);
+        expect(mods['notificationActor'], 2);
+        expect(service.notificationsEnabled, isFalse);
+      },
+    );
+
+    test('a failed disable withdraws alerts and remains retryable', () async {
+      var fail = false;
+      final service = make(
+        commitNotifications: (update, current) async {
+          if (fail) throw const FileSystemException('fixture');
+          if (current()) mods = update(mods);
+        },
+      );
+      addTearDown(service.dispose);
+      final client = await ready(service);
+      final login = client.bridgeLogin!;
+      await service.setNotificationsEnabled(login, true);
+      final engine = engines.single;
+      engine.alert(201);
+      await Future<void>.delayed(Duration.zero);
+      final token = shown.single.$1;
+      fail = true;
+      await expectLater(
+        service.setNotificationsEnabled(login, false),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(service.takeNotification(token), isNull);
+      expect(service.notificationsEnabled, isTrue);
+      expect(mods['notificationActor'], actor);
+      engine.alert(202);
+      await Future<void>.delayed(Duration.zero);
+      expect(dismissed, contains(token));
+      expect(shown, hasLength(1));
+      fail = false;
+      await service.setNotificationsEnabled(login, false);
+      expect(service.notificationsEnabled, isFalse);
+      expect(mods['notificationActor'], isNull);
+    });
+
+    for (final change in ['switch', 'newer choice']) {
+      test('a held permission cannot outlive a $change', () async {
+        final gate = Completer<void>();
+        var attempts = 0;
+        var commits = 0;
+        final service = make(
+          commitNotifications: (update, current) async {
+            if (attempts++ == 0) await gate.future;
+            if (!current()) return;
+            mods = update(mods);
+            commits++;
+          },
+        );
+        addTearDown(service.dispose);
+        final client = await ready(service);
+        final login = client.bridgeLogin!;
+        final saving = service.setNotificationsEnabled(login, true);
+        if (change == 'switch') {
+          actor = 2;
+          await service.addAccount();
+          await ready(service);
+        } else {
+          await service.setNotificationsEnabled(login, false);
+        }
+        gate.complete();
+        await saving;
+        expect(commits, change == 'switch' ? 0 : 1);
+        expect(service.notificationsEnabled, isFalse);
+        expect(mods['notificationActor'], isNull);
+        expect(mods['hidden'], ['primary-only']);
+      });
+    }
+
+    test('secondary consent changes touch only the selected account', () async {
+      final service = make(
+        commitNotifications: (update, current) async {
+          if (current()) mods = update(mods);
+        },
+      );
+      addTearDown(service.dispose);
+      final primary = await ready(service);
+      await service.setNotificationsEnabled(primary.bridgeLogin!, true);
+      actor = 2;
+      await service.addAccount();
+      final other = await ready(service);
+      other.mods.hiddenWords = ['second-only'];
+      await service.saveMods();
+      await service.setNotificationsEnabled(other.bridgeLogin!, true);
+      expect(mods['notificationActor'], 1);
+      expect(mods['hidden'], ['primary-only']);
+      Map local() => (mods['localMods'] as Map).values.single as Map;
+      expect(local()['notificationActor'], 2);
+      expect(local()['hidden'], ['second-only']);
+      await service.setNotificationsEnabled(other.bridgeLogin!, false);
+      expect(local()['notificationActor'], isNull);
+      expect(local()['hidden'], ['second-only']);
+      expect(mods['notificationActor'], 1);
+    });
+  });
 
   test('M30 oversized removals retire only the affected alert', () async {
     final service = make();

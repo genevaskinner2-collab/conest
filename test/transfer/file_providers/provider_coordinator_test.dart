@@ -11,6 +11,56 @@ import 'package:conest/src/transfer/verified_blocks.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('M53 XMPP admission binds exact geometry, limit and lifetime', () {
+    final mode = Platform.environment['CONEST_PROVIDER_XMPP_NATIVE'];
+    if (mode != null) expect(ProviderCoordinator.nativeXmpp, mode == '1');
+    const block = 131072;
+    const maximum = 4 << 20;
+    for (var count = 1; count <= 33; count++) {
+      for (final last in [1, block - 513, block - 512, block - 511, block]) {
+        final size = (count - 1) * block + last;
+        final sealed = size + 16 * count;
+        for (final advertised in [sealed - 1, sealed, sealed + 1]) {
+          for (final occupied in [-1, 0, 15, 16]) {
+            for (final left in [-1, 0, 1, 900000, 900001]) {
+              final fits =
+                  sealed <= maximum &&
+                  sealed <= advertised &&
+                  occupied >= 0 &&
+                  occupied < 16 &&
+                  left > 0 &&
+                  left <= 900000;
+              expect(
+                ProviderCoordinator.xmppBytes(
+                  size,
+                  block,
+                  count,
+                  advertisedLimit: advertised,
+                  occupied: occupied,
+                  remainingMs: left,
+                ),
+                fits ? sealed : 0,
+              );
+            }
+          }
+        }
+      }
+    }
+    for (final (size, width, count) in [
+      (-1, block, 1),
+      (0, block, 1),
+      (1, 0, 1),
+      (1, 1 << 20, 1),
+      (1, block, 0),
+      (1, block, 2),
+      (block + 1, block, 1),
+      (0x7fffffffffffffff, block, 1),
+      (1, block, 0x7fffffffffffffff),
+    ]) {
+      expect(ProviderCoordinator.xmppBytes(size, width, count), 0);
+    }
+  });
+
   test('M53 command deadlines do not restart after a wait', () {
     final mode = Platform.environment['CONEST_PROVIDER_ATTEMPT_NATIVE'];
     if (mode != null) expect(ProviderCoordinator.nativeAttempts, mode == '1');

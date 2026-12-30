@@ -80,12 +80,31 @@ final class _XmppCopyNotice {
 
 extension RetainedXmppCopies on MessengerController {
   static const _kind = TransportKind.xmpp;
-  static const _lifetime = Duration(minutes: 15);
+  static const _lifetime = Duration(
+    milliseconds: ProviderCoordinator.xmppLifetimeMs,
+  );
   static const _object = 'block0';
   static final _reviews = Expando<RetainedXmppReview>();
   static final _notices = Expando<Map<String, _XmppCopyNotice>>();
   static final _attempted = Expando<bool>();
   static final _activePack = Expando<XmppBlockRead>();
+
+  /// Retire the HTTP request in the same turn as a connection loss. A
+  /// successful stream resume can keep ordinary chats connected to the
+  /// same JID, but must never revive an earlier file decision.
+  void _xmppTransferStatusChanged(Object owner) {
+    if (_disposed) return;
+    if (_vaultStore.enableProviderReservationTrial) {
+      final channel = _xmppChannel;
+      final chat = _xmppChatClient;
+      if ((identical(owner, channel) &&
+              channel?.state != XmppCarrierState.connected) ||
+          (identical(owner, chat?.session) && chat?.connected != true)) {
+        _reviewRetainedPermissions(detached: TransportKind.xmpp);
+      }
+    }
+    notifyListeners();
+  }
 
   /// Both directions use the already selected chat resource. The carrier
   /// instance owns the shared account budget. A separate chat login is
@@ -108,19 +127,21 @@ extension RetainedXmppCopies on MessengerController {
         owner.ownedBy(chat);
   }
 
-  int _xmppSealedLength(AttachmentDescriptor file) => file.chunkCount == 1
-      ? AttachmentPolicy.retainedPieceBytes(
-          file.sizeBytes,
-          file.chunkSize,
-          file.chunkCount,
-          0,
-        )
-      : XmppBlocks.wireBytes(file.sizeBytes, file.chunkSize, file.chunkCount);
-
-  bool _xmppCopyFile(AttachmentDescriptor file, XmppSlotOwner owner) {
-    if (file.protocolVersion != 2 || file.chunkHashes.isNotEmpty) return false;
-    final length = _xmppSealedLength(file);
-    return length > 0 && length <= owner.limit;
+  int _xmppSealedLength(
+    AttachmentDescriptor file,
+    XmppSlotOwner owner, {
+    int occupied = 0,
+    int remainingMs = ProviderCoordinator.xmppLifetimeMs,
+  }) {
+    if (file.protocolVersion != 2 || file.chunkHashes.isNotEmpty) return 0;
+    return ProviderCoordinator.xmppBytes(
+      file.sizeBytes,
+      file.chunkSize,
+      file.chunkCount,
+      advertisedLimit: owner.limit,
+      occupied: occupied,
+      remainingMs: remainingMs,
+    );
   }
 
   /// The notice, review and submission have separate lifetimes. Detaching
@@ -175,7 +196,7 @@ extension RetainedXmppCopies on MessengerController {
             (state.sourceKind == TransferSourceKind.privateSpool &&
                 !state.promoted &&
                 p.isAbsolute(state.sourcePath))) &&
-        _xmppCopyFile(file, owner) &&
+        _xmppSealedLength(file, owner) > 0 &&
         peer != null &&
         !peer.ownDevice &&
         _retainedContactAllowed(peer) &&
@@ -309,7 +330,7 @@ extension RetainedXmppCopies on MessengerController {
     );
     final window = ProviderDeadline.start(
       nowMs: () => _now().millisecondsSinceEpoch,
-      sealedBytes: _xmppSealedLength(file),
+      sealedBytes: _xmppSealedLength(file, owner),
       expiresAtMs: _now().add(_lifetime).millisecondsSinceEpoch,
     );
     if (claims == null || window == null) return false;
@@ -470,8 +491,6 @@ extension RetainedXmppCopies on MessengerController {
         state.automaticAdmission ||
         state.debugTest != null ||
         packed != (state.descriptor.chunkCount > 1) ||
-        !_xmppCopyFile(state.descriptor, owner) ||
-        data['length'] != _xmppSealedLength(state.descriptor) ||
         url.length > 8192 ||
         url.contains(RegExp(r'[\x00-\x20\x7f]'))) {
       return;
@@ -500,8 +519,6 @@ extension RetainedXmppCopies on MessengerController {
     } on FormatException {
       return;
     }
-    final remaining = descriptor.expiresAtMs - _now().millisecondsSinceEpoch;
-    if (remaining <= 0 || remaining > _lifetime.inMilliseconds) return;
     final profile = _contactApprovalGeneration;
     final channel = _xmppChannel;
     final network = _blockNetwork;
@@ -522,8 +539,38 @@ extension RetainedXmppCopies on MessengerController {
     final notices = _notices[this] ??= {};
     if (notices[id]?.available == true) return;
     _reviewXmppCopies();
-    if (notices.length >= 16 || notices.containsKey(id)) return;
+    final opened = _now().millisecondsSinceEpoch;
+    final remaining = descriptor.expiresAtMs - opened;
+    if (notices.containsKey(id) ||
+        descriptor.length !=
+            _xmppSealedLength(
+              state.descriptor,
+              owner,
+              occupied: notices.length,
+              remainingMs: remaining,
+            )) {
+      return;
+    }
+
+    // Keep the receiver's first observation through review and all reads.
+    // Restoring an earlier wall time cannot revive an expired selection.
+    int? observed = opened;
     bool current() {
+      final previous = observed;
+      if (previous == null) return false;
+      final now = _now().millisecondsSinceEpoch;
+      if (ProviderCoordinator.advanceRead(
+            ProviderReadPhase.reading,
+            ProviderReadEvent.check,
+            observedMs: previous,
+            nowMs: now,
+            deadlineMs: descriptor.expiresAtMs,
+          ) ==
+          null) {
+        observed = null;
+        return false;
+      }
+      observed = now;
       final peer = _contactByDeviceId(sender.deviceId);
       return identical(profile, _contactApprovalGeneration) &&
           identical(channel, _xmppChannel) &&
@@ -535,7 +582,6 @@ extension RetainedXmppCopies on MessengerController {
           !state.finalizing &&
           !state.isComplete &&
           state.blobs == null &&
-          descriptor.expiresAtMs > _now().millisecondsSinceEpoch &&
           _xmppCopyAccount(owner) &&
           peer != null &&
           _retainedContactAllowed(peer) &&

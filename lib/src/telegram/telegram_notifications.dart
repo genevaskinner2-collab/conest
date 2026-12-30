@@ -1,5 +1,45 @@
 part of 'telegram_service.dart';
 
+Map? _notificationRecord(Object? source, _Session session) {
+  if (source is! Map) return null;
+  if (session.original) return source;
+  final others = source['localMods'];
+  final record = others is Map ? others[session.id] : null;
+  return record is Map ? record : null;
+}
+
+void _setNotificationActor(Map<String, Object?> record, int? actor) {
+  if (actor == null) {
+    record.remove('notificationActor');
+  } else {
+    record['notificationActor'] = actor;
+  }
+}
+
+Map<String, Object?> _notificationSettings(
+  Object? source,
+  _Session session,
+  int? actor,
+) {
+  Map<String, Object?> copy(Object? value) {
+    if (value == null) return {};
+    if (value is! Map<String, Object?>) throw const FormatException();
+    return {...value};
+  }
+
+  final settings = copy(source);
+  if (session.original) {
+    _setNotificationActor(settings, actor);
+  } else {
+    final others = copy(settings['localMods']);
+    final record = copy(others[session.id]);
+    _setNotificationActor(record, actor);
+    others[session.id] = record;
+    settings['localMods'] = others;
+  }
+  return settings;
+}
+
 typedef _Notice = ({
   String token,
   TelegramBridgeLogin login,
@@ -32,7 +72,7 @@ final class _TelegramNotifications {
 
   bool _current(_Notice notice) =>
       service._currentLogin(client, notice.login) &&
-      service.notificationsEnabled &&
+      service._deliverNotifications &&
       (service.notificationsAllowed?.call() ?? true) &&
       _eligible(client.chats[notice.chat], notice.message) &&
       _shown[notice.chat]?.token == notice.token;
@@ -82,7 +122,7 @@ final class _TelegramNotifications {
     if (index == null || total == null || total <= 0 || added is! List) return;
     final selected = added[index] as Map;
     final latest = number(selected);
-    if (!service.notificationsEnabled ||
+    if (!service._deliverNotifications ||
         !(service.notificationsAllowed?.call() ?? true) ||
         _pending >= _capacity) {
       return;

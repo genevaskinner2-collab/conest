@@ -51,6 +51,8 @@ class _Native extends FakeMatrixNative {
   bool threads = false;
   bool attachmentReplies = false;
   bool attachmentCaptions = false;
+  bool attachmentCaptionEdits = false;
+  final captionEdits = <Map<String, Object?>>[];
   final files = <(String, Map<String, Object?>)>[];
   final commands = <Map<String, Object?>>[];
   bool privateRooms = false;
@@ -99,6 +101,7 @@ class _Native extends FakeMatrixNative {
     if (op == 'start_sync' &&
         (messageCommands ||
             attachmentCaptions ||
+            attachmentCaptionEdits ||
             privateRooms ||
             localDrafts ||
             reviewedLeave ||
@@ -113,6 +116,7 @@ class _Native extends FakeMatrixNative {
         if (threads) 'threads': 1,
         if (attachmentReplies) 'attachmentReplies': 1,
         if (attachmentCaptions) 'attachmentCaptions': 1,
+        if (attachmentCaptionEdits) 'attachmentCaptionEdits': 1,
         if (privateRooms) 'privateRooms': 1,
         if (localDrafts) 'localDrafts': 1,
         if (reviewedLeave) 'reviewedLeave': 1,
@@ -232,6 +236,7 @@ class _Native extends FakeMatrixNative {
       transactions.add(parameters['transaction'] as String);
       commands.add(parameters);
     }
+    if (op == 'edit_attachment_caption') captionEdits.add(parameters);
     if (op == 'send_file' ||
         op == 'send_file_reply' ||
         op == 'send_file_caption' ||
@@ -1779,6 +1784,239 @@ void main() {
   final fileButton = find.widgetWithIcon(IconButton, Icons.attach_file);
   String composerText(WidgetTester tester) =>
       tester.widget<TextField>(field).controller!.text;
+
+  const media = {
+    'msgtype': 'm.file',
+    'filename': 'notes.txt',
+    'body': 'First caption',
+    'file': {
+      'url': 'mxc://test/secret-media',
+      'key': {'k': 'fixture'},
+    },
+    'info': {'mimetype': 'text/plain', 'size': 82},
+  };
+  const attachmentEvent = {
+    'type': 'm.room.message',
+    'origin_server_ts': 1,
+    'event_id': r'$file',
+    'sender': '@alice:fake.test',
+    'content': media,
+  };
+  final editCaption = find.byKey(const ValueKey('matrix-edit-caption'));
+  final saveCaption = find.byKey(const ValueKey('matrix-save-caption'));
+  for (final change in ['add', 'edit', 'remove', 'cancel', 'retry']) {
+    testWidgets(
+      'Matrix caption edit can $change without uploading or replacing a draft',
+      (tester) async {
+        final native = _Native()..attachmentCaptionEdits = true;
+        final client = await _client(native);
+        client.timeline(_roomId).appendAll([
+          {
+            ...attachmentEvent,
+            if (change == 'add') 'content': {...media, 'body': 'notes.txt'},
+          },
+        ]);
+        await _show(tester, client);
+        await tester.enterText(field, 'keep in composer');
+        await startTarget(tester, edit: true);
+        final input = find.descendant(
+          of: editCaption,
+          matching: find.byType(EditableText),
+        );
+        expect(
+          tester.widget<EditableText>(input).controller.text,
+          change == 'add' ? '' : 'First caption',
+        );
+        expect(tester.widget<FilledButton>(saveCaption).onPressed, isNull);
+        await tester.enterText(editCaption, 'notes.txt');
+        await tester.pump();
+        expect(tester.widget<FilledButton>(saveCaption).onPressed, isNull);
+        await tester.enterText(
+          editCaption,
+          change == 'remove' ? ' ' : 'New\ncaption',
+        );
+        await tester.pump();
+        if (change == 'cancel') {
+          await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+          await tester.pumpAndSettle();
+          expect(native.captionEdits, isEmpty);
+        } else {
+          if (change == 'retry') {
+            final failed = native.hold('edit_attachment_caption');
+            await tester.tap(saveCaption);
+            await tester.pump();
+            failed.completeError(TimeoutException('uncertain'));
+            await tester.pumpAndSettle();
+            expect(
+              tester.widget<EditableText>(input).controller.text,
+              'New\ncaption',
+            );
+          }
+          final pending = native.hold('edit_attachment_caption');
+          final submit = tester.widget<FilledButton>(saveCaption).onPressed!;
+          submit();
+          submit();
+          await tester.pump();
+          expect(native.captionEdits, hasLength(change == 'retry' ? 2 : 1));
+          final command = native.captionEdits.last;
+          expect(command, {
+            'roomId': _roomId,
+            'eventId': r'$file',
+            'caption': change == 'remove' ? null : 'New\ncaption',
+            'transaction': matches(RegExp(r'^[a-f0-9]{32}$')),
+          });
+          expect(native.captionEdits.first, command);
+          pending.complete({'eventId': r'$edit'});
+          await tester.pumpAndSettle();
+        }
+        expect(editCaption, findsNothing);
+        expect(composerText(tester), 'keep in composer');
+        expect(native.files, isEmpty);
+        expect(native.sentMessages, isEmpty);
+        expect(native.commands, isEmpty);
+        expect(native.ops, isNot(contains('download')));
+      },
+    );
+  }
+
+  for (final loss in ['redaction', 'edit', 'gap', 'account', 'room']) {
+    testWidgets('Matrix caption edit drops stale controls after $loss', (
+      tester,
+    ) async {
+      final native = _Native()..attachmentCaptionEdits = true;
+      final client = await _client(native);
+      client.timeline(_roomId).appendAll([attachmentEvent]);
+      await _show(tester, client);
+      await startTarget(tester, edit: true);
+      await tester.enterText(editCaption, 'obsolete');
+      await tester.pump();
+      final submit = tester.widget<FilledButton>(saveCaption).onPressed!;
+      if (loss == 'account') {
+        await client.signOut();
+        await _login(client);
+      } else if (loss == 'room') {
+        await _show(tester, client, roomId: _otherId);
+      } else {
+        native.emit({
+          'type': 'timeline',
+          'roomId': _roomId,
+          if (loss == 'gap') 'limited': true,
+          'events': [
+            if (loss == 'redaction')
+              {
+                'event_id': r'$delete',
+                'type': 'm.room.redaction',
+                'redacts': r'$file',
+              }
+            else if (loss == 'edit')
+              {
+                ...attachmentEvent,
+                'event_id': r'$replace',
+                'origin_server_ts': 2,
+                'content': {
+                  'm.relates_to': {
+                    'rel_type': 'm.replace',
+                    'event_id': r'$file',
+                  },
+                  'm.new_content': {...media, 'body': 'Updated elsewhere'},
+                },
+              }
+            else
+              attachmentEvent,
+          ],
+        });
+      }
+      await tester.pumpAndSettle();
+      submit();
+      await tester.pumpAndSettle();
+      expect(editCaption, findsNothing);
+      expect(native.captionEdits, isEmpty);
+      expect(native.files, isEmpty);
+      expect(native.sentMessages, isEmpty);
+      expect(native.commands, isEmpty);
+    });
+  }
+
+  testWidgets(
+    'Matrix caption edit stays unavailable with only upload support',
+    (tester) async {
+      final native = _Native()..attachmentCaptions = true;
+      final client = await _client(native);
+      client.timeline(_roomId).appendAll([attachmentEvent]);
+      await _show(tester, client);
+      tester
+          .widget<CourierRoomBubble>(find.byType(CourierRoomBubble))
+          .onMenu!();
+      await tester.pumpAndSettle();
+      expect(find.widgetWithIcon(ListTile, Icons.edit_outlined), findsNothing);
+      expect(native.captionEdits, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'Matrix caption edit keeps the new room open on late completion',
+    (tester) async {
+      final native = _Native()..attachmentCaptionEdits = true;
+      final client = await _client(native);
+      for (final room in [_roomId, _otherId]) {
+        client.timeline(room).appendAll([attachmentEvent]);
+      }
+      await _show(tester, client);
+      await startTarget(tester, edit: true);
+      await tester.enterText(editCaption, 'prior room');
+      await tester.pump();
+      final first = native.hold('edit_attachment_caption');
+      await tester.tap(saveCaption);
+      await tester.pump();
+      expect(native.captionEdits.single['roomId'], _roomId);
+      await _show(tester, client, roomId: _otherId);
+      await startTarget(tester, edit: true);
+      await tester.enterText(editCaption, 'this room');
+      await tester.pump();
+      first.complete({'eventId': r'$previous'});
+      await tester.pumpAndSettle();
+      expect(editCaption, findsOneWidget);
+      expect(find.text('this room'), findsOneWidget);
+      expect(native.captionEdits, hasLength(1));
+    },
+  );
+
+  test(
+    'Matrix caption edit retry binds text, receipt and membership',
+    () async {
+      final native = _Native()..attachmentCaptionEdits = true;
+      final client = await _client(native);
+      final timeline = client.timeline(_roomId)..appendAll([attachmentEvent]);
+      final item = timeline[r'$file']!;
+      final edit = client.prepareCaptionEdit(_roomId, item)!;
+      final first = native.hold('edit_attachment_caption');
+      final failed = edit.save('new');
+      first.complete({});
+      await expectLater(failed, throwsStateError);
+      final second = native.hold('edit_attachment_caption');
+      final pending = edit.save('changed');
+      expect(
+        native.captionEdits.last['transaction'],
+        isNot(native.captionEdits.first['transaction']),
+      );
+      await expectLater(edit.save('extra'), throwsStateError);
+      second.complete({'eventId': r'$updated'});
+      await pending;
+      expect(edit.current, isFalse);
+      await expectLater(edit.save('changed'), throwsStateError);
+      final stale = client.prepareCaptionEdit(_roomId, item)!;
+      await client.signOut();
+      native.attachmentCaptionEdits = false;
+      await _login(client);
+      client.timeline(_roomId).appendAll([attachmentEvent]);
+      await expectLater(stale.save(null), throwsStateError);
+      expect(
+        client.prepareCaptionEdit(_roomId, client.timeline(_roomId)[r'$file']!),
+        isNull,
+      );
+      expect(native.captionEdits, hasLength(2));
+    },
+  );
 
   for (final action in [
     'file picker',

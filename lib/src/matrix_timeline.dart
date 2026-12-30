@@ -110,6 +110,13 @@ class MatrixTimelineItem implements _TimelineEvent {
   String? fileName;
   int? sizeBytes;
   bool edited;
+  bool _sticker = false;
+
+  // Body alone or a repeated filename denotes an uncaptioned attachment.
+  String? get attachmentCaption =>
+      fileName?.isNotEmpty == true && fileName != body && body.isNotEmpty
+      ? body
+      : null;
 
   _Content get _content => (
     kind: kind,
@@ -190,6 +197,57 @@ class MatrixTimeline {
 
   final Map<String, _Edit> _edits = {};
   final Map<String, _EditHistory> _history = {};
+
+  /// The SDK always rebuilds a caption edit from the original message.
+  /// Never let that restore an attachment replaced by another client.
+  bool canEditAttachment(MatrixTimelineItem item) {
+    if (!identical(this[item.eventId], item) ||
+        item._sticker ||
+        !MatrixTimelineItem._threadId(item.eventId) ||
+        item.fileName?.trim().isNotEmpty != true ||
+        item.media == null ||
+        !const {
+          MatrixItemKind.image,
+          MatrixItemKind.file,
+          MatrixItemKind.audio,
+          MatrixItemKind.video,
+        }.contains(item.kind)) {
+      return false;
+    }
+    final file = item.media!['file'];
+    final url = file is Map ? file['url'] : item.media!['url'];
+    if (url is! String || !url.startsWith('mxc://')) return false;
+    final original = _history[item.eventId]?.original;
+    return original == null ||
+        (original.kind == item.kind &&
+            original.fileName == item.fileName &&
+            original.sizeBytes == item.sizeBytes &&
+            original.mimeType == item.mimeType &&
+            _sameMedia(original.media, item.media));
+  }
+
+  // The SDK serializes key_ops as decrypt, encrypt. The original sender
+  // may have used the opposite order. Compare the complete descriptor
+  // without encoding keys into new JSON strings for each action.
+  static bool _sameMedia(Object? a, Object? b) {
+    if (a is! Map || b is! Map) return a == b;
+    if (a.length != b.length) return false;
+    for (final key in a.keys) {
+      if (!b.containsKey(key)) return false;
+      final left = a[key];
+      final right = b[key];
+      if (key == 'key_ops' && left is List && right is List) {
+        if (left.length != right.length ||
+            !left.toSet().containsAll(right) ||
+            !right.toSet().containsAll(left)) {
+          return false;
+        }
+      } else if (!_sameMedia(left, right)) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   /// Older targets may arrive in another page. Retain the redacted IDs,
   /// never a caller's mutable copy of a redaction or replacement event.
@@ -626,6 +684,7 @@ class MatrixTimeline {
       return item;
     }
     if (type != 'm.room.message' && type != 'm.sticker') return null;
+    item._sticker = type == 'm.sticker';
     if (content is! Map<String, dynamic> || content.isEmpty) {
       // A redacted message keeps its id but loses its content.
       item.kind = MatrixItemKind.redacted;

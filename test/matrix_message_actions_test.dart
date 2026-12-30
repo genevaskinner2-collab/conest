@@ -19,7 +19,7 @@ class _Api implements MatrixNativeApi {
     calls.add(op);
     return switch (op) {
       'restore' => {'userId': '@me:x', 'deviceId': 'D'},
-      'start_sync' => {},
+      'start_sync' => {'attachmentCaptionEdits': 1},
       'rooms' => {
         'rooms': [
           {'roomId': '!r:x', 'unread': 3, 'encrypted': true},
@@ -128,6 +128,107 @@ void main() {
     final missing = add('missing', kind: 'm.file');
     expect(actions(missing), isNot(contains(MessageAction.downloadFile)));
   });
+
+  test('caption edit requires an owned original media message', () {
+    for (final kind in ['m.image', 'm.file', 'm.audio', 'm.video']) {
+      final item = add('\$$kind', kind: kind, url: 'mxc://x/file');
+      expect(actions(item), contains(MessageAction.edit));
+      expect(client.prepareCaptionEdit('!r:x', item)!.caption, isNull);
+    }
+    for (final other in [
+      add(r'$peer', sender: '@other:x', kind: 'm.image', url: 'mxc://x/peer'),
+      add(r'$sticker', type: 'm.sticker', url: 'mxc://x/sticker'),
+      add(r'$no-url', kind: 'm.audio'),
+      add(r'$link', kind: 'm.video', url: 'https://x/different'),
+      add(r'$empty', kind: 'm.file', url: 'mxc://x/file', body: ' '),
+      add('local', kind: 'm.file', url: 'mxc://x/file'),
+    ]) {
+      expect(actions(other), isNot(contains(MessageAction.edit)));
+      expect(client.prepareCaptionEdit('!r:x', other), isNull);
+    }
+  });
+
+  test(
+    'caption edits preserve thread, metadata and source across sync and rollback',
+    () {
+      const file = {
+        'msgtype': 'm.video',
+        'filename': 'clip.mp4',
+        'file': {
+          'url': 'mxc://x/video',
+          'key': {
+            'k': 'fixture',
+            'key_ops': ['encrypt', 'decrypt'],
+          },
+        },
+        'info': {'mimetype': 'video/mp4', 'size': 2829},
+      };
+      const original = {
+        'type': 'm.room.message',
+        'sender': '@me:x',
+        'origin_server_ts': 1,
+        'event_id': r'$media',
+        'content': {
+          ...file,
+          'body': 'First',
+          'm.relates_to': {
+            'rel_type': 'm.thread',
+            'event_id': r'$root',
+            'm.in_reply_to': {'event_id': r'$child'},
+          },
+        },
+      };
+      Map<String, dynamic> replace(
+        String id,
+        int ts,
+        String url, {
+        String k = 'fixture',
+      }) => {
+        ...original,
+        'event_id': id,
+        'origin_server_ts': ts,
+        'content': {
+          'm.relates_to': {'rel_type': 'm.replace', 'event_id': r'$media'},
+          'm.new_content': {
+            ...file,
+            'body': 'Revised',
+            'file': {
+              'key': {
+                'k': k,
+                'key_ops': ['decrypt', 'encrypt'],
+              },
+              'url': url,
+            },
+          },
+        },
+      };
+      timeline.appendAll([original]);
+      final item = timeline[r'$media']!;
+      final before = client.prepareCaptionEdit('!r:x', item)!;
+      expect(before.caption, 'First');
+      timeline.appendAll([replace(r'$caption', 2, 'mxc://x/video')]);
+      expect(before.current, isFalse);
+      expect(item.threadRoot, r'$root');
+      expect(item.replyToEventId, r'$child');
+      expect(item.sizeBytes, 2829);
+      expect(item.mimeType, 'video/mp4');
+      expect(item.media?['file']['url'], 'mxc://x/video');
+      expect(client.prepareCaptionEdit('!r:x', item)!.caption, 'Revised');
+      timeline.appendAll([replace(r'$different', 3, 'mxc://x/new-file')]);
+      expect(actions(item), isNot(contains(MessageAction.edit)));
+      timeline.appendAll([
+        {
+          'event_id': r'$discard',
+          'type': 'm.room.redaction',
+          'redacts': r'$different',
+        },
+      ]);
+      expect(client.prepareCaptionEdit('!r:x', item)!.caption, 'Revised');
+      expect(before.current, isFalse);
+      timeline.appendAll([replace(r'$newkey', 4, 'mxc://x/video', k: 'other')]);
+      expect(actions(item), isNot(contains(MessageAction.edit)));
+    },
+  );
 
   test('membership rows are informational only', () {
     timeline.appendAll([

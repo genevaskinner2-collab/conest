@@ -6,18 +6,8 @@ part of 'provider_session.dart';
 abstract final class XmppBlocks {
   static const object = 'blocks';
 
-  static int wireBytes(int size, int block, int count) {
-    if (count < 2 || count > 32) return 0;
-    final last = AttachmentPolicy.retainedPieceBytes(
-      size,
-      block,
-      count,
-      count - 1,
-    );
-    if (last <= 0) return 0;
-    final total = (count - 1) * (block + 16) + last;
-    return total <= ProviderDescriptor.maxBytes ? total : 0;
-  }
+  static int wireBytes(int size, int block, int count) =>
+      count < 2 ? 0 : ProviderCoordinator.xmppBytes(size, block, count);
 
   /// Never trust a count or offset from the service. Positions and digest
   /// sizes must agree with the locally admitted direct file.

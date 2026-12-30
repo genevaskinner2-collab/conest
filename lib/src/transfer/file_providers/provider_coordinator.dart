@@ -3,6 +3,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import '../../native_library.dart' show conestNativeLibraryCandidates;
+import '../attachment_policy.dart';
 import 'provider.dart';
 
 typedef _Native = Int64 Function(Int64, Int64, Int64);
@@ -11,6 +12,7 @@ typedef _DestinationNative = Int64 Function(Int64, Int64, Int64, Int64);
 typedef _Destination = int Function(int, int, int, int);
 typedef _DispatchNative = Int64 Function(Int64, Int64, Int64, Int64, Int64);
 typedef _Dispatch = int Function(int, int, int, int, int);
+typedef _XmppBytes = int Function(int, int, int, int, int, int);
 typedef ProviderWindow = ({int pieces, int timeoutMs});
 
 enum ProviderReadPhase { pending, reading, cancelled, received }
@@ -58,6 +60,7 @@ abstract final class ProviderCoordinator {
   static bool get nativeSessions => _native?.session != null;
   static bool get nativeAttempts => _native?.attempt != null;
   static bool get nativeMail => _native?.mail != null;
+  static bool get nativeXmpp => _native?.xmpp != null;
   static bool get nativeDispatch => _native?.dispatch != null;
   static bool get nativeDispatchAfter => _native?.dispatchAfter != null;
   static bool get nativePair => _native?.pair != null;
@@ -78,6 +81,7 @@ abstract final class ProviderCoordinator {
     _Dispatch? session,
     _Destination? attempt,
     _Dispatch? mail,
+    _XmppBytes? xmpp,
     _Dispatch? dispatch,
     _Dispatch? dispatchAfter,
     _Step? pair,
@@ -98,6 +102,7 @@ abstract final class ProviderCoordinator {
     const sessionName = 'conest_provider_session_v1';
     const attemptName = 'conest_provider_attempt_v1';
     const mailName = 'conest_provider_mail_v1';
+    const xmppName = 'conest_provider_xmpp_v1';
     const dispatchName = 'conest_provider_dispatch_v1';
     const dispatchAfterName = 'conest_provider_dispatch_v2';
     const pairName = 'conest_provider_pair_v1';
@@ -189,6 +194,20 @@ abstract final class ProviderCoordinator {
               mail(34, 1, 0, 1, 900000) != 0 ||
               mail(2, 1, 0, 0, 0) != 0)) {
         throw StateError('Provider mail ABI mismatch');
+      }
+      final xmpp = library.providesSymbol(xmppName)
+          ? library.lookupFunction<
+              Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64),
+              _XmppBytes
+            >(xmppName, isLeaf: true)
+          : null;
+      if (xmpp != null &&
+          (xmpp(1, 131072, 1, 17, 15, 900000) != 17 ||
+              xmpp(131073, 131072, 2, 131105, 0, 1) != 131105 ||
+              xmpp(131073, 131072, 2, 131104, 0, 1) != 0 ||
+              xmpp(1, 131072, 1, 17, 16, 1) != 0 ||
+              xmpp(1, 131072, 1, 17, 0, 0) != 0)) {
+        throw StateError('Provider XMPP ABI mismatch');
       }
       final dispatch = library.providesSymbol(dispatchName)
           ? library.lookupFunction<_DispatchNative, _Dispatch>(
@@ -351,6 +370,7 @@ abstract final class ProviderCoordinator {
         session: session,
         attempt: attempt,
         mail: mail,
+        xmpp: xmpp,
         dispatch: dispatch,
         dispatchAfter: dispatchAfter,
         pair: pair,
@@ -416,6 +436,54 @@ abstract final class ProviderCoordinator {
         phase,
       _ => null,
     };
+  }
+
+  static const xmppLifetimeMs = 15 * 60 * 1000;
+
+  /// Complete object size under the selected service's advertised limit.
+  /// Zero refuses a malformed file, expired reference or full notice queue.
+  static int xmppBytes(
+    int size,
+    int block,
+    int count, {
+    int advertisedLimit = ProviderDescriptor.maxBytes,
+    int occupied = 0,
+    int remainingMs = xmppLifetimeMs,
+  }) {
+    final xmpp = _native?.xmpp;
+    if (xmpp != null) {
+      final bytes = xmpp(
+        size,
+        block,
+        count,
+        advertisedLimit,
+        occupied,
+        remainingMs,
+      );
+      if (bytes != 0 &&
+          (bytes < 1 ||
+              bytes > min(advertisedLimit, ProviderDescriptor.maxBytes) ||
+              bytes != size + count * 16)) {
+        throw StateError('Invalid XMPP object size');
+      }
+      return bytes;
+    }
+
+    // Older components validate direct pieces individually.
+    if (count < 1 ||
+        count > 32 ||
+        occupied < 0 ||
+        occupied >= 16 ||
+        remainingMs < 1 ||
+        remainingMs > xmppLifetimeMs ||
+        AttachmentPolicy.retainedPieceBytes(size, block, count, count - 1) <=
+            0) {
+      return 0;
+    }
+    final bytes = size + count * 16;
+    return bytes <= min(advertisedLimit, ProviderDescriptor.maxBytes)
+        ? bytes
+        : 0;
   }
 
   /// The account owner checks the authenticated direct offer and selected

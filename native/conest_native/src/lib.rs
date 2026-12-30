@@ -39,6 +39,8 @@ mod conversation_attachment_cancel;
 mod conversation_attachment_manual;
 mod conversation_attachment_restore;
 mod conversation_attachment_send;
+mod conversation_attachment_journal;
+mod conversation_attachment_live;
 mod conversation_rewrite;
 mod conversation_ordered_read;
 mod conversation_text_retry;

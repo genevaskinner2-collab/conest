@@ -6,6 +6,58 @@ const MAX_SEALED_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_IN_FLIGHT: u64 = 8;
 const MAX_ATTEMPT_MS: u64 = 60_000;
 
+/// Single and packed XMPP references share the deployed direct file
+/// layout. Bound the total object, including one tag per position, by
+/// both the receiving service and the local working set.
+pub fn xmpp_bytes(
+    size: u64,
+    block: u64,
+    count: u64,
+    advertised: u64,
+    occupied: u64,
+    remaining_ms: u64,
+) -> Option<u64> {
+    if occupied >= 16 || !(1..=15 * 60 * 1000).contains(&remaining_ms) {
+        return None;
+    }
+    let tail = count.checked_sub(1)?;
+    crate::transfer::retained_piece_bytes(size, block, count, tail)?;
+    let sealed = size.checked_add(count.checked_mul(16)?)?;
+    (sealed <= advertised.min(MAX_SEALED_BYTES)).then_some(sealed)
+}
+
+#[test]
+fn xmpp_slot_covers_every_position_within_the_original_notice() {
+    const BLOCK: u64 = 131_072;
+    for count in 1..=32 {
+        let size = (count - 1) * BLOCK + 1;
+        let sealed = size + 16 * count;
+        assert_eq!(
+            xmpp_bytes(size, BLOCK, count, sealed, 15, 900_000),
+            Some(sealed)
+        );
+        assert_eq!(xmpp_bytes(size, BLOCK, count, sealed - 1, 0, 1), None);
+        assert_eq!(xmpp_bytes(size, BLOCK, count + 1, u64::MAX, 0, 1), None);
+    }
+    let full = MAX_SEALED_BYTES - 32 * 16;
+    assert_eq!(
+        xmpp_bytes(full, BLOCK, 32, u64::MAX, 0, 1),
+        Some(MAX_SEALED_BYTES)
+    );
+    assert_eq!(xmpp_bytes(full + 1, BLOCK, 32, u64::MAX, 0, 1), None);
+    for (occupied, left) in [(16, 1), (0, 0), (0, 900_001), (u64::MAX, u64::MAX)] {
+        assert_eq!(xmpp_bytes(1, BLOCK, 1, 17, occupied, left), None);
+    }
+    for (size, block, count) in [
+        (0, BLOCK, 1),
+        (1, 0, 1),
+        (1, BLOCK, 0),
+        (1, BLOCK, u64::MAX),
+    ] {
+        assert_eq!(xmpp_bytes(size, block, count, u64::MAX, 0, 1), None);
+    }
+}
+
 /// One verified provider object. Only Pending, Cancelled and Received are
 /// durable. A live read owns the slot before the host calls user policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

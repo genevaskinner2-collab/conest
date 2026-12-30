@@ -6,6 +6,12 @@ typedef TelegramAlbumPhoto = ({
   int height,
 });
 
+final class TelegramAlbumCaptionTooLong implements Exception {
+  const TelegramAlbumCaptionTooLong(this.length, this.limit);
+  final int length;
+  final int limit;
+}
+
 Map<String, Object?> _photoInput(
   Map<String, Object?> source,
   int width,
@@ -23,7 +29,8 @@ Map<String, Object?> _photoInput(
   'has_spoiler': false,
 };
 
-/// An independent album does not consume any text, captions or reply drafts.
+/// The album has its own caption. The chat's composer is never imported or
+/// consumed by reviewing or sending an album.
 final class TelegramAlbumReview extends _TelegramPostReview {
   TelegramAlbumReview._(
     super.client,
@@ -31,8 +38,12 @@ final class TelegramAlbumReview extends _TelegramPostReview {
     super.login,
     super.name,
     this._photos,
+    this._input,
+    this.caption,
   );
   final List<TelegramAlbumPhoto> _photos;
+  final String _input;
+  final String caption;
   List<String> get names => [for (final photo in _photos) photo.upload.name];
 
   static bool available(TelegramClient client, TgChat chat) =>
@@ -63,8 +74,59 @@ final class TelegramAlbumReview extends _TelegramPostReview {
       login,
       name,
       List.unmodifiable(photos),
+      '',
+      '',
     );
     return item._rulesMatch ? item : null;
+  }
+
+  /// Only a deliberate review may replace the displayed caption. Keep the
+  /// original editable while TDLib checks the current account's limit.
+  Future<TelegramAlbumReview?> reviewCaption(
+    String draft, {
+    required bool Function() stillCurrent,
+  }) async {
+    bool active() => !_used && current && stillCurrent();
+    if (!active() || draft.length > 4096) return null;
+    final input = draft.trim();
+    final outgoing = _client.filteredEditOrCaption(_chat, input);
+    if (outgoing.isNotEmpty) {
+      final option = await _client.engine.send({
+        '@type': 'getOption',
+        'name': 'message_caption_length_max',
+      });
+      final limit = tdDecimalInt(option['value']);
+      if (!active() ||
+          option['@type'] != 'optionValueInteger' ||
+          limit == null ||
+          limit <= 0) {
+        return null;
+      }
+      final length = outgoing.runes.length;
+      if (length > limit) throw TelegramAlbumCaptionTooLong(length, limit);
+      if (_client.filteredEditOrCaption(_chat, input) != outgoing) {
+        throw TelegramFilterBlocked();
+      }
+    }
+    if (!active()) return null;
+    _used = true;
+    return TelegramAlbumReview._(
+      _client,
+      _chat,
+      _login,
+      _name,
+      _photos,
+      input,
+      outgoing,
+    );
+  }
+
+  bool get _captionCurrent {
+    try {
+      return _client.filteredEditOrCaption(_chat, _input) == caption;
+    } on TelegramFilterBlocked {
+      return false;
+    }
   }
 
   @override
@@ -73,11 +135,12 @@ final class TelegramAlbumReview extends _TelegramPostReview {
   TgContentKind get _kind => TgContentKind.photo;
   @override
   bool get _rulesMatch =>
+      _captionCurrent &&
       TelegramPhotoAlbum.check([
-        for (final photo in _photos)
-          (photo.upload.snapshot.size, photo.width, photo.height, 0, 0, 0),
-      ], response: false) ==
-      TelegramDelivery.pending;
+            for (final photo in _photos)
+              (photo.upload.snapshot.size, photo.width, photo.height, 0, 0, 0),
+          ], response: false) ==
+          TelegramDelivery.pending;
 
   TelegramDelivery _result(Map<String, dynamic> response) {
     final messages = response['messages'];
@@ -95,6 +158,14 @@ final class TelegramAlbumReview extends _TelegramPostReview {
           row['content'] is! Map ||
           row['content']['@type'] != 'messagePhoto') {
         return TelegramDelivery.invalid;
+      }
+      if (caption.isNotEmpty) {
+        final value = row['content']['caption'];
+        if (value is! Map ||
+            value['@type'] != 'formattedText' ||
+            value['text'] != (i == 0 ? caption : '')) {
+          return TelegramDelivery.invalid;
+        }
       }
       final photo = _photos[i];
       slots.add((
@@ -118,7 +189,8 @@ final class TelegramAlbumReview extends _TelegramPostReview {
         chatId: _chat.id,
         current: active,
         submit: (sources) async {
-          if (!active()) return TelegramDelivery.failed;
+          // Staging the file handles can yield after the permission check.
+          if (!active() || !_captionCurrent) return TelegramDelivery.failed;
           submitted = true;
           final result = await _client.engine.send({
             '@type': 'sendMessageAlbum',
@@ -128,7 +200,10 @@ final class TelegramAlbumReview extends _TelegramPostReview {
               for (final (i, photo) in _photos.indexed)
                 {
                   ..._photoInput(sources[i], photo.width, photo.height),
-                  'caption': {'@type': 'formattedText', 'text': ''},
+                  'caption': {
+                    '@type': 'formattedText',
+                    'text': i == 0 ? caption : '',
+                  },
                 },
             ],
           });

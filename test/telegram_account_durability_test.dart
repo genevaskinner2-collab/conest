@@ -76,11 +76,13 @@ void main() {
     return controller;
   }
 
-  Future<TelegramClient> ready() async {
+  Future<TelegramClient> ready({bool withChat = false}) async {
     final service = owner.telegram;
     final loaded = Completer<void>();
     void changed() {
-      if (!loaded.isCompleted && service.client?.bridgeLogin != null) {
+      if (!loaded.isCompleted &&
+          service.client?.bridgeLogin != null &&
+          (!withChat || service.client?.chats[10] != null)) {
         loaded.complete();
       }
     }
@@ -215,6 +217,108 @@ void main() {
       },
     );
   }
+
+  test(
+    'M30 notification permission does not escape a failed vault write',
+    () async {
+      final service = owner.telegram;
+      await service.enable();
+      final client = await ready(withChat: true);
+      expect(client.chats[10]!.canPost, isTrue);
+      final login = client.bridgeLogin!;
+      expect(service.notificationsEnabled, isFalse);
+      vault.failNextDecision = true;
+      await expectLater(
+        service.setNotificationsEnabled(login, true),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(service.notificationsEnabled, isFalse);
+      expect(client.mods.notificationActor, isNull);
+      expect(await client.sendText(10, 'Ordinary message'), isTrue);
+      await owner.flushPendingChanges();
+      final stored = (await vault.load()).networkChats['telegramMods'] as Map;
+      expect(stored['notificationActor'], isNull);
+      expect(stored['hidden'], ['primary']);
+      await service.stop();
+      owner.dispose();
+      owner = await open();
+      await owner.telegram.start();
+      await ready();
+      expect(owner.telegram.notificationsEnabled, isFalse);
+    },
+  );
+
+  for (final change in ['filter', 'switch']) {
+    test('M30 notification permission held across a $change', () async {
+      final service = owner.telegram;
+      await service.enable();
+      final client = await ready();
+      final pending = vault.hold = _PendingWrite();
+      final saving = service.setNotificationsEnabled(client.bridgeLogin!, true);
+      final proposed = await pending.entered.future.timeout(
+        const Duration(seconds: 3),
+      );
+      final proposedMods = proposed.networkChats['telegramMods'] as Map;
+      expect(proposedMods['notificationActor'], client.selfUserId);
+      expect((service.readMods() as Map)['notificationActor'], isNull);
+      expect(service.notificationsEnabled, isFalse);
+      Future<void>? switching;
+      if (change == 'switch') {
+        switching = service.addAccount();
+      } else {
+        client.mods.hiddenWords = ['edited'];
+        await service.saveMods();
+      }
+      pending.release.complete();
+      await saving;
+      if (switching != null) {
+        await switching;
+        await ready();
+        expect(service.notificationsEnabled, isFalse);
+        await service.selectAccount(service.accounts.first);
+        await ready();
+      }
+      await owner.flushPendingChanges();
+      final stored = (await vault.load()).networkChats['telegramMods'] as Map;
+      expect(service.notificationsEnabled, change == 'filter');
+      expect(stored['notificationActor'], change == 'filter' ? 1 : null);
+      expect(stored['hidden'], [change == 'filter' ? 'edited' : 'primary']);
+    });
+  }
+
+  test(
+    'M30 notification permission survives a restart and an explicit disable',
+    () async {
+      final service = owner.telegram;
+      await service.enable();
+      final primary = await ready();
+      await service.setNotificationsEnabled(primary.bridgeLogin!, true);
+      expect(service.notificationsEnabled, isTrue);
+      await service.addAccount();
+      final secondary = await ready();
+      expect(service.notificationsEnabled, isFalse);
+      await service.setNotificationsEnabled(secondary.bridgeLogin!, true);
+      await service.stop();
+      owner.dispose();
+      owner = await open();
+      await owner.telegram.start();
+      final restored = await ready();
+      expect(owner.telegram.notificationsEnabled, isTrue);
+      await owner.telegram.setNotificationsEnabled(
+        restored.bridgeLogin!,
+        false,
+      );
+      expect(owner.telegram.notificationsEnabled, isFalse);
+      final settings = (await vault.load()).networkChats['telegramMods'] as Map;
+      final other = (settings['localMods'] as Map).values.single as Map;
+      expect(other['notificationActor'], isNull);
+      expect(settings['notificationActor'], 1);
+      expect(settings['hidden'], ['primary']);
+      await owner.telegram.selectAccount(owner.telegram.accounts.first);
+      await ready();
+      expect(owner.telegram.notificationsEnabled, isTrue);
+    },
+  );
 
   test('M30 failed enable cannot activate or leak into a later save', () async {
     final pending = vault.hold = _PendingWrite();

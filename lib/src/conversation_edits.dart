@@ -133,13 +133,24 @@ extension ConversationEdits on MessengerController {
         !identical(owner, _contactApprovalGeneration)) {
       return;
     }
+    await _queueBodyRevision(contact, changed, owner);
+  }
+
+  Future<void> _queueBodyRevision(
+    ContactRecord contact,
+    ChatMessage changed,
+    Object owner,
+  ) async {
+    final peer = contact.deviceId;
+    final editedAt = changed.editedAt;
+    if (editedAt == null || !identical(owner, appModeOwner)) return;
     final payload = QueuedEnvelopePayload(
       kind: 'message_edit',
       messageId: _randomId('edit'),
       conversationId: _crypto.conversationIdFor(peer),
       plaintext: jsonEncode({
-        'targetMessageId': messageId,
-        'body': trimmed,
+        'targetMessageId': changed.id,
+        'body': changed.body,
         'editedAt': editedAt.toIso8601String(),
       }),
       createdAt: _now().toUtc(),

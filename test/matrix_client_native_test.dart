@@ -8,6 +8,7 @@ import 'dart:isolate';
 import 'dart:math';
 
 import 'package:conest/src/matrix_native.dart';
+import 'package:conest/src/matrix_timeline.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 typedef _Wire = Map<String, dynamic>;
@@ -427,6 +428,34 @@ void main() {
 
   final homeserverUrl = Platform.environment['CONEST_MATRIX_HOMESERVER'];
   final native = NativeMatrixClient.tryCreate();
+  test(
+    'Matrix caption edit rejects an incomplete request before login',
+    () async {
+      // This offline check contains neither a destination nor a target.
+      // A previous library rejects the operation, a current one rejects
+      // the missing fields before it needs a session.
+      final expected = Platform.environment['CONEST_MATRIX_CAPTION_NATIVE'];
+      if (native == null) {
+        expect(expected, anyOf(isNull, '0'));
+        return;
+      }
+      final probe = native.forProfile();
+      addTearDown(probe.dispose);
+      try {
+        await probe.request('edit_attachment_caption', const {
+          'caption': null,
+        }, const Duration(seconds: 5));
+        fail('Incomplete edit was accepted.');
+      } on MatrixClientException catch (error) {
+        const current = 'invalid Matrix caption edit';
+        const legacy = 'unknown Matrix operation edit_attachment_caption';
+        expect(error.message, anyOf(current, legacy));
+        if (expected != null) {
+          expect(error.message == current ? '1' : '0', expected);
+        }
+      }
+    },
+  );
   if (homeserverUrl == null || homeserverUrl.isEmpty || native == null) {
     test(
       'native Matrix client',
@@ -632,38 +661,191 @@ void main() {
       });
       expect(member['displayName'], 'bob$suffix');
 
-      // A file round-trips through (encrypted) upload and download.
+      // Reuse the same small attachment and the two existing test users.
+      expect(capabilities['attachmentCaptionEdits'], 1);
       final source = File('${store.path}/upload.txt')
         ..writeAsStringSync('conest file $suffix');
-      final file = await native.request('send_file', {
-        'roomId': roomId,
-        'path': source.path,
-        'name': 'upload.txt',
-        'mimeType': 'text/plain',
-      });
-      expect(file['eventId'], startsWith('\$'));
-      Map? fileEvent;
-      await waitFor(() async {
-        final page = await native.request('messages', {
-          'roomId': roomId,
-          'limit': 30,
+      Future<_Wire> message(String room, String id) async {
+        _Wire? result;
+        await waitFor(() async {
+          final page = await native.request('messages', {
+            'roomId': room,
+            'limit': 30,
+          });
+          result = (page['events'] as List)
+              .cast<_Wire>()
+              .where(
+                (event) =>
+                    event['event_id'] == id &&
+                    event['type'] == 'm.room.message',
+              )
+              .firstOrNull;
+          return result != null;
+        }, 'The SDK did not return the decrypted file or replacement');
+        return result!;
+      }
+
+      var transaction = 0;
+      _Wire edit(String room, String id, String? caption) => {
+        'roomId': room,
+        'eventId': id,
+        'caption': caption,
+        'transaction': (++transaction).toRadixString(16).padLeft(32, '0'),
+      };
+
+      Future<_Wire> roundTrip(String room, {required bool encrypted}) async {
+        final file = await native.request('send_file', {
+          'roomId': room,
+          'path': source.path,
+          'name': 'upload.txt',
+          'mimeType': 'text/plain',
         });
-        fileEvent = (page['events'] as List)
-            .cast<Map>()
-            .where((event) => event['event_id'] == file['eventId'])
-            .firstOrNull;
-        return fileEvent != null;
-      }, 'The file event never appeared');
-      final content = fileEvent!['content'] as Map;
-      final downloaded = File('${store.path}/download.txt');
-      await native.request('download', {
-        'source': {
-          if (content['file'] != null) 'file': content['file'],
-          if (content['url'] != null) 'url': content['url'],
+        final id = file['eventId'] as String;
+        expect(id, startsWith(r'$'));
+        final original = await message(room, id);
+        final content = original['content'] as Map;
+        final descriptor = encrypted ? 'file' : 'url';
+        expect(content['msgtype'], 'm.file');
+        expect(content['info']['mimetype'], 'text/plain');
+        expect(content[descriptor] != null, isTrue);
+        expect(content.containsKey(encrypted ? 'url' : 'file'), isFalse);
+        final timeline = MatrixTimeline()..appendAll([original]);
+        final item = timeline[id]!;
+        expect(item.attachmentCaption, isNull);
+
+        Future<void> download(String label) async {
+          final target = File('${store.path}/$label.txt');
+          await native.request('download', {
+            'source': item.media!,
+            'path': target.path,
+          });
+          expect(await target.readAsString(), 'conest file $suffix');
+        }
+
+        if (encrypted) await download('download');
+        final ids = {id};
+        for (final caption in ['First caption', 'Revised\ncaption 👋', null]) {
+          final command = edit(room, id, caption);
+          final sent = await native.request('edit_attachment_caption', command);
+          final replacementId = sent['eventId'] as String;
+          expect(replacementId, startsWith(r'$'));
+          expect(ids.add(replacementId), isTrue);
+          if (ids.length == 2) {
+            final retry = await native.request(
+              'edit_attachment_caption',
+              command,
+            );
+            expect(retry['eventId'], replacementId);
+          }
+          // Bob sees the actual wire event. Only Alice's SDK needs to
+          // decrypt the encrypted room's content to inspect the media.
+          final wire = await http(
+            'GET',
+            '/_matrix/client/v3/rooms/${Uri.encodeComponent(room)}/event/'
+                '${Uri.encodeComponent(replacementId)}',
+            token: bobToken,
+          );
+          expect(
+            wire['type'],
+            encrypted ? 'm.room.encrypted' : 'm.room.message',
+          );
+          final replacement = await message(room, replacementId);
+          expect(replacement['sender'], session['userId']);
+          final body = replacement['content'] as Map;
+          expect(body['m.relates_to'], {
+            'rel_type': 'm.replace',
+            'event_id': id,
+          });
+          final next = body['m.new_content'] as Map;
+          expect(next['msgtype'], content['msgtype']);
+          expect(next['info'], content['info']);
+          expect(next.containsKey(encrypted ? 'url' : 'file'), isFalse);
+          expect(next['body'], caption ?? 'upload.txt');
+          expect(next['filename'], caption == null ? null : 'upload.txt');
+          // Do not print an encrypted descriptor if the SDK changes it.
+          expect(
+            equals(content[descriptor]).matches(next[descriptor], {}),
+            isTrue,
+            reason: 'Caption edit changed the original media source',
+          );
+          timeline.appendAll([replacement]);
+          expect(timeline.items, hasLength(1));
+          expect(item.edited, isTrue);
+          expect(item.fileName, 'upload.txt');
+          expect(item.attachmentCaption, caption);
+          expect(timeline.canEditAttachment(item), isTrue);
+        }
+        await download(encrypted ? 'edited' : 'plain');
+        return original;
+      }
+
+      await roundTrip(roomId, encrypted: true);
+      // A separate private room exercises the plain MXC URL path.
+      final plain = await http(
+        'POST',
+        '/_matrix/client/v3/createRoom',
+        body: {
+          'preset': 'private_chat',
+          'invite': [session['userId']],
         },
-        'path': downloaded.path,
+        token: bobToken,
+      );
+      final plainId = plain['room_id'] as String;
+      await native.request('join_address', {'address': plainId});
+      await waitFor(() async {
+        final rooms = await native.request('rooms');
+        return (rooms['rooms'] as List).cast<_Wire>().any(
+          (r) =>
+              r['roomId'] == plainId &&
+              r['invited'] == false &&
+              r['members'] == 2,
+        );
+      }, 'The unencrypted test room was never joined');
+      final plainFile = await roundTrip(plainId, encrypted: false);
+      final foreign = await http(
+        'PUT',
+        '/_matrix/client/v3/rooms/${Uri.encodeComponent(plainId)}/send/'
+            'm.room.message/media$suffix',
+        body: {
+          'msgtype': 'm.file',
+          'body': 'bob.txt',
+          'url': plainFile['content']['url'],
+        },
+        token: bobToken,
+      );
+      await expectLater(
+        native.request(
+          'edit_attachment_caption',
+          edit(plainId, foreign['event_id'] as String, 'must refuse'),
+        ),
+        throwsA(
+          isA<MatrixClientException>().having(
+            (error) => error.message,
+            'reason',
+            contains('author'),
+          ),
+        ),
+      );
+      final stale = edit(
+        plainId,
+        plainFile['event_id'] as String,
+        'after leaving',
+      );
+      final review = await native.request('review_leave', {'roomId': plainId});
+      await native.request('leave_joined', {
+        'roomId': plainId,
+        'review': review,
       });
-      expect(downloaded.readAsStringSync(), 'conest file $suffix');
+      await expectLater(
+        native.request('edit_attachment_caption', stale),
+        throwsA(
+          isA<MatrixClientException>().having(
+            (error) => error.message,
+            'reason',
+            anyOf(contains('membership'), 'unknown Matrix room'),
+          ),
+        ),
+      );
 
       // A plain to-device message reaches the other account.
       final bobSync = await http(

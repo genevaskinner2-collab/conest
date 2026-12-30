@@ -2202,6 +2202,31 @@ void registerProviderControllerCases() {
     }
 
     for (final packed in [false, true]) {
+      for (final event in ['expiry', 'rewind']) {
+        test(
+          'a ${packed ? 'packed' : 'single'} notice stays retired after $event',
+          () async {
+            final pair = _XmppCopyPair();
+            await pair.startCopy(packed);
+            expect(await pair.upload(), isTrue);
+            await pair.arrive();
+            final review = pair.receiver.reviewXmppCopy(pair.id)!;
+            expect(review.available, isTrue);
+            pair.elapsed = event == 'expiry'
+                ? const Duration(minutes: 16)
+                : const Duration(seconds: -30);
+            expect(review.available, isFalse);
+            pair.elapsed = Duration.zero;
+            expect(review.available, isFalse);
+            expect(await pair.http.run(review.confirm), isFalse);
+            review.cancel();
+            expect(pair.receiver.canReviewXmppCopy(pair.id), isFalse);
+            expect(pair.receiver.attachmentAwaitingAcceptance(pair.id), isTrue);
+            expect(pair.http.gets, 0);
+          },
+        );
+      }
+
       for (final change in ['expiry', 'account change', 'policy withdrawal']) {
         test(
           'consent cannot revive a ${packed ? 'packed ' : ''}notice after $change',
@@ -2433,6 +2458,102 @@ void registerProviderControllerCases() {
           expect(pair.row.state.awaitsRecipientAck, isTrue);
         },
       );
+    }
+
+    test(
+      'a dropped XMPP connection releases the peer before a late GET',
+      () async {
+        final pair = _XmppCopyPair();
+        await pair.startCopy(true);
+        expect(await pair.upload(), isTrue);
+        await pair.arrive();
+        final gate = pair.http.waitAfterGet = Completer<void>();
+        addTearDown(() {
+          if (!gate.isCompleted) gate.complete();
+        });
+        expect(await pair.download(), isTrue);
+        await pair.http.reading.future.timeout(const Duration(seconds: 5));
+        pair.relay.shouldFailStore = (_, _, _, _, envelope) {
+          if (envelope.kind == 'attachment_chunk_request') pair.requests++;
+          return false;
+        };
+        await pair.receiver.xmppChannel!.session!.stop();
+        await _waitForIroh(() => pair.http.closed == 2 && pair.requests > 0);
+        await pair.waitForDelivery();
+        expect(gate.isCompleted, isFalse);
+        gate.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(pair.http.gets, 1);
+        expect(pair.http.puts, 1);
+        expect(pair.receiver.attachmentBytesFor(pair.id), pair.bytes);
+        expect(pair.receiver.canReviewXmppCopy(pair.id), isFalse);
+      },
+    );
+
+    for (final connection in ['carrier', 'chat']) {
+      for (final action in ['review', 'PUT', 'GET']) {
+        test('$connection interruption retires a packed $action', () async {
+          final pair = _XmppCopyPair();
+          await pair.startCopy(true);
+          final sending = action == 'PUT';
+          final owner = sending ? pair.sender : pair.receiver;
+          final gate = Completer<void>();
+          addTearDown(() {
+            if (!gate.isCompleted) gate.complete();
+          });
+          Future<bool>? submission;
+          if (sending) {
+            pair.http.waitAfterPut = gate;
+            submission = pair.upload();
+            await pair.http.submitted.future.timeout(
+              const Duration(seconds: 5),
+            );
+          } else {
+            expect(await pair.upload(), isTrue);
+            await pair.arrive();
+          }
+          final review = action == 'review'
+              ? owner.reviewXmppCopy(pair.id)!
+              : null;
+          if (action == 'GET') {
+            pair.http.waitAfterGet = gate;
+            expect(await pair.download(), isTrue);
+            await pair.http.reading.future.timeout(const Duration(seconds: 5));
+          }
+
+          // Keep the HTTP response blocked. Reconnect the same account and
+          // resource without going through sign-out or a settings change.
+          final session = connection == 'carrier'
+              ? owner.xmppChannel!.session!
+              : owner.xmppChatClient!.session;
+          await session.stop();
+          await Future<void>.delayed(Duration.zero);
+          final closed = pair.http.closed;
+          session.start();
+          await _waitForIroh(
+            () =>
+                owner.xmppChannel?.state == XmppCarrierState.connected &&
+                owner.xmppChatClient?.canSendFiles == true,
+            reason: 'The current account did not reconnect',
+          );
+          gate.complete();
+          if (submission != null) {
+            expect(await submission, isFalse);
+            await pair.receiver.pollNow();
+            expect(pair.receiver.canReviewXmppCopy(pair.id), isFalse);
+          }
+          if (review != null) {
+            expect(review.available, isFalse);
+            expect(await pair.http.run(review.confirm), isFalse);
+            expect(owner.canReviewXmppCopy(pair.id), isFalse);
+          }
+          expect(closed, action == 'GET' ? 2 : 1);
+          expect(pair.http.puts, 1);
+          expect(pair.http.gets, action == 'GET' ? 1 : 0);
+          expect(pair.receiver.attachmentAvailableLocally(pair.id), isFalse);
+          expect(pair.row.state.awaitsRecipientAck, isTrue);
+        });
+      }
     }
 
     for (final direction in ['review', 'PUT', 'GET']) {

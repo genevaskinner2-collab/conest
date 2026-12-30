@@ -5,6 +5,76 @@ part of 'messenger_controller_test.dart';
 /// hints and LAN-direct files, and it never reaches the vault, an invite or
 /// a message to a contact.
 void _cableLinkControllerTests() {
+  for (final direct in [true, false]) {
+    test(
+      'a future LAN ${direct ? 'endpoint' : 'probe'} cannot authorize an oversized file',
+      () async {
+        final network = _InProcessIrohNetwork();
+        final relay = _FakeRelayClient();
+        var now = DateTime.now().toUtc();
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          transportRegistryFactory: network.registry,
+          nowProvider: () => now,
+        );
+        addTearDown(alice.dispose);
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+          lanAddresses: direct ? [] : ['192.168.1.25'],
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(bob.dispose);
+        for (final controller in [alice, bob]) {
+          await controller.updateGlobalConnectivity(_lanAndIroh);
+          controller.irohTransferLimitBytesForTesting = 1024 * 1024;
+        }
+        await _pairControllers(alice, bob);
+        final peer = alice.contacts.single;
+        if (direct) {
+          alice.cachePeerLanDirectHintForTesting(peer.deviceId, {
+            'senderLanDirectPort': 43210,
+            'senderLanAddresses': ['192.168.1.25'],
+          });
+          alice.peerLanDirectEndpointForTesting(peer.deviceId)!.cachedAt = now
+              .add(const Duration(hours: 1));
+        } else {
+          await alice.checkContactRoutes(
+            peer,
+            persist: false,
+            exchangeRouteUpdate: false,
+          );
+          expect(
+            peer.lanRouteHints.any(
+              (route) => alice.routeHealthFor(route)?.available == true,
+            ),
+            isTrue,
+          );
+          expect(alice.peerLanDirectEndpointForTesting(peer.deviceId), isNull);
+          now = now.subtract(const Duration(seconds: 1));
+        }
+        await expectLater(
+          alice.sendAttachmentSource(
+            contact: peer,
+            source: StagedAttachment(
+              id: 'clock-correction',
+              fileName: 'large.bin',
+              mimeType: 'application/octet-stream',
+              sizeBytes: 1024 * 1024 + 1,
+              filePath: '/does-not-exist',
+            ),
+          ),
+          throwsA(isA<IrohTransferLimitException>()),
+        );
+        expect(
+          alice.messagesFor(peer.deviceId).where((m) => m.attachment != null),
+          isEmpty,
+        );
+      },
+    );
+  }
+
   group('cable links', () {
     late StrictBeaconNetwork cable;
     late StrictHost aliceHost;

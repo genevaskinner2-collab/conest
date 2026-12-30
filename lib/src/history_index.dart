@@ -25,6 +25,10 @@ export 'conversation_attachment_restore_plan.dart'
     show PartialAction, PartialObservation, partialAction;
 export 'conversation_attachment_send_plan.dart'
     show SendFileAction, SendFileStep, sendFileAction;
+export 'conversation_attachment_journal_plan.dart'
+    show JournalAction, JournalPlan, journalClaim, settleJournal;
+export 'conversation_attachment_live_plan.dart'
+    show LiveFileAction, LiveFileStep, liveFileAction;
 export 'conversation_read.dart'
     show ReadSelection, selectRead, ReadBoundary, readBoundary;
 export 'conversation_ordered_read.dart' show selectOrderedRead;

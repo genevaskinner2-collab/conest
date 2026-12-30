@@ -121,8 +121,13 @@ class _EmailEngine extends _Engine {
 }
 
 class _Owner extends Fake implements MessengerController {
-  _Owner(List<_Engine> engines, {bool multiple = false}) {
+  _Owner(
+    List<_Engine> engines, {
+    bool multiple = false,
+    Future<void> Function()? commitAlerts,
+  }) {
     var next = 0;
+    Object? settings;
     Map<String, Object?>? account = {
       'enabled': true,
       'dbKey': 'first',
@@ -146,8 +151,16 @@ class _Owner extends Fake implements MessengerController {
       bridgeOwner: () => profile,
       readAccount: () => account,
       writeAccount: (value) async => account = value,
-      readMods: () => null,
+      readMods: () => settings,
       writeMods: (_) {},
+      showNotification: commitAlerts == null ? null : (_, _, _) async {},
+      dismissNotification: commitAlerts == null ? null : (_) async {},
+      commitNotificationSetting: commitAlerts == null
+          ? null
+          : (update, current) async {
+              await commitAlerts();
+              if (current()) settings = update(settings);
+            },
     );
     addTearDown(telegram.dispose);
   }
@@ -952,6 +965,43 @@ void main() {
       await tester.tap(control('qr-login'));
       await tester.pumpAndSettle();
       expect(control('qr'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'M30 notification permission saves before enabling and reports failed changes without paths',
+    (tester) async {
+      final gate = Completer<void>();
+      var fail = false;
+      final owner = _Owner(
+        [_Engine(loggedIn: true)],
+        commitAlerts: () async {
+          await gate.future;
+          if (fail) throw const FileSystemException('private path detail');
+        },
+      );
+      await _show(tester, owner);
+      final alerts = control('notifications');
+      SwitchListTile button() => tester.widget<SwitchListTile>(alerts);
+      final labels = AppLocalizations.of(tester.element(alerts));
+      button().onChanged!(true);
+      await tester.pump();
+      expect(button().value, isFalse);
+      expect(button().onChanged, isNull);
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(button().value, isTrue);
+      fail = true;
+      button().onChanged!(false);
+      await tester.pumpAndSettle();
+      expect(button().value, isTrue);
+      expect(find.textContaining(labels.settingsActionFailed), findsOneWidget);
+      expect(find.textContaining('private path detail'), findsNothing);
+      fail = false;
+      button().onChanged!(false);
+      await tester.pumpAndSettle();
+      expect(button().value, isFalse);
+      expect(find.textContaining(labels.settingsActionFailed), findsNothing);
     },
   );
 

@@ -151,16 +151,17 @@ final class _DeliveryBuffer implements Finalizable {
       final key = route.routeKey;
       final state = health.runtimeMap[key];
       final record = health.healthMap[key];
-      final fetch = state?.lastFetchSuccessAt?.microsecondsSinceEpoch ?? absent;
-      final store = state?.lastStoreSuccessAt?.microsecondsSinceEpoch ?? absent;
       rows[offset++] = switch (route.kind) {
         PeerRouteKind.lan => 0,
         PeerRouteKind.directInternet => 1,
         PeerRouteKind.relay => 2,
       };
       rows[offset++] = state?.backoffUntil?.microsecondsSinceEpoch ?? absent;
-      rows[offset++] = fetch > store ? fetch : store;
-      rows[offset++] = record != null && record.available
+      // Older backends assume all observations occurred by the planning time.
+      rows[offset++] =
+          state?.lastSuccessThrough(now)?.microsecondsSinceEpoch ?? absent;
+      rows[offset++] =
+          record != null && record.available && !record.checkedAt.isAfter(now)
           ? record.checkedAt.microsecondsSinceEpoch
           : absent;
       rows[offset++] = health.rankMicrosFor(route);
@@ -597,17 +598,13 @@ abstract final class DeliveryRoutes {
       }
       final direct = route.kind != PeerRouteKind.relay;
       hasDirect |= direct;
-      final success = tracker.lastSuccessAt(route);
+      final success = tracker.lastSuccessAt(route, at: now);
       if (success != null &&
           now.difference(success) <= tracker.recentRouteSuccessTtlFor(route)) {
         if (!lan) recent.add((route, success, i));
         continue;
       }
-      final record = tracker.healthFor(route);
-      if (record != null &&
-          record.available &&
-          now.difference(record.checkedAt) <=
-              tracker.healthCacheTtlFor(route)) {
+      if (tracker.hasFreshHealthyCache(route, at: now)) {
         if (!lan) cached.add((route, tracker.rankMicrosFor(route), i));
       } else {
         untested |= direct;

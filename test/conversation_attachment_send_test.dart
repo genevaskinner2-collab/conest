@@ -77,8 +77,9 @@ void main() {
                       ? SendFileAction.restorePause
                       : SendFileAction.reconnect),
           };
-          if (actual != expected)
+          if (actual != expected) {
             fail('$parent $step $mask expected $expected, got $actual');
+          }
           checked++;
         }
       }

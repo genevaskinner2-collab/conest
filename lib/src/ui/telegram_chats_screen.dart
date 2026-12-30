@@ -33,6 +33,7 @@ import 'courier_chat.dart';
 import 'message_info_dialog.dart';
 import 'route_visibility.dart';
 import 'file_metadata_consent.dart';
+import 'telegram_album_dialog.dart';
 import 'telegram_attachment.dart';
 import 'telegram_comment_composer.dart';
 import 'telegram_creation.dart';
@@ -1916,11 +1917,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
     final labels = l10nOf(context);
     final owner = widget.controller;
     final service = _service;
+    final allowCaption = widget.canaryFeatures;
     final title = chat.title;
     final name = client.ownNameRevision;
     bool owned() =>
         mounted &&
         identical(owner, widget.controller) &&
+        allowCaption == widget.canaryFeatures &&
         identical(client, _client) &&
         service.ownsClient(client) &&
         identical(chat, client.chats[chat.id]) &&
@@ -1933,9 +1936,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
     bool active() => owned() && _visible;
     if (_busy || !active()) return;
 
-    Future<bool> confirm(Widget Function(BuildContext) dialog) async {
-      if (!mounted || !active()) return false;
-      final allowed = await showDialog<bool>(
+    Future<T?> confirm<T>(Widget Function(BuildContext) dialog) async {
+      if (!mounted || !active()) return null;
+      final result = await showDialog<T>(
         context: context,
         builder: (_) => ListenableBuilder(
           listenable: Listenable.merge([service, client]),
@@ -1945,14 +1948,14 @@ class _TelegramChatScreenState extends State<_ChatSession>
                   title: Text(labels.uiUnavailable2C9C1F),
                   actions: [
                     TextButton(
-                      onPressed: () => Navigator.pop(context, false),
+                      onPressed: () => Navigator.pop(context),
                       child: Text(labels.actionClose),
                     ),
                   ],
                 ),
         ),
       );
-      return allowed == true && active();
+      return active() ? result : null;
     }
 
     var submitted = false;
@@ -1976,48 +1979,26 @@ class _TelegramChatScreenState extends State<_ChatSession>
           ],
           current: active,
           dimensions: _photoSize,
-          consent: (file, partial) => confirm(
-            (_) => FileMetadataConsentDialog(fileName: file, partial: partial),
-          ),
+          consent: (file, partial) async =>
+              await confirm<bool>(
+                (_) =>
+                    FileMetadataConsentDialog(fileName: file, partial: partial),
+              ) ==
+              true,
           submit: (photos) async {
             if (!active()) return;
             final review = TelegramAlbumReview.prepare(client, chat, photos);
             if (review == null) throw StateError('Album unavailable.');
-            final approved = await confirm(
-              (context) => AlertDialog(
-                scrollable: true,
-                title: Text(labels.telegramPhotoAlbum),
-                content: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      review.title,
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    Text('${labels.settingsAccount} · ${review.account}'),
-                    const Divider(),
-                    for (final fileName in review.names) Text(fileName),
-                    const SizedBox(height: 10),
-                    Text(labels.telegramAlbumSelection),
-                  ],
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.pop(context, false),
-                    child: Text(labels.actionCancel),
-                  ),
-                  FilledButton(
-                    key: const ValueKey('telegram-album-confirm'),
-                    onPressed: () => Navigator.pop(context, true),
-                    child: Text(labels.composerSend),
-                  ),
-                ],
+            final approved = await confirm<TelegramAlbumReview>(
+              (_) => TelegramAlbumDialog(
+                review: review,
+                allowCaption: allowCaption,
+                current: owned,
               ),
             );
-            if (!approved || !active()) return;
+            if (approved == null || !active()) return;
             submitted = true;
-            final outcome = await review.sendConfirmed(stillCurrent: active);
+            final outcome = await approved.sendConfirmed(stillCurrent: active);
             if (!active()) return;
             if (outcome == TelegramDelivery.invalid) {
               _toast(StateError(labels.telegramAlbumUnconfirmed));

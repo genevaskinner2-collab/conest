@@ -125,6 +125,42 @@ void main() {
       expect(tracker.hasRecentRouteSuccess(lanRoute), isTrue);
     });
 
+    test('clock correction excludes future probes until their exact time', () {
+      const step = Duration(microseconds: 1);
+      for (final route in [lanRoute, relayRoute]) {
+        final observed = now;
+        tracker.recordSuccess(route, fetch: true);
+        now = observed.subtract(step);
+        expect(tracker.hasFreshHealthyCache(route), isFalse);
+        expect(tracker.hasRecentRouteSuccess(route), isFalse);
+        now = observed;
+        expect(tracker.hasFreshHealthyCache(route), isTrue);
+        expect(tracker.hasRecentRouteSuccess(route), isTrue);
+        now = observed.add(tracker.healthCacheTtlFor(route));
+        expect(tracker.hasFreshHealthyCache(route), isTrue);
+        now = now.add(step);
+        expect(tracker.hasFreshHealthyCache(route), isFalse);
+        now = observed.add(tracker.recentRouteSuccessTtlFor(route));
+        expect(tracker.hasRecentRouteSuccess(route), isTrue);
+        now = now.add(step);
+        expect(tracker.hasRecentRouteSuccess(route), isFalse);
+      }
+    });
+
+    test('clock correction retains an independent success and rate limit', () {
+      final future = now.add(const Duration(hours: 1));
+      for (final fetch in [true, false]) {
+        tracker.recordSuccess(relayRoute, fetch: fetch, at: future);
+        tracker.recordSuccess(relayRoute, fetch: !fetch);
+        expect(tracker.lastSuccessAt(relayRoute), now);
+        expect(tracker.hasRecentRouteSuccess(relayRoute), isTrue);
+        tracker.rateLimitedUntil = (_) => future;
+        tracker.recordFailure(relayRoute);
+        expect(tracker.isEligibleNow(relayRoute), isFalse);
+        expect(tracker.runtimeFor(relayRoute)!.backoffUntil, future);
+      }
+    });
+
     test('recordFailure preserves a verified relay instance binding', () {
       tracker.recordSuccess(relayRoute, relayInstanceId: 'relay-instance-1');
 

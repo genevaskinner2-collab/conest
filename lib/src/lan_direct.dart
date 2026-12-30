@@ -668,4 +668,12 @@ class LanDirectEndpoint {
   DateTime? demotedUntil;
   int binaryBlockVersion;
   List<String> alternateHosts;
+
+  /// A wall-clock correction must not extend an advertised endpoint's life.
+  bool usableAt(DateTime now, Duration freshness) {
+    final until = demotedUntil;
+    return (until == null || !until.isAfter(now)) &&
+        !cachedAt.isAfter(now) &&
+        now.difference(cachedAt) <= freshness;
+  }
 }

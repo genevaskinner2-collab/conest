@@ -20,6 +20,7 @@ pub struct Observation {
 impl Observation {
     fn recent(&self, now: i64) -> bool {
         self.success_us != ABSENT
+            && self.success_us <= now
             && now.saturating_sub(self.success_us)
                 <= if self.kind == LOCAL {
                     30_000_000
@@ -30,6 +31,7 @@ impl Observation {
 
     fn healthy(&self, now: i64) -> bool {
         self.healthy_us != ABSENT
+            && self.healthy_us <= now
             && now.saturating_sub(self.healthy_us)
                 <= if self.kind == LOCAL {
                     15_000_000
@@ -152,6 +154,31 @@ mod tests {
         assert_eq!(rank(&rows, 10, false), [2, 3]);
         rows[1].retry_after_us = 11;
         assert_eq!(rank(&rows, 10, false), [2, 3, 0]);
+    }
+    #[test]
+    fn clock_correction_excludes_future_evidence_and_respects_retry_deadlines() {
+        let future = Observation {
+            success_us: 1,
+            healthy_us: 1,
+            ..R
+        };
+        assert!(rank(&[future], 0, false).is_empty());
+        assert_eq!(rank(&[future], 1, false), [0]);
+        let local = Observation {
+            kind: LOCAL,
+            ..future
+        };
+        let cached = Observation { healthy_us: 0, ..R };
+        assert_eq!(rank(&[cached, local], 0, false), [1]);
+        assert_eq!(rank(&[cached, local], 1, false), [1, 0]);
+        let limited = Observation {
+            retry_after_us: 1,
+            ..future
+        };
+        assert!(rank(&[limited], 0, true).is_empty());
+        assert_eq!(rank(&[limited], 1, true), [0]);
+        assert!(rank(&[future], i64::MIN, false).is_empty());
+        assert!(rank(&[future], i64::MAX, false).is_empty());
     }
     #[test]
     fn newest_success_then_original_order() {

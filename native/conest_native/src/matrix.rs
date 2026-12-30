@@ -1048,7 +1048,7 @@ async fn run(
             let mode = display::Mode::for_request(request);
             SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client, history, alerts, mode)));
             Ok(
-                json!({"messageCommands":1, "threads":1, "attachmentReplies":1, "attachmentCaptions":1, "shareTyping":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"roomPins":1,"roomAlerts":u8::from(alerts),"recentHistory":u8::from(history)}),
+                json!({"messageCommands":1, "threads":1, "attachmentReplies":1, "attachmentCaptions":1, "attachmentCaptionEdits":1, "shareTyping":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"roomPins":1,"roomAlerts":u8::from(alerts),"recentHistory":u8::from(history)}),
             )
         }
         "stop_sync" => {
@@ -1136,6 +1136,26 @@ async fn run(
                 "displayName": member.as_ref().and_then(|member| member.display_name().map(str::to_owned)),
                 "avatarUrl": member.as_ref().and_then(|member| member.avatar_url().map(ToString::to_string)),
             }))
+        }
+        "edit_attachment_caption" => {
+            let (target, edit, transaction) =
+                outbound::caption_edit(request).context("invalid Matrix caption edit")?;
+            let room = room(&scope.client()?, request)?;
+            let joined = membership(&room).await?;
+            scope.require()?;
+            // The SDK resolves and decrypts the original, checks authorship
+            // and builds m.replace with the existing media source and info.
+            let replacement = Box::pin(room.make_edit_event(&target, edit)).await?;
+            anyhow::ensure!(
+                membership(&room).await? == joined,
+                "Matrix membership changed"
+            );
+            scope.require()?;
+            let sent = room
+                .send(replacement)
+                .with_transaction_id(transaction)
+                .await?;
+            Ok(json!({"eventId": sent.response.event_id.to_string()}))
         }
         "send_file" | "send_file_reply" | "send_file_caption" | "send_file_caption_reply" => {
             let config = attachment_config(request, op).context("invalid Matrix attachment")?;
@@ -2032,6 +2052,7 @@ mod tests {
             "send_file_reply",
             "send_file_caption",
             "send_file_caption_reply",
+            "edit_attachment_caption",
             "draft_read",
             "draft_write",
             "create_dm",

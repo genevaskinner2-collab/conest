@@ -747,10 +747,14 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
                 value: service.notificationsEnabled,
                 onChanged: _busy || (!master && !service.notificationsEnabled)
                     ? null
-                    : (on) => _run(
-                        view,
-                        () => service.setNotificationsEnabled(login, on),
-                      ),
+                    : (on) => _run(view, () async {
+                        try {
+                          await service.setNotificationsEnabled(login, on);
+                        } catch (_) {
+                          // Storage errors can contain private local paths.
+                          throw StateError(l10n.settingsActionFailed);
+                        }
+                      }),
               ),
             if (login != null &&
                 service.bridgeAvailable &&

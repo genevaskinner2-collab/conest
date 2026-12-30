@@ -322,7 +322,7 @@ extension _CancelOutgoingFile on MessengerController {
       notifyListeners();
     }
     await Future.wait([
-      if (retiring != null) retiring,
+      ?retiring,
       if (identical(owner, appModeOwner))
         _saveSnapshotSilently(notify: preparing, retryOnFlush: true),
     ]);

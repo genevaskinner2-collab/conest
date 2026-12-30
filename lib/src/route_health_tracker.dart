@@ -16,6 +16,19 @@ class RouteRuntimeState {
   DateTime? lastFetchSuccessAt;
   DateTime? lastStoreSuccessAt;
 
+  /// A future timestamp after a clock correction cannot promote a route or
+  /// hide an independently observed success in the other direction.
+  DateTime? lastSuccessThrough(DateTime now) {
+    final fetch = lastFetchSuccessAt;
+    final store = lastStoreSuccessAt;
+    if (fetch == null || fetch.isAfter(now)) {
+      return store != null && !store.isAfter(now) ? store : null;
+    }
+    return store != null && !store.isAfter(now) && store.isAfter(fetch)
+        ? store
+        : fetch;
+  }
+
   /// The same figures ranking, escalation and file striping read.
   final PathStats stats;
 
@@ -152,43 +165,27 @@ class RouteHealthTracker {
         : kInternetRecentRouteSuccessTtl;
   }
 
-  bool hasFreshHealthyCache(PeerEndpoint route) {
+  bool hasFreshHealthyCache(PeerEndpoint route, {DateTime? at}) {
     final health = _health[route.routeKey];
     if (health == null || !health.available) {
       return false;
     }
-    return _nowProvider().difference(health.checkedAt) <=
-        healthCacheTtlFor(route);
+    final now = at ?? _nowProvider();
+    return !health.checkedAt.isAfter(now) &&
+        now.difference(health.checkedAt) <= healthCacheTtlFor(route);
   }
 
   bool hasRecentRouteSuccess(PeerEndpoint route) {
-    final successAt = lastSuccessAt(route);
+    final now = _nowProvider();
+    final successAt = lastSuccessAt(route, at: now);
     if (successAt == null) {
       return false;
     }
-    return _nowProvider().difference(successAt) <=
-        recentRouteSuccessTtlFor(route);
+    return now.difference(successAt) <= recentRouteSuccessTtlFor(route);
   }
 
-  DateTime? lastSuccessAt(PeerEndpoint route) {
-    final state = _runtime[route.routeKey];
-    if (state == null) {
-      return null;
-    }
-    DateTime? latest;
-    for (final success in <DateTime?>[
-      state.lastFetchSuccessAt,
-      state.lastStoreSuccessAt,
-    ]) {
-      if (success == null) {
-        continue;
-      }
-      if (latest == null || success.isAfter(latest)) {
-        latest = success;
-      }
-    }
-    return latest;
-  }
+  DateTime? lastSuccessAt(PeerEndpoint route, {DateTime? at}) =>
+      _runtime[route.routeKey]?.lastSuccessThrough(at ?? _nowProvider());
 
   bool isBackedOff(PeerEndpoint route) {
     final backoffUntil = _runtime[route.routeKey]?.backoffUntil;

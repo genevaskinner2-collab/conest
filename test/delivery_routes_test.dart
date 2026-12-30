@@ -323,6 +323,39 @@ void main() {
     final required = Platform.environment['CONEST_DELIVERY_ROUTES_NATIVE'];
     if (required != null) expect(DeliveryRoutes.isNative, required == '1');
   });
+  test('clock correction keeps future evidence out of first attempts', () {
+    tracker.recordSuccess(store, fetch: false);
+    expect(order([store], after: -1), isEmpty);
+    expect(order([store]), [store]);
+    healthy(direct, 1, 0);
+    expect(order([direct], after: -1), isEmpty);
+    expect(order([direct]), [direct]);
+    expect(order([store, direct], online: true, after: -1), [store, direct]);
+    tracker.ensureRuntime(store.routeKey).backoffUntil = now;
+    expect(order([store, direct], online: true, after: -1), [direct]);
+  });
+  test('clock correction keeps untested LAN ahead of cached relay', () {
+    healthy(store, 10, 1);
+    healthy(cable, 1, 0);
+    expect(order([store, cable], after: -1), [cable]);
+    expect(order([store, cable]), [cable, store]);
+  });
+  test('clock correction ranks by the remaining valid direction', () {
+    const other = PeerEndpoint(
+      kind: PeerRouteKind.relay,
+      host: 'second.test',
+      port: 12,
+    );
+    final past = now.subtract(const Duration(minutes: 2));
+    final future = now.add(const Duration(hours: 1));
+    tracker.recordSuccess(other, fetch: true);
+    for (final fetch in [true, false]) {
+      tracker.recordSuccess(store, fetch: fetch, at: past);
+      tracker.recordSuccess(store, fetch: !fetch, at: future);
+      expect(order([store, other]), [other, store]);
+      expect(order([store, other], after: 1), [other]);
+    }
+  });
   test('wired order remains stable and online override honors backoff', () {
     final routes = [store, cable, direct, local];
     tracker.ensureRuntime(store.routeKey).lastStoreSuccessAt = now;
@@ -387,6 +420,9 @@ void main() {
         ),
       );
       expect(order(routes), routes);
+      tracker.recordSuccess(direct, fetch: true);
+      expect(order([direct, ...routes], after: -1), routes);
+      expect(order([direct, ...routes]), [...routes, direct]);
     },
   );
 }

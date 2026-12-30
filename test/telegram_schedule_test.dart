@@ -45,9 +45,12 @@ class _Engine extends FakeTdEngine {
   }
   List<Map<String, dynamic>> scheduled = [_row(7)];
   bool allowed = true;
+  bool? canDelete = true;
+  bool? canRevoke = false;
   bool uncertain = false;
   Completer<void>? wait;
   final edits = <Map<String, Object?>>[];
+  final cancellations = <Map<String, Object?>>[];
   @override
   Future<Map<String, dynamic>> send(
     Map<String, Object?> request, {
@@ -55,17 +58,28 @@ class _Engine extends FakeTdEngine {
   }) async {
     switch (request['@type']) {
       case 'getChatScheduledMessages':
+        requests.add(request);
         return {
           '@type': 'messages',
           'messages': scheduled,
           'total_count': scheduled.length,
         };
       case 'getMessageProperties':
+        requests.add(request);
         await wait?.future;
         return {
           '@type': 'messageProperties',
           'can_edit_scheduling_state': allowed,
+          'can_be_deleted_only_for_self': ?canDelete,
+          'can_be_deleted_for_all_users': ?canRevoke,
         };
+      case 'deleteMessages':
+        requests.add(request);
+        cancellations.add(request);
+        if (uncertain) throw TimeoutException('Private diagnostic');
+        final id = (request['message_ids'] as List).single;
+        scheduled.removeWhere((row) => row['id'] == id);
+        return {'@type': 'ok'};
       case 'editMessageSchedulingState':
         edits.add(request);
         if (uncertain) throw TimeoutException('Private diagnostic');
@@ -252,15 +266,167 @@ void main() {
         ];
         final rows = await schedule.load();
         expect(rows.where((row) => row.canSendNow).single.message.id, 1);
+        expect(rows.where(schedule.canCancelSending).single.message.id, 1);
         for (final row in rows.where((row) => !row.canSendNow)) {
+          expect(
+            await schedule.cancelSending(row, stillCurrent: current),
+            TelegramScheduleResult.unavailable,
+          );
           expect(
             await schedule.sendNow(row, stillCurrent: current),
             TelegramScheduleResult.unavailable,
           );
         }
         expect(engine.edits, isEmpty);
+        expect(engine.cancellations, isEmpty);
       },
     );
+
+    test(
+      'Cancel sending preserves other scheduled and live messages',
+      () async {
+        engine.scheduled = [_row(7), _row(8, text: 'Different')];
+        final row = (await schedule.load()).first;
+        final draft = client.saveDraft(client.bridgeLogin!, 2, 'Unrelated');
+        engine.allowed = false;
+        final start = engine.requests.length;
+        final wait = engine.wait = Completer<void>();
+        final pending = schedule.cancelSending(row, stillCurrent: current);
+        expect(
+          await schedule.sendNow(row, stillCurrent: current),
+          TelegramScheduleResult.unavailable,
+        );
+        expect(
+          await schedule.reschedule(row, later, stillCurrent: current),
+          isFalse,
+        );
+        wait.complete();
+        expect(await pending, TelegramScheduleResult.accepted);
+        expect(
+          await schedule.cancelSending(row, stillCurrent: current),
+          TelegramScheduleResult.unavailable,
+        );
+        expect(engine.requests.skip(start), [
+          {'@type': 'getMessageProperties', 'chat_id': 2, 'message_id': 7},
+          {'@type': 'getChatScheduledMessages', 'chat_id': 2},
+          {
+            '@type': 'deleteMessages',
+            'chat_id': 2,
+            'message_ids': [7],
+            'revoke': false,
+          },
+        ]);
+        expect(engine.scheduled.single['id'], 8);
+        expect(client.messagesOf(2).single.id, 3);
+        expect(client.draftOf(2), same(draft));
+        expect(engine.edits, isEmpty);
+      },
+    );
+
+    for (final event in [
+      'permission',
+      'unknown permission',
+      'everyone',
+      'unknown everyone',
+      'sent',
+      'already sent',
+      'hidden live row',
+      'retired',
+      'covered',
+      'role',
+      'foreign sender',
+      'foreign chat',
+      'rescheduled',
+      'edited',
+      'repeat',
+      'expired',
+      'removed',
+      'duplicate',
+    ]) {
+      test('Cancel sending rechecks $event and consumes the review', () async {
+        final row = (await schedule.load()).single;
+        var visible = true;
+        final wait = engine.wait = Completer<void>();
+        final pending = schedule.cancelSending(
+          row,
+          stillCurrent: () => visible,
+        );
+        switch (event) {
+          case 'permission':
+            engine.canDelete = false;
+          case 'unknown permission':
+            engine.canDelete = null;
+          case 'everyone':
+            engine.canRevoke = true;
+          case 'unknown everyone':
+            engine.canRevoke = null;
+          case 'sent':
+            engine.scheduled.single.remove('scheduling_state');
+          case 'already sent':
+          case 'hidden live row':
+            engine.emit({
+              '@type': 'updateNewMessage',
+              'message': FakeTdEngine.message(
+                id: 7,
+                chatId: 2,
+                text: 'Hidden live',
+              ),
+            });
+            if (event == 'hidden live row') {
+              client.mods.hiddenWords = ['hidden live'];
+              engine.emit({
+                '@type': 'updateNewMessage',
+                'message': FakeTdEngine.message(id: 8, chatId: 2),
+              });
+            }
+            await Future<void>.delayed(Duration.zero);
+            expect(
+              client.chats[2]!.lastMessage!.id,
+              event == 'hidden live row' ? 8 : 7,
+            );
+            if (event == 'hidden live row') {
+              expect(client.visibleMessage(2, 7), isNull);
+            }
+          case 'retired':
+            client.retireSession();
+          case 'covered':
+            visible = false;
+          case 'role':
+            client.chats[2]!.canPost = false;
+          case 'foreign sender':
+            engine.scheduled.single['sender_id'] = {
+              '@type': 'messageSenderUser',
+              'user_id': 2,
+            };
+          case 'foreign chat':
+            engine.scheduled.single['chat_id'] = 3;
+          case 'rescheduled':
+            engine.scheduled = [_row(7, seconds: _now + 7200)];
+          case 'edited':
+            engine.scheduled = [_row(7, text: 'Changed')];
+          case 'repeat':
+            engine.scheduled = [_row(7, repeat: 86400)];
+          case 'expired':
+            engine.scheduled = [_row(7, seconds: _now - 1)];
+          case 'removed':
+            engine.scheduled = [];
+          case 'duplicate':
+            engine.scheduled = [_row(7), _row(7)];
+        }
+        wait.complete();
+        expect(await pending, TelegramScheduleResult.unavailable);
+        engine.scheduled = [_row(7)];
+        engine.canDelete = true;
+        engine.canRevoke = false;
+        visible = true;
+        expect(
+          await schedule.cancelSending(row, stillCurrent: current),
+          TelegramScheduleResult.unavailable,
+        );
+        expect(engine.edits, isEmpty);
+        expect(engine.cancellations, isEmpty);
+      });
+    }
 
     for (final event in [
       'permission',
@@ -379,6 +545,8 @@ void main() {
     final now = key('scheduled-send-now-7');
     final confirm = key('confirm-send-now');
     final composer = key('composer');
+    final cancel = key('scheduled-cancel-7');
+    final confirmCancel = key('confirm-cancel-scheduled');
     Future<void> open(WidgetTester tester, {bool canary = true}) async {
       await start();
       await tester.pumpAndSettle();
@@ -471,7 +639,81 @@ void main() {
     testWidgets('regular schedule remains reschedule-only', (tester) async {
       await open(tester, canary: false);
       expect(now, findsNothing);
+      expect(cancel, findsNothing);
       expect(engine.edits, isEmpty);
+    });
+
+    testWidgets(
+      'Cancel sending requires fresh review and preserves the draft',
+      (tester) async {
+        await open(tester);
+        expect(cancel, findsOneWidget);
+        final before = engine.requests.length;
+        await tester.tap(cancel);
+        await tester.pumpAndSettle();
+        expect(find.text('Peer'), findsOneWidget);
+        expect(find.text('Reminder'), findsOneWidget);
+        expect(confirm, findsNothing);
+        final stale = tester.widget<FilledButton>(confirmCancel).onPressed!;
+        await tester.tap(find.text('Back'));
+        await tester.pumpAndSettle();
+        await tester.tap(cancel);
+        await tester.pumpAndSettle();
+        stale();
+        await tester.pumpAndSettle();
+        expect(engine.cancellations, isEmpty);
+        final action = tester.widget<FilledButton>(confirmCancel).onPressed!;
+        action();
+        action();
+        await tester.pumpAndSettle();
+        expect(engine.cancellations.single, {
+          '@type': 'deleteMessages',
+          'chat_id': 2,
+          'message_ids': [7],
+          'revoke': false,
+        });
+        expect(engine.edits, isEmpty);
+        expect(find.text('No scheduled messages'), findsOneWidget);
+        expect(engine.requests.skip(before).map((r) => r['@type']), [
+          'getMessageProperties',
+          'getChatScheduledMessages',
+          'deleteMessages',
+          'getChatScheduledMessages',
+        ]);
+        expect(client.messagesOf(2).single.id, 3);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<TextField>(composer).controller!.text,
+          'Keep my draft',
+        );
+      },
+    );
+
+    testWidgets('Cancel sending never replays an uncertain deletion', (
+      tester,
+    ) async {
+      await open(tester);
+      await tester.binding.setSurfaceSize(const Size(320, 640));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpAndSettle();
+      engine.uncertain = true;
+      expect(cancel, findsOneWidget);
+      await tester.tap(cancel);
+      await tester.pumpAndSettle();
+      final action = tester.widget<FilledButton>(confirmCancel).onPressed!;
+      action();
+      await tester.pumpAndSettle();
+      action();
+      await tester.pumpAndSettle();
+      expect(engine.cancellations, hasLength(1));
+      expect(engine.edits, isEmpty);
+      expect(find.textContaining('Private diagnostic'), findsNothing);
+      expect(
+        find.textContaining('Couldn’t confirm the result.'),
+        findsOneWidget,
+      );
+      expect(find.text('Reminder'), findsOneWidget);
     });
   });
 

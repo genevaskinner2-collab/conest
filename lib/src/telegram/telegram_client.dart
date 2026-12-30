@@ -602,6 +602,14 @@ class TelegramClient extends ChangeNotifier {
     return at < rows.length && rows[at].id == id ? at : -1;
   }
 
+  /// Never treat a live message as a scheduled cancellation target. Check
+  /// the raw history so a local filter cannot hide an ID collision.
+  bool separateFromHistory(TgChat chat, int id) =>
+      bridgeLogin != null &&
+      identical(chat, chats[chat.id]) &&
+      chat.lastMessage?.id != id &&
+      historyIndexOf(_messages[chat.id] ?? const <TgMessage>[], id) < 0;
+
   /// Whether [chatId]'s whole history is loaded.
   bool historyComplete(int chatId) => _fullyLoaded.contains(chatId);
 

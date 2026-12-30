@@ -220,6 +220,11 @@ extension _ConversationAttachmentOffer on MessengerController {
     if (!_upsertMessage(sender.deviceId, message, inboxOwner: inbox)) {
       return false;
     }
+    // A quicker route can deliver a caption update before the offer.
+    // A newly assigned local ID never inherits the sender's previous edit.
+    final received = placement == OfferAction.senderId
+        ? _applyEarlyMessageEdit(sender.deviceId, message)
+        : message;
     bool reserved() =>
         _projectIncomingOffer(
           sender,
@@ -232,7 +237,7 @@ extension _ConversationAttachmentOffer on MessengerController {
     await _startInboundAttachment(
       sender: sender,
       chatId: sender.deviceId,
-      message: message,
+      message: received,
       descriptor: descriptor,
       posterBytes: poster,
       debugTest: debugTest,
