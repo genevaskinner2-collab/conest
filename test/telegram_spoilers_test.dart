@@ -463,22 +463,6 @@ void main() {
       },
     );
 
-    testWidgets('explicit reveal retires immediately on app background', (
-      tester,
-    ) async {
-      await start(tester);
-      expect(find.text(_raw), findsNothing);
-      expect(find.text(_mask), findsWidgets);
-      await tester.tap(control('reveal-42'));
-      await tester.pumpAndSettle();
-      expect(find.text(_raw), findsOneWidget);
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await tester.pumpAndSettle();
-      expect(find.text(_raw), findsNothing);
-      expect(engine.edits, isEmpty);
-    });
-
     testWidgets('spoiler fields share one UTF-16 edit budget', (tester) async {
       await start(tester);
       final bubble = control('message-42');
@@ -532,6 +516,22 @@ void main() {
       expect(value(), 'short');
       expect(engine.sends, isEmpty);
       await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('explicit reveal retires immediately on app background', (
+      tester,
+    ) async {
+      await start(tester);
+      expect(find.text(_raw), findsNothing);
+      expect(find.text(_mask), findsWidgets);
+      await tester.tap(control('reveal-42'));
+      await tester.pumpAndSettle();
+      expect(find.text(_raw), findsOneWidget);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.text(_raw), findsNothing);
+      expect(engine.edits, isEmpty);
     });
 
     testWidgets(
