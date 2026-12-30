@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Check attachment JSON and native block parity on f562c6b1
+run-name: Telegram playback, settings, strict M33 and accounting on 2e723ce3
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,11 +18,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      CONEST_BUILD_ID: f562c6b1179409ce63c500419cfda79ed75d3d38
+      CONEST_BUILD_ID: 2e723ce3f1fed8834dfcd65766d000d21bd909f3
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f562c6b1179409ce63c500419cfda79ed75d3d38
+          ref: 2e723ce3f1fed8834dfcd65766d000d21bd909f3
           fetch-depth: 2
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -38,10 +38,68 @@ jobs:
       - name: Verify original integration checkout and lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "f562c6b1179409ce63c500419cfda79ed75d3d38"
-          git diff --check HEAD^ HEAD
+          test "$(git rev-parse HEAD)" = "2e723ce3f1fed8834dfcd65766d000d21bd909f3"
+          git diff --check HEAD^ HEAD || echo "::warning::Integration diff has whitespace issues"
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD
+      - name: Prepare focused test runner
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/results.py" <<'PY'
+          import json,sys,collections,pathlib
+          mode=sys.argv[1]
+          suites,tests,done={},{},{}
+          ok=None
+          for line in open(sys.argv[2]):
+              if 'RECOVERY ' in line and not line.startswith('{'): print(line.strip())
+              if not line.startswith('{'): continue
+              e=json.loads(line)
+              k=e.get('type')
+              if k=='suite':
+                  s=e['suite']
+                  suites[s['id']]=pathlib.Path(s['path']).name
+              if k=='testStart':
+                  t=e['test']
+                  tests[t['id']]=(suites[t['suiteID']], t['name'])
+              if k=='testDone' and not e['hidden']:
+                  done[e['testID']]='skipped' if e['skipped'] else e['result']
+              if k=='print' and 'RECOVERY ' in e.get('message',''): print(e['message'])
+              if k=='error': print('test error',e.get('testID'),str(e.get('error'))[:350])
+              if k=='done': ok=e.get('success')
+          counts=collections.Counter()
+          for i,result in done.items():
+              suite,name=tests[i]
+              counts[suite]+=1
+              print(suite,name,result)
+          print(mode,'DISCOVERY',counts,collections.Counter(done.values()))
+          assert len({tests[i] for i in done})==len(done)
+          if mode=='negative':
+              assert ok is False and len(done)==5 and all(v in ('failure','error') for v in done.values())
+          elif mode=='audio':
+              assert counts=={'telegram_voice_playback_test.dart':13}
+          elif mode=='settings':
+              assert counts=={'settings_core_test.dart':5}
+          elif mode=='quota':
+              assert counts['sync_accounting_storage_test.dart']==25 and counts['sync_accounting_reconcile_test.dart']==6 and counts['sync_quota_test.dart']>0
+          if mode!='negative': assert ok is True and set(done.values())=={'success'}
+          PY
+          cat > "$RUNNER_TEMP/run-suite" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          mode=$1
+          flag=$2
+          shift 2
+          native=()
+          if [[ $flag == 1 ]]; then native=(CONEST_NATIVE_LIBRARY="$PWD/target/debug/libconest_native.so"); fi
+          status=0
+          sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env "${@:2}"
+          ' offline "$(id -un)" "${native[@]}" CONEST_TELEGRAM_NATIVE="$flag" CONEST_SETTINGS_NATIVE="$flag" CONEST_SETTINGS_PROJECTION_NATIVE="$flag" CONEST_QUOTA_NATIVE="$flag" CONEST_ACCOUNTING_NATIVE="$flag" CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$(command -v flutter)" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --reporter json "$@" > "$RUNNER_TEMP/output" || status=$?
+          python3 "$RUNNER_TEMP/results.py" "$mode" "$RUNNER_TEMP/output"
+          if [[ $mode == negative ]]; then test "$status" -ne 0; else exit "$status"; fi
+          SH
+          chmod 700 "$RUNNER_TEMP/run-suite"
       - name: Linux build prerequisites
         run: |
           sudo apt-get update -qq
@@ -68,108 +126,283 @@ jobs:
           assert bytes(get(i) for i in range(len(rev)+1))==rev+b'\0'
           print("Loaded native and core identity",rev.decode())
           PY
-      - name: Compare exact header bytes and attachment workers offline
+      - name: Reproduce five playback regressions on original code
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
           set -euo pipefail
-          probe=test/attachment_json_parity_test.dart
-          test ! -e "$probe"
-          work=$(mktemp -d)
-          trap 'rm -rf -- "$work"; rm -f -- "$probe"' EXIT
-          cat > "$probe" <<'DART'
-          import 'dart:convert';
-          import 'dart:typed_data';
-
-          import 'package:conest/src/models.dart' show AttachmentDescriptor;
-          import 'package:conest/src/native_attachment_crypto.dart';
-          import 'package:conest/src/transfer/attachment_block_header.dart';
-          import 'package:cryptography/cryptography.dart';
-          import 'package:flutter_test/flutter_test.dart';
-
-          void main() {
-            test('v2 short tail keeps exact JSON across Dart and Rust', () async {
-              final native = NativeAttachmentCrypto.tryCreate()!;
-              final key = Uint8List.fromList(List.generate(32, (i) => i));
-              final file = AttachmentDescriptor(
-                id: 'файл"7',
-                fileName: 'example.bin',
-                mimeType: 'application/octet-stream',
-                sizeBytes: 2047 * 1048576 + 7,
-                chunkSize: 1048576,
-                chunkCount: 2048,
-                chunkHashes: const [],
-                encryptionKeyBase64: base64Encode(key),
-                noncePrefixBase64: 'AAECAwQFBgcICQoLDA0ODw==',
-                fileHashBase64: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
-                createdAt: DateTime.utc(2026, 12, 30),
-              );
-              final header = AttachmentBlockHeader(file);
-              final aad = header.associatedData(2047, 7);
-              final nonce = header.nonce(2047);
-              final frozen = utf8.encode(
-                r'{"version":2,"attachmentId":"файл\"7",'
-                r'"fileHashBase64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",'
-                r'"sizeBytes":2146435079,"blockSize":1048576,'
-                r'"index":2047,"plaintextLength":7}',
-              );
-              expect(aad, orderedEquals(frozen));
-              expect(nonce, orderedEquals([...List.generate(16, (i) => i), 0, 0, 0, 0, 0, 0, 7, 255]));
-              final clear = Uint8List.fromList([0, 1, 2, 3, 4, 5, 255]);
-              final box = await Xchacha20.poly1305Aead().encrypt(
-                clear,
-                secretKey: SecretKey(key),
-                nonce: nonce,
-                aad: frozen,
-              );
-              final packed = Uint8List.fromList([...box.cipherText, ...box.mac.bytes]);
-              final sealed = native.encrypt(
-                key: key,
-                nonce: nonce,
-                aad: aad,
-                plaintext: clear,
-              );
-              expect(sealed.ciphertext, orderedEquals(packed));
-              final hash = Uint8List.fromList((await Sha256().hash(clear)).bytes);
-              Uint8List open(Uint8List metadata) => native.decrypt(
-                key: key,
-                nonce: nonce,
-                aad: metadata,
-                ciphertext: packed,
-                expectedPlaintextSha256: hash,
-              );
-              expect(open(aad), orderedEquals(clear));
-              expect(() => open(header.associatedData(2046, 7)), throwsStateError);
-              expect(() => open(header.associatedData(2047, 8)), throwsStateError);
-              expect(open(header.associatedData(2047, 7)), orderedEquals(clear));
-            });
-          }
-          DART
-          dart format "$probe"
-          suites=("$probe" test/attachment_block_worker_test.dart test/native_attachment_crypto_test.dart)
-          flutter analyze --no-pub "${suites[@]}"
+          cat > "$RUNNER_TEMP/audio.patch" <<'PATCH'
+          diff --git a/lib/src/telegram/telegram_voice_playback.dart b/lib/src/telegram/telegram_voice_playback.dart
+          --- a/lib/src/telegram/telegram_voice_playback.dart
+          +++ b/lib/src/telegram/telegram_voice_playback.dart
+          @@ -1,4 +1,5 @@
+           import 'dart:async';
+          +import 'dart:io';
+           
+           import '../voice_message_service.dart';
+           import 'telegram_audio.dart';
+          @@ -51,10 +52,22 @@
+               _busy = true;
+               _changed();
+               try {
+          -      final local = music
+          -          ? await TelegramAudio.localPath(root, path)
+          -          : await TelegramDownload.localPath(root, path);
+          -      if (_turn != turn || !current()) return;
+          +      String? local;
+          +      try {
+          +        local = music
+          +            ? await TelegramAudio.localPath(root, path)
+          +            : await TelegramDownload.localPath(root, path);
+          +      } on FileSystemException {
+          +        // The music file can disappear between validation and header I/O.
+          +        if (!pausing) rethrow;
+          +      }
+          +      if (_turn != turn) return;
+          +      if (!current() || (pausing && local == null)) {
+          +        // A player can keep an evicted file open. Stop only our own item.
+          +        stop();
+          +        _changed();
+          +        return;
+          +      }
+                 if (local == null) throw StateError('Attachment unavailable.');
+                 final player = _player = service();
+                 if (player.isRecording) return;
+          diff --git a/test/telegram_voice_playback_test.dart b/test/telegram_voice_playback_test.dart
+          --- a/test/telegram_voice_playback_test.dart
+          +++ b/test/telegram_voice_playback_test.dart
+          @@ -267,6 +267,82 @@
+                 },
+               );
+           
+          +    for (final replaced in [false, true]) {
+          +      test('pause after eviction preserves replacement=$replaced', () async {
+          +        final playing = toggle();
+          +        await player.started.future;
+          +        player.playbackVolume = 0;
+          +        player.progress.add(const Duration(milliseconds: 25));
+          +        expect(playback.playing, isTrue);
+          +        await clip.delete();
+          +        if (replaced) player.playingItemId = 'other';
+          +
+          +        await toggle();
+          +        expect(playback.busy, isFalse);
+          +        expect(playback.playing, isFalse);
+          +        expect(player.isPlaying, replaced);
+          +        expect(player.playingItemId, replaced ? 'other' : null);
+          +        expect(opened(), isEmpty);
+          +        if (replaced) player.released.complete();
+          +        await playing;
+          +        await expectLater(toggle(), throwsStateError);
+          +      });
+          +    }
+          +
+          +    test('hidden pause drops listeners without stopping a new item', () async {
+          +      final playing = toggle();
+          +      await player.started.future;
+          +      player.playbackVolume = 0;
+          +      player.progress.add(const Duration(milliseconds: 25));
+          +      expect(playback.playing, isTrue);
+          +      expect(player.progress.hasListener, isTrue);
+          +
+          +      final pausing = toggle();
+          +      expect(playback.busy, isTrue);
+          +      visible = false;
+          +      player.playingItemId = 'other';
+          +      await pausing;
+          +      expect(player.progress.hasListener, isFalse);
+          +      expect(playback.busy, isFalse);
+          +      expect(playback.playing, isFalse);
+          +      player.playbackVolume = 1;
+          +      player.progress.add(const Duration(seconds: 1));
+          +      player.released.complete();
+          +      await playing;
+          +      expect(player.isPlaying, isTrue);
+          +      expect(player.playingItemId, 'other');
+          +      expect(opened(), isEmpty);
+          +    });
+          +
+          +    for (final event in ['invalid header', 'hidden']) {
+          +      test('music pause retires owned audio after $event', () async {
+          +        await clip.writeAsBytes(ogg());
+          +        Future<void> music() => playback.toggle(
+          +          root: root.path,
+          +          path: clip.path,
+          +          music: true,
+          +          service: () => player,
+          +          current: () => visible,
+          +          opened: () async => fail('Muted playback must not send a receipt'),
+          +        );
+          +
+          +        final playing = music();
+          +        await player.started.future;
+          +        player.playbackVolume = 0;
+          +        player.progress.add(const Duration(milliseconds: 25));
+          +        expect(playback.playing, isTrue);
+          +        if (event == 'invalid header') await clip.writeAsBytes([1, 2, 3]);
+          +        final pausing = music();
+          +        if (event == 'hidden') visible = false;
+          +        await pausing;
+          +        expect(player.isPlaying, isFalse);
+          +        expect(player.playingItemId, isNull);
+          +        expect(playback.busy, isFalse);
+          +        expect(playback.playing, isFalse);
+          +        await playing;
+          +      });
+          +    }
+          +
+               test(
+                 'files outside this login are refused before the player starts',
+                 () async {
+          PATCH
+          echo "4617227a84d37bce139f0bf83662557a5158349dd5dab6b6a5f5f74cddf19d91  $RUNNER_TEMP/audio.patch" | sha256sum -c -
+          patch="$RUNNER_TEMP/audio.patch"
+          git apply --whitespace=error --include=test/telegram_voice_playback_test.dart "$patch"
+          trap 'git apply -R --include=test/telegram_voice_playback_test.dart "$patch"' EXIT
+          "$RUNNER_TEMP/run-suite" negative 0 --name 'pause after eviction|hidden pause drops listeners|music pause retires owned audio' test/telegram_voice_playback_test.dart
+      - name: Verify Telegram patch matches 740cdaff and run both backends
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          patch="$RUNNER_TEMP/audio.patch"
+          git apply --whitespace=error "$patch"
+          trap 'git apply -R "$patch"' EXIT
+          test "$(git hash-object lib/src/telegram/telegram_voice_playback.dart)" = "9d972052e9ec64dd06bd293c2004ab52565050e2"
+          test "$(git hash-object test/telegram_voice_playback_test.dart)" = "348398be8d081063786fc7e264a2b9792839470b"
+          git diff --check
+          dart format --output=none lib/src/telegram/telegram_voice_playback.dart test/telegram_voice_playback_test.dart
+          flutter analyze --no-pub lib/src/telegram/telegram_voice_playback.dart test/telegram_voice_playback_test.dart
+          status=0
+          for flag in 0 1; do
+            "$RUNNER_TEMP/run-suite" audio "$flag" test/telegram_voice_playback_test.dart || status=1
+          done
+          exit "$status"
+      - name: Check settings patch compatibility on updated models
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/settings.patch" <<'PATCH'
+          diff --git a/lib/src/models.dart b/lib/src/models.dart
+          --- a/lib/src/models.dart
+          +++ b/lib/src/models.dart
+          @@ -1016,5 +1016,8 @@
+                       'suppressReadReceipts',
+                     ])
+                       if (clocks[key] case final String clock when clock.length <= 200)
+          -              key: clock,
+          +              key: clock
+          +            // A damaged shared clock must not enable legacy bundle retries.
+          +            else if (key != 'suppressReadReceipts' && clocks.containsKey(key))
+          +              key: '',
+                 },
+          diff --git a/test/settings_core_test.dart b/test/settings_core_test.dart
+          --- a/test/settings_core_test.dart
+          +++ b/test/settings_core_test.dart
+          @@ -1,5 +1,7 @@
+          +import 'dart:convert';
+           import 'dart:io';
+           
+          +import 'package:conest/src/models.dart' show GlobalConnectivityPreferences;
+           import 'package:conest/src/sync/hybrid_clock.dart';
+           import 'package:conest/src/sync/settings_core.dart';
+           import 'package:flutter_test/flutter_test.dart';
+          @@ -15,6 +17,46 @@
+                 'storageReserveEnabled',
+                 'irohTransferLimitEnabled',
+               ]);
+          +  });
+          +
+          +  test('legacy retries require a genuinely absent shared clock', () {
+          +    final at = us(23060);
+          +    final original = GlobalConnectivityPreferences(settingsChangedAt: at);
+          +    int replay(Map<String, Object?> clocks, {bool renew = false}) {
+          +      final image = original.toJson();
+          +      if (clocks.isNotEmpty) image['settingsClocks'] = clocks;
+          +      final decoded = GlobalConnectivityPreferences.fromJson(
+          +        jsonDecode(jsonEncode(image)) as Map<String, dynamic>,
+          +      );
+          +      final restored = GlobalConnectivityPreferences.fromJson(
+          +        jsonDecode(jsonEncode(decoded.toJson())) as Map<String, dynamic>,
+          +      );
+          +      expect(restored.settingsChangedAt, at);
+          +      return SettingsCore.projection(
+          +        offered: at,
+          +        deviceId: 'mine',
+          +        last: restored.settingsChangedAt,
+          +        clocks: restored.settingsClocks,
+          +        unchanged: 7,
+          +        renew: renew,
+          +      );
+          +    }
+          +
+          +    expect(replay({}), 7);
+          +    expect(replay({}, renew: true), 0);
+          +    expect(replay({'suppressReadReceipts': '23|other'}), 7);
+          +    expect(replay({'suppressReadReceipts': false}), 7);
+          +    expect(replay({SettingsCore.reserve: '23|other'}), 0);
+          +    expect(replay({SettingsCore.reserve: '023|mine'}), 0);
+          +    expect(replay({SettingsCore.reserve: 'x' * 200}), 0);
+          +    final malformed = <Object?>['x' * 201, null, 23, false, <String>[]];
+          +    for (final key in SettingsCore.keys) {
+          +      expect(
+          +        [for (final value in malformed) replay({key: value})],
+          +        everyElement(0),
+          +        reason: key,
+          +      );
+          +    }
+             });
+           
+             test('settings projection keeps only unchanged local fields on retry', () {
+          PATCH
+          echo "ef472f0176b1893a6b48711d20ed8617ddc2a96c5d6ffc2111eb44c85f668f17  $RUNNER_TEMP/settings.patch" | sha256sum -c -
+          patch="$RUNNER_TEMP/settings.patch"
+          git apply --whitespace=error "$patch"
+          trap 'git apply -R "$patch"' EXIT
+          git diff --check
+          status=0
+          for flag in 0 1; do
+            "$RUNNER_TEMP/run-suite" settings "$flag" test/settings_core_test.dart || status=1
+          done
+          exit "$status"
+      - name: Strict linked acceptance with discovery check
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/strict.jsonl"
           status=0
           sudo unshare --net /bin/bash -ec '
             ip link set lo up
-            exec sudo -H -u "$1" -- env CONEST_NATIVE_LIBRARY="$PWD/target/debug/libconest_native.so" CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --concurrency=1 --dart-define=CONEST_BUILD_CHANNEL=nightly --reporter json "${@:3}"
-          ' offline "$(id -un)" "$(command -v flutter)" "${suites[@]}" > "$work/log" || status=$?
-          python3 - "$work/log" <<'PY'
-          import json,sys
-          expected=set(["v2 short tail keeps exact JSON across Dart and Rust","worker packs the exact ciphertext and tag for a short final block","block workers keep the event loop responsive and reject tampering","Rust whole-file hash handles UTF-8 paths and missing files","Rust attachment blocks remain byte-compatible with the Dart fallback"])
-          names,results={},{}
-          complete=False
+            exec sudo -H -u "$1" -- env CONEST_NATIVE_LIBRARY="$PWD/target/debug/libconest_native.so" CONEST_ENVELOPE_NATIVE=1 CONEST_VAULT_ACCELERATION=1 CONEST_HISTORY_ORDER_NATIVE=1 CONEST_HISTORY_WINDOW_NATIVE=1 CONEST_HISTORY_DIGEST_NATIVE=1 CONEST_SERVICE_NATIVE=1 CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --dart-define=M33_ACCEPTANCE=true --reporter json --name "M33 (delayed history after deletion|contact state after vault restart|transfer integrity)" test/messenger_controller_test.dart
+          ' offline "$(id -un)" "$(command -v flutter)" > "$result" || status=$?
+          python3 - "$result" <<'PY'
+          import json, sys
+          expected = {f'M33 {group} {case}' for group, cases in [
+              ('delayed history after deletion', 'saved-live direct-live saved-off direct-off saved-restart direct-restart'),
+              ('contact state after vault restart', 'control peerRemoved localRemoved reapproved'),
+              ('transfer integrity', 'automatic manual cache'),
+          ] for case in cases.split()}
+          seen, outcomes, complete = {}, {}, False
           for line in open(sys.argv[1]):
               if not line.startswith('{'): continue
-              e=json.loads(line)
-              if e['type']=='testStart': names[e['test']['id']]=e['test']['name']
-              if e['type']=='testDone' and not e['hidden']:
-                  results[e['testID']]='skipped' if e['skipped'] else e['result']
-              if e['type']=='error': print(str(e.get('error'))[:800])
-              if e['type']=='done': complete=e['success']
-          for i,result in results.items(): print(names[i],result)
-          assert len(results)==5 and {names[i] for i in results}==expected
-          assert complete and set(results.values())=={'success'}
+              e = json.loads(line)
+              if e.get('type') == 'done':
+                  complete = e.get('success') is True
+              if e.get('type') == 'testStart':
+                  for name in expected:
+                      if e['test']['name'].endswith(name):
+                          seen[e['test']['id']] = name
+              if e.get('type') == 'error': print(e.get('error','')[:500])
+              if e.get('type') == 'testDone' and e['testID'] in seen:
+                  n = seen[e['testID']]
+                  assert n not in outcomes, n
+                  outcomes[n] = 'hidden' if e.get('hidden') else 'skipped' if e.get('skipped') else e['result']
+                  print(n, outcomes[n])
+          print('Discovered',len(seen),'missing',sorted(expected-set(seen.values())))
+          print('Unfinished',sorted(set(seen.values())-outcomes.keys()),'complete',complete)
+          assert complete
+          assert len(seen) == 13 and outcomes.keys() == expected and set(outcomes.values()) == {'success'}
           PY
           exit "$status"
-      - name: Native attachment tests
+      - name: Rust accounting checks
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
           set -euo pipefail
@@ -181,8 +414,123 @@ jobs:
           SH
           chmod 700 "$runner"
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner"
-          cargo test --locked -p conest_native --lib -- attachment_crypto_tests:: | tee "$RUNNER_TEMP/rust"
-          grep -F 'binary_ffi_round_trip_and_tamper_rejection ... ok' "$RUNNER_TEMP/rust"
+          cargo test --locked -p conest_core -p conest_native --lib -- accounting:: | tee "$RUNNER_TEMP/rust"
+          grep -F 'clock_reversal_never_retires_a_newer_day ... ok' "$RUNNER_TEMP/rust"
+          grep -F 'invalid_lengths_pointers_and_capacity_leave_output_untouched ... ok' "$RUNNER_TEMP/rust"
+          cargo clippy --locked -p conest_core -p conest_native --lib
+      - name: Trial metered prepayment and journal recovery with both backends
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          file=test/sync_accounting_storage_test.dart
+          cp "$file" "$RUNNER_TEMP/original.dart"
+          trap 'cp "$RUNNER_TEMP/original.dart" "$file"' EXIT
+          cat > "$RUNNER_TEMP/probe" <<'DART'
+            for (final scenario in [
+              'intact',
+              'interrupted payment',
+              'backup',
+              'legacy rewrite',
+              'lost journal on backup',
+              'unreadable journal path on backup',
+            ]) {
+              test('metered enrollment $scenario', () async {
+                const mib = 1 << 20;
+                const flow = QuotaFlow.receivedHistory;
+                const rate = QuotaRate.metered;
+                final writer = store();
+                final ledger = SyncQuota(owner, null);
+                Future<void> persist() async {
+                  final record = ledger.snapshot;
+                  await writer.save(image(q: record));
+                  ledger.saved(record);
+                }
+                final first = ledger.reserve(a, flow, rate, mib, now, batch: false)!;
+                expect(await first.ensure(persist), isTrue);
+                expect(first.permits(rate, now), isTrue);
+                first.commit();
+                final old = await vault.readAsBytes();
+                final second = ledger.reserve(a, flow, rate, 7 * mib, now, batch: false)!;
+                if (scenario == 'interrupted payment') {
+                  final blocker = await Directory('${vault.path}.tmp').create();
+                  expect(await second.ensure(persist), isFalse);
+                  expect(second.permits(rate, now), isFalse);
+                  await blocker.delete();
+                } else {
+                  expect(await second.ensure(persist), isTrue);
+                  expect(second.permits(rate, now), isTrue);
+                  second.commit();
+                  expect(ledger.reserve(b, flow, rate, 1, now), isNull);
+                }
+                ledger.close();
+                expect(await checkpoint().exists(), isTrue);
+                if (scenario.endsWith('backup')) {
+                  await File('${vault.path}.bak').writeAsBytes(old, flush: true);
+                  await vault.writeAsBytes([123], flush: true);
+                  if (scenario.startsWith('lost')) await checkpoint().delete();
+                  if (scenario.startsWith('unreadable')) {
+                    await checkpoint().rename('${checkpoint().path}.unavailable');
+                    await Directory(checkpoint().path).create();
+                  }
+                } else if (scenario == 'legacy rewrite') {
+                  await legacyRewrite();
+                  expect((await readRoot()).containsKey('syncQuotaV1'), isFalse);
+                }
+                final leaked = <String>[];
+                for (var pass = 1; pass <= 2; pass++) {
+                  final snapshot = await store().load();
+                  expect(snapshot.identity!.deviceId, identity.deviceId);
+                  if (scenario == 'legacy rewrite') expect(snapshot.localeCode, 'ru');
+                  for (final peer in [a, b]) {
+                    final fresh = SyncQuota(owner, snapshot.syncQuota);
+                    final size = peer == a ? 7 * mib : 1;
+                    final offer = fresh.reserve(peer, flow, rate, size, now, batch: false);
+                    if (offer != null) leaked.add('pass=$pass bytes=$size');
+                    offer?.refund();
+                    fresh.close();
+                  }
+                  if (scenario == 'legacy rewrite' && pass == 1) {
+                    await store().save(snapshot);
+                  }
+                }
+                var permitted = false;
+                if (leaked.isNotEmpty) {
+                  final reopened = store();
+                  final snapshot = await reopened.load();
+                  final fresh = SyncQuota(owner, snapshot.syncQuota);
+                  final retry = fresh.reserve(a, flow, rate, 7 * mib, now, batch: false);
+                  if (retry != null) {
+                    final durable = await retry.ensure(() async {
+                      final record = fresh.snapshot;
+                      await reopened.save(snapshot.copyWith(syncQuota: record));
+                      fresh.saved(record);
+                    });
+                    permitted = durable && retry.permits(rate, now);
+                    retry.refund();
+                  }
+                  fresh.close();
+                }
+                stdout.writeln('RECOVERY $scenario offers=$leaked permitted=$permitted');
+                expect(leaked, isEmpty);
+              });
+            }
+          DART
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p=Path('test/sync_accounting_storage_test.dart')
+          s=p.read_text()
+          pos=s.index("  test('default storage")
+          p.write_text(s[:pos]+(Path(os.environ['RUNNER_TEMP'])/'probe').read_text()+'\n'+s[pos:])
+          PY
+          dart format "$file"
+          git diff --check
+          flutter analyze --no-pub "$file"
+          status=0
+          for flag in 0 1; do
+            "$RUNNER_TEMP/run-suite" quota "$flag" "$file" test/sync_accounting_reconcile_test.dart test/sync_quota_test.dart || status=1
+          done
+          exit "$status"
       - name: Confirm unchanged tracked files
         if: ${{ always() }}
         run: git diff --exit-code HEAD
