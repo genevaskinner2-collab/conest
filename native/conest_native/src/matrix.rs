@@ -915,6 +915,26 @@ async fn room_summary(room: &matrix_sdk::Room, invited: bool, read_position: boo
     summary
 }
 
+fn attachment_config(request: &Value, reply: bool) -> Option<AttachmentConfig> {
+    let config = AttachmentConfig::new();
+    if reply {
+        // Keep the selected root and child. Looking up the target again after
+        // the upload could change the relation or require a second request.
+        let relation = outbound::reply_relation(request)?;
+        return Some(config.extra_content(Some(serde_json::Map::from_iter([(
+            "m.relates_to".to_owned(),
+            relation,
+        )]))));
+    }
+    if ["kind", "target", "root", "fallback"]
+        .iter()
+        .any(|key| request.get(*key).is_some())
+    {
+        return None;
+    }
+    Some(config)
+}
+
 async fn run(
     scope: ClientScope,
     op: &str,
@@ -1014,7 +1034,7 @@ async fn run(
             let mode = display::Mode::for_request(request);
             SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client, history, alerts, mode)));
             Ok(
-                json!({"messageCommands":1, "threads":1, "shareTyping":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"roomPins":1,"roomAlerts":u8::from(alerts),"recentHistory":u8::from(history)}),
+                json!({"messageCommands":1, "threads":1, "attachmentReplies":1, "shareTyping":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"roomPins":1,"roomAlerts":u8::from(alerts),"recentHistory":u8::from(history)}),
             )
         }
         "stop_sync" => {
@@ -1103,7 +1123,9 @@ async fn run(
                 "avatarUrl": member.as_ref().and_then(|member| member.avatar_url().map(ToString::to_string)),
             }))
         }
-        "send_file" => {
+        "send_file" | "send_file_reply" => {
+            let config = attachment_config(request, op == "send_file_reply")
+                .context("invalid Matrix attachment target")?;
             let client = scope.client()?;
             let room = room(&client, request)?;
             if room.state() != RoomState::Joined {
@@ -1127,7 +1149,7 @@ async fn run(
                 .parse()
                 .unwrap_or(mime::APPLICATION_OCTET_STREAM);
             let response = room
-                .send_attachment(text(request, "name")?, &mime, data, AttachmentConfig::new())
+                .send_attachment(text(request, "name")?, &mime, data, config)
                 .await?;
             Ok(json!({"eventId": response.event_id.to_string()}))
         }
@@ -1742,6 +1764,61 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn attachment_replies_keep_only_the_selected_relation() {
+        use super::{attachment_config, outbound};
+        use matrix_sdk::ruma::events::room::message::{
+            FileMessageEventContent, MessageType, RoomMessageEventContent,
+        };
+        let file = RoomMessageEventContent::new(MessageType::File(FileMessageEventContent::plain(
+            "name".into(),
+            "mxc://example.com/file".into(),
+        )));
+        let media = serde_json::to_value(file).unwrap();
+        assert!(media.get("m.relates_to").is_none());
+        for mut command in [
+            json!({"kind":"reply","target":"$parent"}),
+            json!({"kind":"thread","root":"$root","target":"$root","fallback":true}),
+            json!({"kind":"thread","root":"$root","target":"$latest","fallback":true}),
+            json!({"kind":"thread","root":"$root","target":"$child","fallback":false}),
+        ] {
+            command["body"] = json!("caption");
+            command["path"] = json!("local");
+            let message = outbound::compose(&command).unwrap();
+            let config = attachment_config(&command, true).unwrap();
+            assert_eq!(
+                Value::Object(config.extra_content.unwrap()),
+                json!({"m.relates_to":message.content["m.relates_to"]})
+            );
+            assert!(attachment_config(&command, false).is_none());
+        }
+    }
+
+    #[test]
+    fn attachment_targets_never_fall_back_to_plain_uploads() {
+        use super::attachment_config;
+        let plain = json!({"name":"file.txt","mimeType":"text/plain"});
+        assert!(
+            attachment_config(&plain, false)
+                .unwrap()
+                .extra_content
+                .is_none()
+        );
+        assert!(attachment_config(&plain, true).is_none());
+        for invalid in [
+            json!({"target":"$a"}),
+            json!({"kind":"reply"}),
+            json!({"kind":"reply","target":"@someone:example.com"}),
+            json!({"kind":"reply","target":"$a","fallback":false}),
+            json!({"kind":"thread","target":"$a","root":"$root"}),
+            json!({"kind":"thread","target":"$a","root":"!room:h","fallback":true}),
+            json!({"kind":"edit","target":"$a"}),
+        ] {
+            assert!(attachment_config(&invalid, true).is_none());
+            assert!(attachment_config(&invalid, false).is_none());
+        }
+    }
+
+    #[test]
     fn sync_explicitly_retires_only_the_rooms_left_by_this_account() {
         use super::{display::Mode, room_sync_frame};
         use matrix_sdk::{ruma::room_id, sync::RoomUpdates};
@@ -1903,6 +1980,8 @@ mod tests {
             "review_group",
             "create_group",
             "send_message",
+            "send_file",
+            "send_file_reply",
             "draft_read",
             "draft_write",
             "create_dm",

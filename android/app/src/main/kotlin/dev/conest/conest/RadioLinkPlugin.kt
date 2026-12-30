@@ -17,6 +17,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Handler
@@ -40,9 +41,10 @@ import java.util.concurrent.atomic.AtomicInteger
  * USB serial devices and Bluetooth LE serial (Nordic UART service).
  *
  * Methods on [METHODS]: listUsb, openUsb {id, baud}, scanBle {timeoutMs},
- * openBle {address, messages}, write {handle, bytes}, close {handle}.
+ * openBle {address, messages}, write {handle, bytes}, close {handle, confirm}.
  * Events on [EVENTS]: {handle, data} for received bytes and
- * {handle, closed, error} when a link ends.
+ * {handle, closed, error, confirmed} when a link ends. A caller requesting
+ * confirmation gets {handle, confirmed} after the platform close returns.
  *
  * USB devices are named "vendor:product" in hex, which stays the same when
  * the radio is plugged in again (the system device name does not).
@@ -67,17 +69,22 @@ class RadioLinkPlugin(
         /** The engine is configured once per process; a new plugin replaces
          *  the previous one and closes its links. */
         private var current: RadioLinkPlugin? = null
+        private val nextHandle = AtomicInteger(1)
+
+        // On the main thread. USB system paths and vendor:product may
+        // select the same device. Keep unresolved closes across engines.
+        private val resources = HashSet<String>()
     }
 
     private interface Link {
         fun write(bytes: ByteArray, done: (String?) -> Unit)
-        fun close()
+        fun close(): Boolean
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val usbWrites = Executors.newSingleThreadExecutor()
     private val links = ConcurrentHashMap<Int, Link>()
-    private val nextHandle = AtomicInteger(1)
+    private val released = LinkedHashSet<Int>()
     private var events: EventChannel.EventSink? = null
 
     init {
@@ -88,10 +95,16 @@ class RadioLinkPlugin(
     }
 
     private fun closeAll() {
-        for ((handle, link) in links) {
-            link.close()
-            links.remove(handle)
+        for (handle in links.keys.toList()) closeLink(handle)
+        usbWrites.shutdown()
+    }
+
+    private fun claim(resource: String, result: MethodChannel.Result): Boolean {
+        if (current !== this || resources.size >= 16 || !resources.add(resource)) {
+            result.error("busy", "The radio is unavailable.", null)
+            return false
         }
+        return true
     }
 
     override fun onListen(arguments: Any?, sink: EventChannel.EventSink?) {
@@ -103,12 +116,27 @@ class RadioLinkPlugin(
     }
 
     private fun emit(event: Map<String, Any?>) {
-        main.post { events?.success(event) }
+        main.post {
+            val handle = event["handle"] as? Int ?: return@post
+            if (event["closed"] == true || links.containsKey(handle)) events?.success(event)
+        }
     }
 
-    private fun closed(handle: Int, error: String?) {
+    private fun closeLink(handle: Int, error: String? = null): Boolean {
+        val link = links[handle] ?: return handle in released
+        val confirmed = link.close()
+        closed(handle, error, confirmed)
+        return confirmed
+    }
+
+    private fun closed(handle: Int, error: String?, confirmed: Boolean) {
         if (links.remove(handle) != null) {
-            emit(mapOf("handle" to handle, "closed" to true, "error" to error))
+            // A natural disconnect can race the Dart close request.
+            if (confirmed) {
+                released.add(handle)
+                if (released.size > 64) released.remove(released.first())
+            }
+            emit(mapOf("handle" to handle, "closed" to true, "error" to error, "confirmed" to confirmed))
         }
     }
 
@@ -145,9 +173,12 @@ class RadioLinkPlugin(
                 }
                 "close" -> {
                     val handle = call.argument<Int>("handle") ?: -1
-                    links[handle]?.close()
-                    closed(handle, null)
-                    result.success(null)
+                    val confirmed = closeLink(handle)
+                    if (call.argument<Boolean>("confirm") == true) {
+                        result.success(mapOf("handle" to handle, "confirmed" to confirmed))
+                    } else {
+                        result.success(null)
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -232,15 +263,21 @@ class RadioLinkPlugin(
     }
 
     private fun openUsbNow(device: UsbDevice, baud: Int, result: MethodChannel.Result) {
+        val resource = "usb:${device.deviceName}"
+        if (!claim(resource, result)) return
+        val handle = nextHandle.getAndIncrement()
+        var connection: UsbDeviceConnection? = null
+        var opened: UsbSerialPort? = null
         try {
             val driver = UsbSerialProber.getDefaultProber().probeDevice(device)
                 ?: CdcAcmSerialDriver(device)
-            val connection = usbManager.openDevice(device)
-                ?: throw IllegalStateException("The USB device could not be opened.")
             val port = driver.ports.first()
-            port.open(connection)
+            val acquired = usbManager.openDevice(device)
+                ?: throw IllegalStateException("The USB device could not be opened.")
+            connection = acquired
+            port.open(acquired)
+            opened = port
             port.setParameters(baud, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
-            val handle = nextHandle.getAndIncrement()
             val io = SerialInputOutputManager(
                 port,
                 object : SerialInputOutputManager.Listener {
@@ -249,11 +286,7 @@ class RadioLinkPlugin(
                     }
 
                     override fun onRunError(error: Exception) {
-                        try {
-                            port.close()
-                        } catch (_: Throwable) {
-                        }
-                        closed(handle, error.message ?: error.toString())
+                        main.post { closeLink(handle, error.message ?: error.toString()) }
                     }
                 },
             )
@@ -262,6 +295,10 @@ class RadioLinkPlugin(
                     // Off the platform thread: a write may block briefly.
                     usbWrites.execute {
                         try {
+                            if (links[handle] !== this) {
+                                done("The radio link is closed.")
+                                return@execute
+                            }
                             port.write(bytes, 2000)
                             done(null)
                         } catch (error: Throwable) {
@@ -270,17 +307,21 @@ class RadioLinkPlugin(
                     }
                 }
 
-                override fun close() {
-                    io.stop()
-                    try {
-                        port.close()
-                    } catch (_: Throwable) {
-                    }
+                override fun close(): Boolean {
+                    val stopped = runCatching { io.stop() }.isSuccess
+                    val closed = runCatching { port.close() }.isSuccess
+                    if (stopped && closed) resources.remove(resource)
+                    return stopped && closed
                 }
             }
             io.start()
             result.success(handle)
         } catch (error: Throwable) {
+            if (links.containsKey(handle)) {
+                closeLink(handle)
+            } else if (runCatching { opened?.close() ?: connection?.close() }.isSuccess) {
+                resources.remove(resource)
+            }
             result.error("usb", error.message ?: error.toString(), null)
         }
     }
@@ -334,12 +375,15 @@ class RadioLinkPlugin(
             return
         }
         val device = adapter.getRemoteDevice(address)
+        val resource = "ble:${device.address}"
+        if (!claim(resource, result)) return
         val handle = nextHandle.getAndIncrement()
         val writes = ArrayDeque<Pair<ByteArray, ((String?) -> Unit)?>>()
         var mtu = 23
         var writing = false
         var answered = false
         var finished = false
+        var confirmed = false
         var rx: BluetoothGattCharacteristic? = null
         lateinit var gatt: BluetoothGatt
 
@@ -349,20 +393,17 @@ class RadioLinkPlugin(
             if (error == null) result.success(handle) else result.error("ble", error, null)
         }
 
-        fun shutDown(error: String?) {
-            if (finished) return
+        fun shutDown(error: String?, requested: Boolean = false): Boolean {
+            if (finished) return confirmed
             finished = true
+            val disconnected = runCatching { gatt.disconnect() }.isSuccess
+            val closedGatt = runCatching { gatt.close() }.isSuccess
+            confirmed = disconnected && closedGatt
+            if (confirmed) resources.remove(resource)
             answer(error ?: "The radio disconnected.")
-            try {
-                gatt.disconnect()
-            } catch (_: Throwable) {
-            }
-            try {
-                gatt.close()
-            } catch (_: Throwable) {
-            }
             while (writes.isNotEmpty()) writes.poll()?.second?.invoke("Bluetooth disconnected.")
-            closed(handle, error ?: "Bluetooth disconnected.")
+            if (!requested) closed(handle, error ?: "Bluetooth disconnected.", confirmed)
+            return confirmed
         }
 
         fun pump() {
@@ -396,6 +437,7 @@ class RadioLinkPlugin(
         val callback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, state: Int) {
                 main.post {
+                    if (finished) return@post
                     if (state == BluetoothProfile.STATE_CONNECTED) {
                         g.requestMtu(517)
                     } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
@@ -406,6 +448,7 @@ class RadioLinkPlugin(
 
             override fun onMtuChanged(g: BluetoothGatt, newMtu: Int, status: Int) {
                 main.post {
+                    if (finished) return@post
                     mtu = newMtu
                     g.discoverServices()
                 }
@@ -413,6 +456,7 @@ class RadioLinkPlugin(
 
             override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
                 main.post {
+                    if (finished) return@post
                     val service = g.getService(NUS_SERVICE)
                     val tx = service?.getCharacteristic(NUS_TX)
                     val characteristic = service?.getCharacteristic(NUS_RX)
@@ -444,6 +488,7 @@ class RadioLinkPlugin(
                 status: Int,
             ) {
                 main.post {
+                    if (finished) return@post
                     when (status) {
                         BluetoothGatt.GATT_SUCCESS -> answer(null)
                         // Insufficient authentication or encryption: the
@@ -463,6 +508,7 @@ class RadioLinkPlugin(
                 status: Int,
             ) {
                 main.post {
+                    if (finished) return@post
                     writing = false
                     pump()
                 }
@@ -486,7 +532,12 @@ class RadioLinkPlugin(
                 emit(mapOf("handle" to handle, "data" to value))
             }
         }
-        gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        try {
+            gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        } catch (error: Throwable) {
+            resources.remove(resource)
+            throw error
+        }
         links[handle] = object : Link {
             override fun write(bytes: ByteArray, done: (String?) -> Unit) {
                 main.post {
@@ -517,9 +568,8 @@ class RadioLinkPlugin(
                 }
             }
 
-            override fun close() {
-                main.post { shutDown(null) }
-            }
+            // Both the method channel and engine replacement run on main.
+            override fun close(): Boolean = shutDown(null, requested = true)
         }
         main.postDelayed({
             if (!answered) shutDown("The radio did not answer over Bluetooth.")

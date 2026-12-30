@@ -1,5 +1,176 @@
 part of '../messenger_controller.dart';
 
+/// Bounded volatile metadata from first local receipt of an encrypted
+/// bundle. Deferring it for confirmation or decryption cannot renew it.
+final class _ReachReceipt {
+  _ReachReceipt(ContactRecord sender, this.consent, this.received)
+    : trustedAt = sender.trustedAt,
+      revivedAt = sender.revivedAt,
+      request = sender.pairingRequestId;
+
+  final Object consent;
+  final DateTime received;
+  final DateTime trustedAt;
+  final DateTime? revivedAt;
+  final String? request;
+}
+
+typedef _ParkedSyncEntry = ({RelayEnvelope envelope, _ReachReceipt reach});
+
+/// The device list owns each link lifetime. An old report cannot keep a
+/// retired certificate alive or transfer its evidence to a new pairing.
+final class _OwnReachReport {
+  _OwnReachReport(_HistoryLink epoch, this.receipt, this.heard)
+    : link = WeakReference(epoch);
+
+  final WeakReference<_HistoryLink> link;
+  final _ReachReceipt receipt;
+  final Map<String, int> heard;
+}
+
+extension _SiblingReach on MessengerController {
+  /// Classify reports at admission and again whenever used for routing.
+  /// The confirmation check reads the clock and may invalidate the link.
+  ReachEvidence _reachEvidence(
+    ContactRecord peer,
+    AccountDeviceList list,
+    _OwnReachReport report,
+    DateTime now,
+    String? target,
+  ) {
+    final snapshot = _snapshot;
+    final id = peer.deviceId;
+    final receipt = report.receipt;
+    final link = report.link.target;
+    final cert = list.deviceFor(id);
+    final confirmed =
+        peer.ownDevice &&
+        peer.canSendOutbound &&
+        peer.accountId == identity?.accountId &&
+        peer.accountId == cert?.accountId &&
+        peer.publicKeyBase64 == cert?.encryptionKeyBase64 &&
+        peer.signingPublicKeyBase64 == cert?.signingKeyBase64 &&
+        !isOwnDeviceUnconfirmed(peer);
+    return MeshOwner.reach(
+      contactsAllowed:
+          _syncContactsAllowed && identical(_reachConsent, receipt.consent),
+      currentLink:
+          !list.revoked.containsKey(id) &&
+          link != null &&
+          link.matches(cert) &&
+          _historyPeerCurrent(id, link),
+      confirmed: confirmed && identical(snapshot, _snapshot),
+      samePairing:
+          peer.trustedAt == receipt.trustedAt &&
+          peer.revivedAt == receipt.revivedAt &&
+          peer.pairingRequestId == receipt.request,
+      elapsed: now.difference(receipt.received),
+      heardSeconds: target == null ? null : report.heard[target],
+    );
+  }
+
+  /// Parse the signed list once per plan, even when every linked sibling
+  /// needs a message passed on. A clock callback may retire the entire plan.
+  Map<String, ReachEvidence> _reachByPeer(
+    String? target,
+    DateTime now, [
+    Iterable<ContactRecord>? peers,
+  ]) {
+    if (_ownReach.isEmpty || !_syncContactsAllowed) return const {};
+    final snapshot = _snapshot;
+    final list = accountDevices;
+    if (list == null) return const {};
+    final result = <String, ReachEvidence>{};
+    for (final peer in peers ?? ownDevices) {
+      final id = peer.deviceId;
+      final report = _ownReach[id];
+      if (report == null) continue;
+      final evidence = _reachEvidence(peer, list, report, now, target);
+      if (!identical(snapshot, _snapshot) ||
+          !identical(report, _ownReach[id])) {
+        return const {};
+      }
+      if (evidence.reported) {
+        result[id] = evidence;
+      } else if (!report.receipt.received.isAfter(now)) {
+        // Keep the high-water mark through a backwards clock correction.
+        _ownReach.remove(id);
+      }
+    }
+    return result;
+  }
+
+  Map<String, int>? _currentReachReport(String id) {
+    final now = _now().toUtc();
+    final peer = _contactByDeviceId(id);
+    if (peer == null || !_reachByPeer(null, now, [peer]).containsKey(id)) {
+      return null;
+    }
+    return _ownReach[id]?.heard;
+  }
+
+  void _takeReach(
+    ContactRecord sender,
+    Object? heard,
+    _HistoryLink? epoch,
+    _ReachReceipt receipt,
+  ) {
+    if (epoch == null ||
+        !_syncContactsAllowed ||
+        !identical(receipt.consent, _reachConsent) ||
+        heard is! Map ||
+        heard.length > MessengerController._maxReachContacts) {
+      return;
+    }
+    final id = sender.deviceId;
+    final now = _now().toUtc();
+    final held = _ownReach[id];
+    if (held != null && held.receipt.received.isAfter(receipt.received)) return;
+    if (held == null && _ownReach.length >= maxAccountDevices) return;
+    final list = accountDevices;
+    final peer = _contactByDeviceId(id);
+    if (list == null || peer == null) return;
+    final report = _OwnReachReport(epoch, receipt, {
+      for (final entry in heard.entries)
+        if (entry.key is String &&
+            (entry.key as String).length <= 160 &&
+            entry.value is int &&
+            (entry.value as int) >= 0 &&
+            (entry.value as int) <= 24 * 3600)
+          entry.key as String: entry.value as int,
+    });
+    if (!_reachEvidence(peer, list, report, now, null).reported ||
+        !identical(held, _ownReach[id])) {
+      return;
+    }
+    _ownReach[id] = report;
+    _resumeGroupPassOn(id);
+  }
+
+  /// Keep the normal delay until a current report says the sibling is
+  /// missing this path. Then the best placed device passes it on first.
+  Map<String, Duration> _passOnDelaysTo(
+    Iterable<ContactRecord> devices,
+    String contactId,
+    DateTime now,
+  ) {
+    final reports = _reachByPeer(contactId, now, devices);
+    if (!reports.values.any((row) => row.heardAgo == null)) return const {};
+    final me = _requireIdentity();
+    final scores = <String, RouteScore>{
+      me.deviceId: const RouteScore(heardAgo: Duration.zero),
+      for (final MapEntry(key: id, value: row) in reports.entries)
+        if (id != me.deviceId && row.heardAgo != null)
+          id: RouteScore(heardAgo: row.heardAgo),
+    };
+    final delay = passOnDelay(me.deviceId, rankGateways(contactId, scores));
+    return {
+      for (final MapEntry(key: id, value: row) in reports.entries)
+        if (row.heardAgo == null) id: delay,
+    };
+  }
+}
+
 /// A temporary reply hint. A known sibling remains tied to the exact
 /// link and choice under which the endpoint was observed.
 typedef _ForwardReturnPath = (
@@ -26,6 +197,37 @@ extension _PrivateHolderRouting on MessengerController {
     _ => 0,
   };
 
+  /// A report describes the sibling's path to the destination. Our
+  /// first hop also needs an automatic adapter or an eligible legacy
+  /// endpoint. Discovery, dialing and any charge stay with delivery.
+  bool _otherHolderPath(_HolderOffer row, DateTime now) {
+    final peer = row.peer;
+    final registry = _transportRegistry;
+    if (registry != null) {
+      for (final kind in row.routes) {
+        if (kind.isCarrier ||
+            (kind == TransportKind.iroh && !peer.hasPinnedIrohIdentity)) {
+          continue;
+        }
+        final adapter = registry.adapterFor(kind);
+        if (adapter != null &&
+            !adapter.capabilities.requiresUserAction &&
+            !(registry.statsFor(peer.deviceId, kind)?.coolingAt(now) ??
+                false)) {
+          return true;
+        }
+      }
+    }
+    final lan = row.routes.contains(TransportKind.lan);
+    final online = row.routes.contains(TransportKind.conestRelay);
+    if (!lan && !online) return false;
+    return _candidateRoutesForContact(peer).any(
+      (route) =>
+          (route.kind == PeerRouteKind.lan ? lan : online) &&
+          _routeHealthTracker.isEligibleNow(route),
+    );
+  }
+
   /// Plan the entire bounded sibling list in one call. Only one candidate
   /// moves ahead of ordinary consenting contacts. Missing or retired routes
   /// do not count as one of the three allowed external attempts.
@@ -38,6 +240,7 @@ extension _PrivateHolderRouting on MessengerController {
     final observations = <TransportKind, HolderObservation>{};
     final scores = <String, RouteScore>{};
     final now = _now();
+    final reports = _reachByPeer(target.deviceId, now, available);
     for (final peer in available) {
       if (!peer.ownDevice) continue;
       final member = _forwardPermission(peer);
@@ -54,14 +257,10 @@ extension _PrivateHolderRouting on MessengerController {
         observations: observations,
       ));
       final id = peer.deviceId;
-      final report = _ownReach[id];
-      final seconds = report?.$2[target.deviceId];
-      if (report != null &&
-          seconds != null &&
-          seconds >= 0 &&
-          !report.$1.isAfter(now)) {
+      final age = reports[id]?.heardAgo;
+      if (age != null) {
         scores[id] = RouteScore(
-          heardAgo: now.difference(report.$1) + Duration(seconds: seconds),
+          heardAgo: age,
           rttMs: _transportRegistry?.statsFor(id, TransportKind.iroh)?.rttMs,
         );
       }
@@ -98,6 +297,7 @@ extension _PrivateHolderRouting on MessengerController {
         var policy = 0;
         var enabled = 0;
         var relay = 0;
+        var resting = busy;
         for (final kind in observations.keys) {
           final bit = _carrierBit(kind);
           if (peer.carrierAddress(kind) != null) reachable |= bit;
@@ -106,18 +306,25 @@ extension _PrivateHolderRouting on MessengerController {
           if (mode == PrivateHolderMode.off) continue;
           enabled |= bit;
           if (mode == PrivateHolderMode.relay) relay |= bit;
+          if (_transportRegistry
+                  ?.statsFor(peer.deviceId, kind)
+                  ?.coolingAt(now) ??
+              false) {
+            resting |= bit;
+          }
         }
+        final age = scores[peer.deviceId]?.heardAgo;
         candidates.add(
           HolderCandidate(
             reachable: reachable,
             policy: policy,
             enabled: enabled,
             relay: relay,
-            busy: busy,
-            otherRoute: row.routes.any((kind) => !kind.isCarrier),
+            busy: resting,
+            otherRoute: age != null && _otherHolderPath(row, now),
             failing: _transportRegistry?.failingToReach(peer.deviceId) ?? false,
             gatewayRank: ranks[peer.deviceId] ?? 0,
-            heardAgo: scores[peer.deviceId]?.heardAgo,
+            heardAgo: age,
           ),
         );
       }

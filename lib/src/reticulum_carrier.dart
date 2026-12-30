@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'carrier.dart';
 import 'limits/radio_airtime.dart';
 import 'nostr/secp256k1.dart' show hexDecode, hexEncode;
+import 'own_mesh/radio_sessions.dart';
 import 'radio/android_radio_link.dart';
 import 'radio/byte_link.dart';
 import 'reticulum/endpoint.dart';
@@ -217,27 +218,44 @@ bool isLocalNetworkHost(String host) {
 typedef RnsConnector =
     Future<RnsInterface> Function(ReticulumCarrierConfig config);
 
-Future<RnsInterface> connectReticulum(ReticulumCarrierConfig config) async {
+Future<RnsInterface> connectReticulum(ReticulumCarrierConfig config) =>
+    _connectReticulum(config, null, null);
+
+Future<RnsInterface> _connectReticulum(
+  ReticulumCarrierConfig config,
+  RadioSession? session,
+  bool Function()? current,
+) async {
+  ByteLink bind(ByteLink raw) {
+    final link = session?.bind(raw) ?? raw;
+    if (current?.call() == false) {
+      throw StateError('The radio session has stopped.');
+    }
+    return link;
+  }
+
   switch (config.link) {
     case ReticulumLink.rnsd:
       return RnsTcpInterface.connect(config.host, config.port);
     case ReticulumLink.rnodeSerial:
       return RnodeInterface.open(
-        Platform.isAndroid
-            ? await AndroidRadioLinks.openUsb(config.host)
-            : await UnixSerialLink.open(config.host),
+        bind(
+          Platform.isAndroid
+              ? await AndroidRadioLinks.openUsb(config.host)
+              : await UnixSerialLink.open(config.host),
+        ),
         config.radio!,
       );
     case ReticulumLink.rnodeBluetooth:
       return RnodeInterface.open(
-        await AndroidRadioLinks.openBle(config.host),
+        bind(await AndroidRadioLinks.openBle(config.host)),
         config.radio!,
         // Bluetooth radios answer slower than serial ones.
         timeout: const Duration(seconds: 10),
       );
     case ReticulumLink.rnodeTcp:
       return RnodeInterface.open(
-        await TcpByteLink.connect(config.host, config.port),
+        bind(await TcpByteLink.connect(config.host, config.port)),
         config.radio!,
       );
   }
@@ -255,10 +273,16 @@ class ReticulumCarrierChannel implements ManagedCarrierChannel {
     required this.onFrame,
     this.onStatusChanged,
     RnsConnector? connector,
+    RadioSessions? sessions,
     this.announceInterval = const Duration(minutes: 30),
     this.pathTimeout = const Duration(seconds: 15),
   }) : _identity = identity,
        _connector = connector ?? connectReticulum,
+       _sessions =
+           sessions ??
+           RadioSessions.forConnector(
+             connector == connectReticulum ? null : connector,
+           ),
        _nameHash = hexDecode(config.nameHashHex)!,
        _destination = rnsDestinationHash(
          hexDecode(config.nameHashHex)!,
@@ -270,6 +294,7 @@ class ReticulumCarrierChannel implements ManagedCarrierChannel {
     required void Function(String sender, Uint8List frame) onFrame,
     void Function()? onStatusChanged,
     RnsConnector? connector,
+    RadioSessions? sessions,
     Duration announceInterval = const Duration(minutes: 30),
     Duration pathTimeout = const Duration(seconds: 15),
   }) async => ReticulumCarrierChannel._(
@@ -280,6 +305,7 @@ class ReticulumCarrierChannel implements ManagedCarrierChannel {
     onFrame: onFrame,
     onStatusChanged: onStatusChanged,
     connector: connector,
+    sessions: sessions,
     announceInterval: announceInterval,
     pathTimeout: pathTimeout,
   );
@@ -287,6 +313,8 @@ class ReticulumCarrierChannel implements ManagedCarrierChannel {
   final RnsIdentity _identity;
   final ReticulumCarrierConfig config;
   final RnsConnector _connector;
+  final RadioSessions _sessions;
+  RadioSession? _session;
   final Uint8List _nameHash;
   final Uint8List _destination;
   final Duration announceInterval;
@@ -328,6 +356,7 @@ class ReticulumCarrierChannel implements ManagedCarrierChannel {
   Future<void> stop() async {
     _started = false;
     _generation++;
+    _session?.cancel();
     _endpoint = null;
     // The run loop wakes, sees it is no longer current and closes its link.
     _wake?.complete();
@@ -355,6 +384,9 @@ class ReticulumCarrierChannel implements ManagedCarrierChannel {
       if (_pathAsked.length > 1024) _pathAsked.remove(_pathAsked.keys.first);
       await endpoint.requestPath(to.destination, timeout: pathTimeout);
     }
+    if (!identical(_endpoint, endpoint)) {
+      throw StateError('The Reticulum link changed.');
+    }
     await endpoint.sendTo(
       to.identity,
       Uint8List.fromList([_dataVersion, ..._destination, ...frame]),
@@ -369,15 +401,33 @@ class ReticulumCarrierChannel implements ManagedCarrierChannel {
       RnsInterface? link;
       RnsEndpoint? endpoint;
       DateTime? connectedAt;
+      final medium = switch (config.link) {
+        ReticulumLink.rnsd => null,
+        ReticulumLink.rnodeSerial => RadioMedium.serial,
+        ReticulumLink.rnodeBluetooth => RadioMedium.bluetooth,
+        ReticulumLink.rnodeTcp => RadioMedium.tcp,
+      };
+      final session = _session = medium == null
+          ? null
+          : _sessions.request(medium, config.host, port: config.port);
+      var released = true;
       try {
         _setState(ReticulumCarrierState.connecting);
-        link = await _connector(config);
+        if (session != null && !await session.ready) {
+          throw StateError('The radio is unavailable.');
+        }
+        if (!current()) break;
+        link = _connector == connectReticulum
+            ? await _connectReticulum(config, session, current)
+            : await _connector(config);
         if (!current()) break;
         endpoint = RnsEndpoint(
           identity: _identity,
           nameHash: _nameHash,
           interface: link,
-          onData: _receive,
+          onData: (data) {
+            if (current()) _receive(data);
+          },
         );
         _endpoint = endpoint;
         // A new link knows no paths yet: ask again at once.
@@ -387,7 +437,8 @@ class ReticulumCarrierChannel implements ManagedCarrierChannel {
         _setState(ReticulumCarrierState.connected);
         final closed = link.closed;
         while (current()) {
-          await _announceAfterLast(endpoint);
+          await _announceAfterLast(endpoint, current);
+          if (!current()) break;
           final wake = Completer<void>();
           _wake = wake;
           final ended = await Future.any<bool>([
@@ -405,10 +456,18 @@ class ReticulumCarrierChannel implements ManagedCarrierChannel {
       } finally {
         // This run's own link, never a newer run's.
         if (identical(_endpoint, endpoint)) _endpoint = null;
-        await endpoint?.close();
-        await link?.close();
+        if (identical(_session, session)) _session = null;
+        try {
+          await endpoint?.close();
+        } finally {
+          if (session == null) {
+            await link?.close();
+          } else {
+            released = await session.finish(link?.close);
+          }
+        }
       }
-      if (!current()) break;
+      if (!released || !current()) break;
       // Only a connection that held for a while resets the backoff, so a
       // node that accepts and drops at once is not hammered.
       if (connectedAt != null &&
@@ -435,14 +494,19 @@ class ReticulumCarrierChannel implements ManagedCarrierChannel {
   /// within the same second it kept the path through the dead link, and
   /// this device could not be reached for the rest of the run (seen on the
   /// device lab).
-  Future<void> _announceAfterLast(RnsEndpoint endpoint) async {
+  Future<void> _announceAfterLast(
+    RnsEndpoint endpoint,
+    bool Function() current,
+  ) async {
     final key = hexEncode(_destination);
     final last = _lastAnnounceSecond[key];
     for (var waited = 0; last != null && waited < 25; waited++) {
+      if (!current()) return;
       final now = DateTime.now().millisecondsSinceEpoch;
       if (now ~/ 1000 > last) break;
       await Future<void>.delayed(Duration(milliseconds: 1000 - now % 1000 + 5));
     }
+    if (!current()) return;
     await endpoint.announce();
     _lastAnnounceSecond[key] = DateTime.now().millisecondsSinceEpoch ~/ 1000;
   }

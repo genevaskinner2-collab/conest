@@ -7,6 +7,7 @@ import 'carrier.dart';
 import 'limits/radio_airtime.dart';
 import 'meshcore/companion.dart';
 import 'nostr/secp256k1.dart' show hexDecode, hexEncode;
+import 'own_mesh/radio_sessions.dart';
 import 'radio/android_radio_link.dart';
 import 'radio/byte_link.dart';
 import 'transport_models.dart';
@@ -175,8 +176,14 @@ class MeshCoreCarrierChannel
     this.onText,
     this.onAck,
     MeshCoreConnector? connector,
+    RadioSessions? sessions,
     DateTime Function()? now,
   }) : _connector = connector ?? connectMeshCore,
+       _sessions =
+           sessions ??
+           RadioSessions.forConnector(
+             connector == connectMeshCore ? null : connector,
+           ),
        _now = now ?? DateTime.now,
        _publicKey = config.publicKeyHex == null
            ? null
@@ -184,6 +191,8 @@ class MeshCoreCarrierChannel
 
   final MeshCoreCarrierConfig config;
   final MeshCoreConnector _connector;
+  final RadioSessions _sessions;
+  RadioSession? _session;
   final DateTime Function() _now;
 
   /// A frame from the radio whose key prefix (hex) is [sender].
@@ -288,6 +297,7 @@ class MeshCoreCarrierChannel
   Future<void> stop() async {
     _started = false;
     _generation++;
+    _session?.cancel();
     _radio = null;
     _wake?.complete();
     _wake = null;
@@ -322,6 +332,7 @@ class MeshCoreCarrierChannel
     if (to == null) throw ArgumentError('Not a MeshCore address.');
     if (!_onRadio.contains(address)) {
       await radio.ensureContact(to.publicKey, _contactName(to));
+      if (!identical(radio, _radio)) throw StateError('The radio changed.');
       _onRadio.add(address);
     }
     return radio.sendText(
@@ -340,12 +351,15 @@ class MeshCoreCarrierChannel
   /// skipped and tried again on the next update or reconnect.
   Future<void> _addPeers(MeshCoreRadio radio) async {
     for (final address in List.of(_peers)) {
+      if (!identical(radio, _radio)) return;
       if (_onRadio.contains(address)) continue;
       final peer = MeshCoreAddress.tryParse(address)!;
       try {
         await radio.ensureContact(peer.publicKey, _contactName(peer));
+        if (!identical(radio, _radio)) return;
         _onRadio.add(address);
       } on StateError catch (error) {
+        if (!identical(radio, _radio)) return;
         _lastError = 'Could not add a contact to the radio: ${error.message}';
         onStatusChanged?.call();
       }
@@ -358,19 +372,30 @@ class MeshCoreCarrierChannel
     while (current()) {
       MeshCoreRadio? radio;
       DateTime? connectedAt;
+      final session = _session = _sessions.request(
+        config.link == MeshCoreLink.serial
+            ? RadioMedium.serial
+            : RadioMedium.bluetooth,
+        config.host,
+      );
+      bool released;
       try {
         _setState(MeshCoreCarrierState.connecting);
-        final link = await _connector(config);
-        if (!current()) {
-          await link.close();
-          break;
-        }
+        if (!await session.ready) throw StateError('The radio is unavailable.');
+        if (!current()) break;
+        final link = session.bind(await _connector(config));
+        if (!current()) break;
         radio = await MeshCoreRadio.open(link);
         if (!current()) break;
-        final subscription = radio.messages.listen(_receive);
+        final subscription = radio.messages.listen((message) {
+          if (current()) _receive(message);
+        });
         final acks = radio.confirmed.listen((code) {
+          if (!current()) return;
           onAck?.call(code);
-          if (!_frameAcks.isClosed) _frameAcks.add((frameId: code, ok: true));
+          if (current() && !_frameAcks.isClosed) {
+            _frameAcks.add((frameId: code, ok: true));
+          }
         });
         _radio = radio;
         _onRadio.clear();
@@ -379,15 +404,19 @@ class MeshCoreCarrierChannel
           _publicKey = key;
           onPublicKey?.call(hexEncode(key));
         }
+        if (!current()) break;
         await radio.setTime(_now());
+        if (!current()) break;
         await _addPeers(radio);
+        if (!current()) break;
         // Messages that arrived while nothing was connected.
         await radio.syncMessages();
+        if (!current()) break;
         connectedAt = DateTime.now();
         _lastError = null;
-        _setState(MeshCoreCarrierState.connected);
         final wake = Completer<void>();
         _wake = wake;
+        _setState(MeshCoreCarrierState.connected);
         await Future.any([radio.closed, wake.future]);
         await subscription.cancel();
         await acks.cancel();
@@ -399,9 +428,10 @@ class MeshCoreCarrierChannel
         }
       } finally {
         if (identical(_radio, radio)) _radio = null;
-        await radio?.close();
+        if (identical(_session, session)) _session = null;
+        released = await session.finish(radio?.close);
       }
-      if (!current()) break;
+      if (!released || !current()) break;
       if (connectedAt != null &&
           DateTime.now().difference(connectedAt) >
               const Duration(seconds: 30)) {

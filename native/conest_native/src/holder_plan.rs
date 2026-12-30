@@ -36,15 +36,15 @@ pub extern "C" fn conest_holder_plan_v1(
     h: i64,
 ) -> i64 {
     let mut rows = [Candidate::default(); MAX_HOLDERS];
-    for (pair, word) in rows.chunks_exact_mut(2).zip([a, b, c, d, e, f, g, h]) {
+    let (pairs, _) = rows.as_chunks_mut::<2>();
+    for (pair, word) in pairs.iter_mut().zip([a, b, c, d, e, f, g, h]) {
         let Some(low) = unpack(word as u32) else {
             return -1;
         };
         let Some(high) = unpack((word >> 32) as u32) else {
             return -1;
         };
-        pair[0] = low;
-        pair[1] = high;
+        *pair = [low, high];
     }
     let Some(result) = plan(&rows) else { return -1 };
     let mut bits = (result.first.map_or(0, |index| index as i64 + 1)) << 48;
@@ -73,6 +73,13 @@ mod tests {
             (2 << 48) | 1,
         );
         assert_eq!(select(863, 0, 0, 0, 0, 0, 0, 0), (1 << 48) | 1);
+    }
+
+    #[test]
+    fn busy_only_probe_keeps_carriers_but_yields_the_first_attempt() {
+        let busy = 7 | (7 << 3) | (7 << 6) | (7 << 9) | (7 << 12);
+        assert_eq!(select(busy, 0, 0, 0, 0, 0, 0, 0), 7);
+        assert_eq!(select(busy | (1 << 15), 0, 0, 0, 0, 0, 0, 0), (1 << 48) | 7);
     }
 
     #[test]

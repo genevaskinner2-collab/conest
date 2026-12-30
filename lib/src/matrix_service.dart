@@ -557,6 +557,7 @@ class MatrixClientService extends ChangeNotifier {
 
   bool _threads = false;
   bool get supportsThreads => _threads;
+  bool _attachmentReplies = false;
   bool _directHandoffs = false;
   bool _reviewedLeave = false;
   bool _roomMembers = false;
@@ -922,6 +923,7 @@ class MatrixClientService extends ChangeNotifier {
       if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
       _messageCommands = started['messageCommands'] == 1;
       _threads = _messageCommands && started['threads'] == 1;
+      _attachmentReplies = started['attachmentReplies'] == 1;
       _notificationSupport = started['notifications'] == 1;
       _roomAlerts = started['roomAlerts'] == 1;
       _shareTyping = started['shareTyping'] == 1;
@@ -1044,6 +1046,7 @@ class MatrixClientService extends ChangeNotifier {
     _session = null;
     _messageCommands = false;
     _threads = false;
+    _attachmentReplies = false;
     _directHandoffs = false;
     _reviewedLeave = false;
     _roomMembers = false;
@@ -1439,35 +1442,83 @@ class MatrixClientService extends ChangeNotifier {
         'reason': ?reason,
       });
 
-  /// Returns null if consent was declined or the original view was retired
-  /// during preparation. The SDK reads only the approved file and name.
+  bool canReplyWithAttachment(
+    String roomId, {
+    MatrixTimelineItem? replyTo,
+    MatrixThreadReply? thread,
+  }) {
+    if (!_attachmentReplies ||
+        sessionIncarnation == null ||
+        room(roomId)?.invited != false) {
+      return false;
+    }
+    final timeline = loadedTimeline(roomId);
+    if (thread != null) {
+      return replyTo == null && supportsThreads && thread.current(timeline);
+    }
+    return replyTo != null &&
+        replyTo.eventId.startsWith(r'$') &&
+        identical(timeline?[replyTo.eventId], replyTo) &&
+        replyTo.kind != MatrixItemKind.redacted &&
+        replyTo.kind != MatrixItemKind.membership &&
+        replyTo.kind != MatrixItemKind.undecryptable;
+  }
+
+  /// Returns null if consent was declined or the original view or reply
+  /// target retired. The SDK reads only the approved file and name.
   Future<String?> sendFile(
     String roomId, {
     required String path,
     required String name,
     String? mimeType,
+    MatrixTimelineItem? replyTo,
+    MatrixThreadReply? thread,
     required bool Function() visible,
     required Future<bool> Function(bool partial) confirm,
   }) async {
     final session = sessionIncarnation;
     final membership = roomIncarnation(roomId);
+    final targeted = replyTo != null || thread != null;
+    final revision = replyTo?.contentRevision;
     bool current() =>
         session != null &&
         membership != null &&
         identical(session, sessionIncarnation) &&
         identical(membership, roomIncarnation(roomId)) &&
         room(roomId)?.invited == false &&
+        (!targeted ||
+            (revision == replyTo?.contentRevision &&
+                canReplyWithAttachment(
+                  roomId,
+                  replyTo: replyTo,
+                  thread: thread,
+                ))) &&
         visible();
 
     String? eventId;
     Future<void> upload(String source, String outgoing) async {
       if (!current()) return;
-      final sent = await _api.request('send_file', {
-        'roomId': roomId,
-        'path': source,
-        'name': sanitizeAttachmentFileName(outgoing),
-        'mimeType': ?mimeType,
-      }, const Duration(minutes: 10));
+      // Older libraries ignore unknown fields on send_file. A separate
+      // command ensures a reply can never be accepted as a plain post.
+      final sent = await _api.request(
+        targeted ? 'send_file_reply' : 'send_file',
+        {
+          'roomId': roomId,
+          'path': source,
+          'name': sanitizeAttachmentFileName(outgoing),
+          'mimeType': ?mimeType,
+          if (thread != null) ...{
+            'kind': 'thread',
+            'root': thread.root.eventId,
+            'target': thread.target.eventId,
+            'fallback': thread.fallback,
+          } else if (replyTo != null) ...{
+            'kind': 'reply',
+            'target': replyTo.eventId,
+          },
+        },
+        const Duration(minutes: 10),
+      );
       eventId = sent['eventId'] as String;
     }
 

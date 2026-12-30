@@ -16,6 +16,7 @@ export 'conversation_group_projection.dart'
     show LiveGroupAction, planLiveGroupCopy, VerifiedGroupOrder;
 export 'conversation_mutation.dart' show HistoryMutation, HistoryChange, HistoryArrival, SeenLedger;
 export 'conversation_plain_matrix.dart' show PlainMatrixAction, PlainMatrixStage, plainMatrixAction;
+export 'conversation_album_plan.dart' show AlbumRoute, AlbumAction, albumClaim, albumActions;
 export 'conversation_read.dart'
     show ReadSelection, selectRead, ReadBoundary, readBoundary;
 export 'conversation_ordered_read.dart' show selectOrderedRead;
@@ -97,6 +98,11 @@ final class HistoryIndex<T extends Object> {
     }
     final cached = table.first[id];
     if (cached != null) return cached;
+    // Admission, publication and the history writer can ask for the same
+    // absent ID. A proved append preserves the checked prefix, even when
+    // the ordinal index is still cold or the list exceeds its budget.
+    final checked = table.absent == id ? table.checked : 0;
+    if (checked == rows.length) return -1;
     // Large histories can exceed the index budget. A repeated lookup of
     // their newest message should still avoid another full scan.
     if (table.last >= 0 && _id(rows[table.last]) == id) return table.last;
@@ -104,14 +110,17 @@ final class HistoryIndex<T extends Object> {
     // Warm a small prefix first. Sustained distinct lookups justify a
     // larger, still bounded step. A hit beyond the prefix is usable at once.
     final step = table.through < 4 * _step ? _step : 16 * _step;
-    final end = (table.through + step).clamp(0, rows.length);
+    final end = checked > table.through
+        ? table.through
+        : (table.through + step).clamp(0, rows.length);
     while (table.through < end && table.first.length < _maxEntries) {
       final i = table.through++;
       final key = _id(rows[i]);
       table.record(key, i);
       if (key == id) return i;
     }
-    for (var i = table.through; i < rows.length; i++) {
+    final start = checked > table.through ? checked : table.through;
+    for (var i = start; i < rows.length; i++) {
       final key = _id(rows[i]);
       if (key != id) continue;
       if (table.first.length < _maxEntries) {
@@ -120,6 +129,12 @@ final class HistoryIndex<T extends Object> {
         table.last = i;
       }
       return i;
+    }
+    // Keep just one bounded miss. On nearly indexed lists the next small
+    // pass can finish warming the table instead.
+    if (rows.length - table.through >= _step && id.length <= 160) {
+      table.absent = id;
+      table.checked = rows.length;
     }
     return -1;
   }
@@ -213,6 +228,8 @@ final class _FirstRows {
 
   int through = 0;
   int last = -1;
+  String? absent;
+  int checked = 0;
 }
 
 /// One pair of integer totals per live immutable list. Delivery changes

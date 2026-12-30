@@ -1,3 +1,9 @@
+import 'dart:ffi';
+
+import 'native_library.dart' show conestNativeLibraryCandidates;
+
+part 'conversation_download_plan.dart';
+
 /// The wire descriptor distinguishes voice notes from ordinary audio. Treat
 /// media explicitly sent as a document as a file, irrespective of its suffix.
 enum DownloadCategory { photo, video, voice, music, file }
@@ -48,20 +54,44 @@ class AutomaticDownloads {
     required String mimeType,
     required bool voice,
     required bool asFile,
-  }) {
-    final type = mimeType.toLowerCase();
-    return asFile
-        ? DownloadCategory.file
-        : voice
-        ? DownloadCategory.voice
-        : type.startsWith('image/')
-        ? DownloadCategory.photo
-        : type.startsWith('video/')
-        ? DownloadCategory.video
-        : type.startsWith('audio/')
-        ? DownloadCategory.music
-        : DownloadCategory.file;
-  }
+  }) =>
+      DownloadCategory.values[_downloadDecision(
+            mimeType: mimeType,
+            sizeBytes: 0,
+            verifiedContact: false,
+            voice: voice,
+            asFile: asFile,
+          ) &
+          7];
+
+  /// Entry point for verified offers after any transport or group protocol
+  /// restrictions. [preset] and [network] are the stored model enum indices.
+  static bool admit({
+    required AutomaticDownloads? profile,
+    required int preset,
+    required int network,
+    required bool verifiedContact,
+    required String mimeType,
+    required int sizeBytes,
+    bool voice = false,
+    bool asFile = false,
+    bool group = false,
+    bool lan = false,
+  }) =>
+      _downloadDecision(
+            profile: profile,
+            preset: preset,
+            network: network,
+            verifiedContact: verifiedContact,
+            mimeType: mimeType,
+            sizeBytes: sizeBytes,
+            voice: voice,
+            asFile: asFile,
+            group: group,
+            lan: lan,
+          ) &
+          8 !=
+      0;
 
   bool allows({
     required String mimeType,
@@ -69,11 +99,17 @@ class AutomaticDownloads {
     required bool group,
     required bool voice,
     bool asFile = false,
-  }) {
-    if (!enabled || sizeBytes <= 0) return false;
-    final category = categoryFor(mimeType: mimeType, voice: voice, asFile: asFile);
-    return sizeBytes <= limit(category, group: group);
-  }
+  }) => admit(
+    profile: this,
+    preset: 3,
+    network: 0,
+    verifiedContact: true,
+    mimeType: mimeType,
+    sizeBytes: sizeBytes,
+    group: group,
+    voice: voice,
+    asFile: asFile,
+  );
 
   Map<String, Object> toJson() => {
     'enabled': enabled,

@@ -10,6 +10,27 @@ pub struct Outbound {
     pub transaction: Option<OwnedTransactionId>,
 }
 
+/// Text and attachments must preserve the same explicit quote or thread
+/// fallback. A missing or malformed target cannot become a plain send.
+pub(super) fn reply_relation(command: &Value) -> Option<Value> {
+    let target: OwnedEventId = command["target"].as_str()?.parse().ok()?;
+    match command["kind"].as_str()? {
+        "reply" if command.get("root").is_none() && command.get("fallback").is_none() => {
+            Some(json!({"m.in_reply_to":{"event_id":target}}))
+        }
+        "thread" => {
+            let root: OwnedEventId = command["root"].as_str()?.parse().ok()?;
+            Some(json!({
+                "rel_type":"m.thread",
+                "event_id":root,
+                "is_falling_back":command["fallback"].as_bool()?,
+                "m.in_reply_to":{"event_id":target}
+            }))
+        }
+        _ => None,
+    }
+}
+
 pub fn compose(command: &Value) -> Option<Outbound> {
     let kind = command["kind"].as_str()?;
     if kind != "thread" && (command.get("root").is_some() || command.get("fallback").is_some()) {
@@ -34,20 +55,7 @@ pub fn compose(command: &Value) -> Option<Outbound> {
             }
             let mut text = json!({"msgtype":"m.text", "body":body});
             match kind {
-                "thread" => {
-                    let root = command["root"].as_str()?.parse::<OwnedEventId>().ok()?;
-                    // A plain thread message falls back to the latest known child
-                    // for older clients. A deliberate quotation stays explicit.
-                    text["m.relates_to"] = json!({
-                        "rel_type":"m.thread",
-                        "event_id":root,
-                        "is_falling_back":command["fallback"].as_bool()?,
-                        "m.in_reply_to":{"event_id":target()?}
-                    });
-                }
-                "reply" => {
-                    text["m.relates_to"] = json!({"m.in_reply_to":{"event_id":target()?}});
-                }
+                "reply" | "thread" => text["m.relates_to"] = reply_relation(command)?,
                 "edit" => {
                     text = json!({
                         "msgtype":"m.text",

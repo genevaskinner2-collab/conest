@@ -215,6 +215,34 @@ void main() {
     expect(rows.reads, reads);
   });
 
+  test('one immutable miss follows metadata and checks only new rows', () {
+    for (final n in [100000, 131073]) {
+      final old = _Rows(n);
+      final index = HistoryIndex<String>((row) => row);
+      int lookup(_Rows rows) => index.indexOf(rows, 'inbox', immutable: true);
+      expect(lookup(old), -1);
+      expect(lookup(old), -1);
+      expect(old.reads, n);
+      final received = _Rows(n);
+      index.receipted(old, received);
+      expect(lookup(received), -1);
+      expect(received.reads, 0);
+      final first = _Rows(n + 5);
+      index.appended(received, first, count: 5);
+      expect(lookup(first), -1);
+      expect(lookup(first), -1);
+      expect(first.reads, 5);
+      final added = _Rows(n + 8, overrides: {n + 6: 'inbox', n + 7: 'inbox'});
+      index.appended(first, added, count: 3);
+      expect(lookup(added), n + 6);
+      expect(lookup(added), n + 6);
+      expect(added.reads, 2);
+      expect(lookup(old), -1);
+      expect(old.reads, 2 * n);
+      expect(lookup(_Rows(n, overrides: {0: 'inbox'})), 0);
+    }
+  });
+
   test(
     'receipt lookup rejects duplicate IDs and transfers immutable ordinals',
     () {

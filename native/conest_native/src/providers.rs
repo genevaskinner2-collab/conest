@@ -276,6 +276,48 @@ mod pair_tests {
     }
 }
 
+/// Low word is the next durable prefix, high word is the number of blocks
+/// that may be prepared for an authenticated availability query.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_prefix_v1(
+    bytes: i64,
+    block: i64,
+    count: i64,
+    index: i64,
+    saved: i64,
+) -> i64 {
+    let (Ok(bytes), Ok(block), Ok(count), Ok(index), Ok(saved)) = (
+        u64::try_from(bytes),
+        u32::try_from(block),
+        u32::try_from(count),
+        u32::try_from(index),
+        u32::try_from(saved),
+    ) else {
+        return -1;
+    };
+    match conest_core::providers::relay_prefix(bytes, block, count, index, saved) {
+        Some((next, batch)) => i64::from(next) | i64::from(batch) << 32,
+        None => -1,
+    }
+}
+
+#[test]
+fn partial_uploads_reject_negative_and_truncated_positions() {
+    use conest_provider_prefix_v1 as step;
+    const BLOCK: i64 = 128 * 1024;
+    assert_eq!(step(BLOCK * 65, BLOCK, 65, 0, 0), 64);
+    assert_eq!(step(BLOCK * 65, BLOCK, 65, 0, 64), 8 << 32);
+    assert_eq!(step(BLOCK * 65, BLOCK, 65, 63, 64), 1 << 32);
+    assert_eq!(step(BLOCK * 65, BLOCK, 65, 64, 64), 0);
+    for bad in [-1, i64::MAX, 1 << 32] {
+        assert_eq!(step(bad, BLOCK, 65, 0, 64), -1);
+        assert_eq!(step(BLOCK * 65, bad, 65, 0, 64), -1);
+        assert_eq!(step(BLOCK * 65, BLOCK, bad, 0, 64), -1);
+        assert_eq!(step(BLOCK * 65, BLOCK, 65, bad, 64), -1);
+        assert_eq!(step(BLOCK * 65, BLOCK, 65, 0, bad), -1);
+    }
+}
+
 /// A positive result is a half-open hash query, low start and high end.
 /// Reply codes 0/1/2 mean unknown, missing and confirmed respectively.
 #[unsafe(no_mangle)]

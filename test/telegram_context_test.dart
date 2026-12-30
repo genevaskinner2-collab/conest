@@ -9,6 +9,7 @@ import 'package:conest/src/telegram/telegram_bridge.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
 import 'package:conest/src/telegram/telegram_policy.dart';
+import 'package:conest/src/telegram/telegram_search.dart';
 import 'package:conest/src/telegram/telegram_service.dart';
 import 'package:conest/src/ui/telegram_chats_screen.dart';
 import 'package:flutter/material.dart';
@@ -230,6 +231,606 @@ void main() {
       }
     },
   );
+
+  group('M30 live search navigation', () {
+    late _Engine engine;
+    late TelegramClient client;
+    Finder key(String id) => find.byKey(ValueKey('telegram-$id'));
+
+    Future<void> open(
+      WidgetTester tester, {
+      String type = 'private',
+      bool canary = true,
+      int latest = 100,
+      int? marker,
+      int? quote,
+    }) async {
+      engine = _Engine();
+      engine.addChat(
+        10,
+        'History',
+        type: type == 'saved' ? 'private' : type,
+        userId: type == 'saved' ? 1 : 2,
+        unread: marker == null ? 2 : latest - marker - 1,
+        messages: [
+          for (var id = 1; id < latest; id++)
+            if (id == 52)
+              FakeTdEngine.message(
+                id: id,
+                chatId: 10,
+                content: {
+                  '@type': 'messageDocument',
+                  'caption': {'text': 'Trip notes'},
+                  'document': {
+                    'file_name': 'notes.pdf',
+                    'document': {'id': 77, 'size': 100, 'local': {}},
+                  },
+                },
+              )
+            else
+              _row(id),
+          FakeTdEngine.message(
+            id: latest,
+            chatId: 10,
+            text: 'My message',
+            sender: 1,
+            outgoing: true,
+            replyTo: quote == null
+                ? null
+                : {
+                    '@type': 'messageReplyToMessage',
+                    'chat_id': 10,
+                    'message_id': quote,
+                  },
+          ),
+        ],
+      );
+      if (marker != null) {
+        engine.chats[10]!['last_read_inbox_message_id'] = marker;
+      }
+      client = TelegramClient(
+        engine: engine,
+        keys: const TelegramApiKeys(1, 'fake'),
+        databaseKey: 'fixture',
+        databaseDirectory: 'unused',
+        filesDirectory: 'unused',
+      );
+      addTearDown(client.dispose);
+      await client.start();
+      await tester.pumpAndSettle();
+      client.mods.hiddenWords = ['blocked'];
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: TelegramChatScreen(
+            controller: _Owner(client),
+            chatId: 10,
+            canaryFeatures: canary,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      if (marker != null && canary) {
+        expect(key('unread-center'), findsOneWidget);
+        expect(key('message-${marker + 1}').hitTestable(), findsOneWidget);
+      } else {
+        expect(key('message-$latest'), findsOneWidget);
+        expect(key('message-52'), findsNothing);
+        expect(key('unread-latest'), findsNothing);
+      }
+    }
+
+    Future<void> search(WidgetTester tester, [String text = 'trip']) async {
+      await tester.tap(key('chat-menu'));
+      await tester.pumpAndSettle();
+      await tester.tap(key('search-history'));
+      await tester.pumpAndSettle();
+      await tester.enterText(key('history-query'), text);
+      await tester.pumpAndSettle();
+    }
+
+    for (final type in ['private', 'group']) {
+      testWidgets(
+        'a loaded $type reply opens its original offline without reading',
+        (tester) async {
+          await open(tester, type: type, quote: 52);
+          await tester.enterText(key('composer'), 'unsent');
+          engine.emit({
+            '@type': 'updateConnectionState',
+            'state': {'@type': 'connectionStateWaitingForNetwork'},
+          });
+          await tester.pumpAndSettle();
+          expect(client.connection, TelegramConnection.offline);
+          final before = engine.requests.length;
+          final unread = client.chats[10]!.unread;
+          await tester.tap(key('reply-context-100'));
+          await tester.pumpAndSettle();
+          expect(engine.contexts, isEmpty);
+          expect(key('message-52').hitTestable(), findsOneWidget);
+          expect(key('message-100'), findsNothing);
+          expect(find.text('unsent'), findsOneWidget);
+          engine.emit({'@type': 'updateNewMessage', 'message': _row(101)});
+          await tester.pumpAndSettle();
+          expect(key('message-52').hitTestable(), findsOneWidget);
+          await tester.tap(key('search-latest'));
+          await tester.pumpAndSettle();
+          expect(key('message-101').hitTestable(), findsOneWidget);
+          expect(find.text('unsent'), findsOneWidget);
+          expect(client.chats[10]!.unread, unread);
+          expect(engine.requests.skip(before), isEmpty);
+        },
+      );
+    }
+
+    for (final change in ['source', 'quote', 'hidden', 'logout']) {
+      testWidgets('a loaded reply retires after $change changes', (
+        tester,
+      ) async {
+        await open(tester, quote: 58);
+        final retained = tester
+            .widget<InkWell>(key('reply-context-100'))
+            .onTap!;
+        switch (change) {
+          case 'source':
+          case 'quote':
+            engine.emit({
+              '@type': 'updateMessageContent',
+              'chat_id': 10,
+              'message_id': change == 'source' ? 100 : 58,
+              'new_content': _row(60)['content'],
+            });
+          case 'hidden':
+            client.mods.hiddenWords = ['row 58'];
+          case 'logout':
+            engine.emit({
+              '@type': 'updateAuthorizationState',
+              'authorization_state': {
+                '@type': 'authorizationStateWaitPhoneNumber',
+              },
+            });
+        }
+        await tester.pumpAndSettle();
+        final before = engine.requests.length;
+        retained();
+        await tester.pumpAndSettle();
+        expect(key('search-target-58'), findsNothing);
+        expect(key('message-58'), findsNothing);
+        expect(engine.contexts, isEmpty);
+        expect(engine.requests.skip(before), isEmpty);
+      });
+    }
+
+    testWidgets('a loaded reply keeps the surrounding view on stable builds', (
+      tester,
+    ) async {
+      await open(tester, quote: 58, canary: false);
+      final before = engine.count('viewMessages');
+      await tester.tap(key('reply-context-100'));
+      await tester.pumpAndSettle();
+      expect(engine.contexts.single['from_message_id'], 58);
+      expect(key('context-58'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(key('message-100').hitTestable(), findsOneWidget);
+      expect(engine.count('viewMessages'), before);
+    });
+
+    for (final (type, marker) in [('private', 58), ('group', 48)]) {
+      testWidgets(
+        'a restored $type unread anchor can return to latest without reading',
+        (tester) async {
+          await open(tester, type: type, marker: marker);
+          expect(key('message-100'), findsNothing);
+          expect(engine.count('viewMessages'), 0);
+          await tester.enterText(key('composer'), 'unsent');
+          engine.emit({'@type': 'updateNewMessage', 'message': _row(101)});
+          await tester.pumpAndSettle();
+          final before = engine.requests.length;
+          final unread = client.chats[10]!.unread;
+          expect(key('message-${marker + 1}').hitTestable(), findsOneWidget);
+          await tester.tap(key('unread-latest'));
+          await tester.pumpAndSettle();
+          expect(key('message-101').hitTestable(), findsOneWidget);
+          expect(key('unread-latest'), findsNothing);
+          expect(key('unread-center'), findsNothing);
+          expect(find.text('unsent'), findsOneWidget);
+          expect(client.chats[10]!.unread, unread);
+          expect(engine.requests.skip(before), isEmpty);
+          expect(engine.count('viewMessages'), 0);
+          final history = find.byType(ListView).last;
+          await tester.drag(history, const Offset(0, 460));
+          await tester.pumpAndSettle();
+          await tester.drag(history, const Offset(0, -900));
+          await tester.pumpAndSettle();
+          final read = engine.requests.skip(before).single;
+          expect(read['@type'], 'viewMessages');
+          expect(read['message_ids'], [101]);
+        },
+      );
+    }
+
+    testWidgets('return to latest from unread retires with its focus', (
+      tester,
+    ) async {
+      await open(tester, marker: 58);
+      final retained = tester
+          .widget<IconButton>(key('unread-latest'))
+          .onPressed!;
+      await search(tester, 'Row 69');
+      retained();
+      await tester.pumpAndSettle();
+      await tester.tap(key('earlier-69'));
+      await tester.pumpAndSettle();
+      retained();
+      await tester.pumpAndSettle();
+      expect(key('unread-latest'), findsNothing);
+      expect(key('search-target-69'), findsOneWidget);
+      expect(key('message-69').hitTestable(), findsOneWidget);
+      expect(engine.count('viewMessages'), 0);
+    });
+
+    testWidgets('return to latest from unread retires with the login', (
+      tester,
+    ) async {
+      await open(tester, marker: 58);
+      final retained = tester
+          .widget<IconButton>(key('unread-latest'))
+          .onPressed!;
+      final first = engine;
+      await tester.pumpWidget(const SizedBox.shrink());
+      await open(tester, marker: 58);
+      retained();
+      await tester.pumpAndSettle();
+      expect(key('unread-latest'), findsOneWidget);
+      expect(key('message-59').hitTestable(), findsOneWidget);
+      expect(first.count('viewMessages'), 0);
+      expect(engine.count('viewMessages'), 0);
+    });
+
+    for (final edit in [false, true]) {
+      testWidgets(
+        'a caption jump preserves ${edit ? "editing" : "a reply"} without reading',
+        (tester) async {
+          await open(tester);
+          final source = key(edit ? 'message-100' : 'message-99');
+          await tester.longPressAt(
+            tester.getTopLeft(source) + const Offset(20, 10),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(key(edit ? 'edit' : 'reply'));
+          await tester.pumpAndSettle();
+          await tester.enterText(key('composer'), 'unsent');
+          final before = engine.requests.length;
+          final unread = client.chats[10]!.unread;
+          await search(tester);
+          engine.emit({
+            '@type': 'updateFile',
+            'file': {
+              'id': 77,
+              'size': 100,
+              'local': {'is_downloading_active': true, 'downloaded_size': 80},
+            },
+          });
+          await tester.pumpAndSettle();
+          await tester.tap(key('earlier-52'));
+          await tester.pumpAndSettle();
+          expect(key('history-query'), findsNothing);
+          expect(key('message-52').hitTestable(), findsOneWidget);
+          expect(
+            tester
+                .widget<Semantics>(key('search-target-52'))
+                .properties
+                .selected,
+            isTrue,
+          );
+          expect(key('message-100'), findsNothing);
+          expect(find.text(edit ? 'My message' : 'Row 99'), findsOneWidget);
+          expect(find.text('unsent'), findsOneWidget);
+          engine.emit({'@type': 'updateNewMessage', 'message': _row(101)});
+          await tester.pumpAndSettle();
+          expect(key('message-52').hitTestable(), findsOneWidget);
+          await tester.tap(key('search-latest'));
+          await tester.pumpAndSettle();
+          expect(key('message-101').hitTestable(), findsOneWidget);
+          expect(key('search-latest'), findsNothing);
+          expect(find.text('unsent'), findsOneWidget);
+          expect(client.chats[10]!.unread, unread);
+          expect(engine.requests.skip(before), isEmpty);
+          final history = find.byType(ListView).last;
+          await tester.drag(history, const Offset(0, 460));
+          await tester.pumpAndSettle();
+          await tester.drag(history, const Offset(0, -900));
+          await tester.pumpAndSettle();
+          final read = engine.requests.skip(before).single;
+          expect(read['@type'], 'viewMessages');
+          expect(read['message_ids'], [101]);
+        },
+      );
+    }
+
+    for (final type in ['saved', 'group', 'channel']) {
+      testWidgets(
+        'a $type result opens its exact live row and drops changed content',
+        (tester) async {
+          await open(tester, type: type);
+          await search(tester, 'Row 58');
+          await tester.tap(key('earlier-58'));
+          await tester.pumpAndSettle();
+          expect(key('search-target-58'), findsOneWidget);
+          engine.emit({
+            '@type': 'updateMessageEdited',
+            'chat_id': 10,
+            'message_id': 58,
+            'edit_date': 1790000100,
+          });
+          await tester.pumpAndSettle();
+          expect(key('search-target-58'), findsNothing);
+          expect(key('search-latest'), findsNothing);
+        },
+      );
+    }
+
+    testWidgets(
+      'reselecting the newest and oldest live hits replaces the previous focus',
+      (tester) async {
+        await open(tester);
+        VoidCallback? previous;
+        for (final id in [100, 51, 58]) {
+          await search(tester, id == 100 ? 'My message' : 'Row $id');
+          await tester.tap(key('earlier-$id'));
+          await tester.pumpAndSettle();
+          previous?.call();
+          await tester.pumpAndSettle();
+          expect(key('message-$id').hitTestable(), findsOneWidget);
+          expect(key('search-target-$id'), findsOneWidget);
+          previous = tester.widget<IconButton>(key('search-latest')).onPressed!;
+        }
+        engine.emit({
+          '@type': 'updateDeleteMessages',
+          'chat_id': 10,
+          'message_ids': [58],
+          'is_permanent': true,
+          'from_cache': false,
+        });
+        await tester.pumpAndSettle();
+        expect(key('search-target-58'), findsNothing);
+        expect(key('search-latest'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'visibility is rechecked between result selection and route return',
+      (tester) async {
+        await open(tester);
+        await search(tester, 'Row 58');
+        tester.widget<ListTile>(key('earlier-58')).onTap!();
+        client.mods.hiddenWords = ['row 58'];
+        await tester.pumpAndSettle();
+        expect(key('history-query'), findsNothing);
+        expect(key('search-target-58'), findsNothing);
+        expect(key('message-100').hitTestable(), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'newer results preserve the filter and query through an exhausted page',
+      (tester) async {
+        await open(tester, latest: 150);
+        await tester.enterText(key('composer'), 'unsent');
+        final before = engine.requests.length;
+        await search(tester, 'message');
+        final mine = find.byKey(
+          const ValueKey((
+            'telegram-history-filter',
+            TelegramSearchFilter.mine,
+          )),
+        );
+        await tester.tap(key('history-filter'));
+        await tester.pumpAndSettle();
+        await tester.tap(mine);
+        await tester.pumpAndSettle();
+        expect(key('earlier-150'), findsOneWidget);
+        expect(key('earlier-newer'), findsNothing);
+        for (var i = 0; i < 3; i++) {
+          await tester.tap(key('earlier-next'));
+          await tester.pumpAndSettle();
+        }
+        expect(key('earlier-next'), findsNothing);
+        expect(key('earlier-150'), findsNothing);
+        engine.emit({'@type': 'updateNewMessage', 'message': _row(151)});
+        await tester.pumpAndSettle();
+        final newer = key('earlier-newer');
+        final stale = tester.widget<TextButton>(newer).onPressed!;
+        await tester.tap(newer);
+        await tester.pumpAndSettle();
+        stale();
+        await tester.pumpAndSettle();
+        expect(newer, findsOneWidget);
+        expect(key('earlier-next'), findsOneWidget);
+        await tester.tap(newer);
+        await tester.pumpAndSettle();
+        expect(newer, findsNothing);
+        expect(
+          tester.widget<TextField>(key('history-query')).controller!.text,
+          'message',
+        );
+        await tester.tap(key('history-filter'));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<CheckedPopupMenuItem<TelegramSearchFilter>>(mine)
+              .checked,
+          isTrue,
+        );
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        await tester.tap(key('earlier-150'));
+        await tester.pumpAndSettle();
+        expect(key('search-target-150'), findsOneWidget);
+        expect(find.text('unsent'), findsOneWidget);
+        final calls = engine.requests.skip(before);
+        expect(calls.map((request) => request['from_message_id']), [
+          101,
+          51,
+          1,
+          101,
+        ]);
+        expect(
+          calls.every(
+            (request) =>
+                request['@type'] == 'getChatHistory' &&
+                !request.containsKey('query'),
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    testWidgets(
+      'newer results reject an incomplete page and retry the same cursor',
+      (tester) async {
+        await open(tester, latest: 150);
+        await search(tester, 'Row 40');
+        for (var i = 0; i < 2; i++) {
+          await tester.tap(key('earlier-next'));
+          await tester.pumpAndSettle();
+        }
+        expect(key('earlier-40'), findsOneWidget);
+        final before = engine.requests.length;
+        final missing = engine.history[10]!.removeAt(72);
+        await tester.tap(key('earlier-newer'));
+        await tester.pumpAndSettle();
+        expect(key('earlier-40'), findsOneWidget);
+        expect(find.text('Retry'), findsOneWidget);
+        engine.history[10]!.insert(72, missing);
+        await tester.tap(key('earlier-newer'));
+        await tester.pumpAndSettle();
+        expect(key('earlier-40'), findsNothing);
+        expect(engine.requests.skip(before).map((r) => r['from_message_id']), [
+          101,
+          101,
+        ]);
+        await tester.enterText(key('history-query'), 'Row 73');
+        await tester.pumpAndSettle();
+        expect(tester.widget<ListTile>(key('earlier-73')).onTap, isNull);
+        expect(client.visibleMessage(10, 73), isNull);
+      },
+    );
+
+    testWidgets(
+      'older results retain a separate read-only context and the query',
+      (tester) async {
+        await open(tester);
+        final before = client.messagesOf(10);
+        final reads = engine.count('viewMessages');
+        await search(tester, 'Row 40');
+        await tester.tap(key('earlier-next'));
+        await tester.pumpAndSettle();
+        expect(tester.widget<ListTile>(key('earlier-40')).onTap, isNull);
+        await tester.tap(key('show-context-40'));
+        await tester.pumpAndSettle();
+        expect(tester.widget<ListTile>(key('context-40')).selected, isTrue);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(key('earlier-40'), findsOneWidget);
+        await tester.tap(key('earlier-latest'));
+        await tester.pumpAndSettle();
+        expect(key('history-query'), findsNothing);
+        expect(client.messagesOf(10), before);
+        expect(engine.count('viewMessages'), reads);
+      },
+    );
+
+    testWidgets(
+      'a covered, filtered, hidden or retired result cannot move the chat',
+      (tester) async {
+        await open(tester);
+        await search(tester, 'Row 58');
+        VoidCallback tap() => tester.widget<ListTile>(key('earlier-58')).onTap!;
+        final original = tap();
+        await tester.tap(key('show-context-58'));
+        await tester.pumpAndSettle();
+        original();
+        await tester.pumpAndSettle();
+        expect(key('context-58'), findsOneWidget);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        await tester.enterText(key('history-query'), 'Row 59');
+        await tester.pumpAndSettle();
+        original();
+        await tester.pumpAndSettle();
+        expect(key('earlier-59'), findsOneWidget);
+        await tester.enterText(key('history-query'), 'Row 58');
+        await tester.pumpAndSettle();
+        final retained = tap();
+        client.mods.hiddenWords = ['row 58'];
+        retained();
+        await tester.pumpAndSettle();
+        expect(key('history-query'), findsOneWidget);
+        client.mods.hiddenWords = [];
+        engine.emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateWaitPhoneNumber'},
+        });
+        await tester.pumpAndSettle();
+        retained();
+        await tester.pumpAndSettle();
+        expect(key('search-target-58'), findsNothing);
+        expect(key('history-query'), findsNothing);
+      },
+    );
+
+    testWidgets('channel search expands only on a verified reader request', (
+      tester,
+    ) async {
+      await open(tester, type: 'channel');
+      final before = engine.requests.length;
+      await search(tester, 'Row 40');
+      expect(key('earlier-next'), findsNothing);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      Future<void> status(String value) async {
+        engine.emit({
+          '@type': 'updateSupergroup',
+          'supergroup': {
+            '@type': 'supergroup',
+            'id': 10,
+            'is_channel': true,
+            'status': {'@type': value},
+          },
+        });
+        await tester.pumpAndSettle();
+      }
+
+      await status('chatMemberStatusMember');
+      await search(tester, 'Row 40');
+      expect(engine.requests.skip(before), isEmpty);
+      final next = tester.widget<TextButton>(key('earlier-next')).onPressed!;
+      await tester.tap(key('earlier-next'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<ListTile>(key('earlier-40')).onTap, isNull);
+      expect(key('show-context-40'), findsOneWidget);
+      expect(client.visibleMessage(10, 40), isNull);
+      await status('chatMemberStatusLeft');
+      next();
+      await tester.pumpAndSettle();
+      expect(key('earlier-40'), findsNothing);
+      expect(key('history-query'), findsNothing);
+      final request = engine.requests.skip(before).single;
+      expect(request['@type'], 'getChatHistory');
+      expect(request['from_message_id'], 51);
+      expect(request['limit'], 50);
+      expect(request.containsKey('query'), isFalse);
+    });
+
+    testWidgets('ordinary builds keep the search entry hidden', (tester) async {
+      await open(tester, canary: false);
+      await tester.tap(key('chat-menu'));
+      await tester.pumpAndSettle();
+      expect(key('search-history'), findsNothing);
+    });
+  });
 
   group('M30 surrounding history', () {
     late _Engine engine;

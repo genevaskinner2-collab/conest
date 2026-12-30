@@ -616,6 +616,236 @@ class LeftBlobs {
   }
 }
 
+/// An interrupted upload has no announcement. Keep only a prefix length and
+/// at most two local route commitments. The sealed names are regenerated
+/// from the original spool and checked against the live relay after restart.
+/// No paths, read secrets, or per-block lists enter the progress record.
+final class RelayUploadProgress {
+  RelayUploadProgress._(this._file, this._scope, this._mac, this._next);
+
+  final AttachmentDescriptor _file;
+  final String _scope;
+  final crypto.Hmac _mac;
+  int _next;
+  int _saved = 0;
+  final _stamps = <({String tag, int expiry})>[];
+  final _routes = <String, ({String? path, String pin, int expiry})>{};
+  final _noDeadline = <String>{};
+  final _reused = <String, int>{};
+  final _probes = _RelayProbes();
+
+  static RelayUploadProgress? open({
+    required AttachmentDescriptor file,
+    required String messageId,
+    required String recipientBinding,
+    required String signingKey,
+    required String secret,
+    required Map<String, dynamic>? saved,
+  }) {
+    if (file.protocolVersion != 2 ||
+        file.chunkHashes.isNotEmpty ||
+        file.id.isEmpty ||
+        messageId.isEmpty ||
+        recipientBinding.isEmpty ||
+        signingKey.isEmpty ||
+        !isReadSecret(secret)) {
+      return null;
+    }
+    final initial = ProviderCoordinator.uploadPrefix(
+      bytes: file.sizeBytes,
+      block: file.chunkSize,
+      count: file.chunkCount,
+      index: 0,
+      saved: 0,
+    );
+    if (initial == null || initial.next == 0) return null;
+    final result = RelayUploadProgress._(
+      file,
+      jsonEncode([
+        'conest-relay-upload-prefix-v1',
+        file.id,
+        messageId,
+        recipientBinding,
+        signingKey,
+        file.fileHashBase64,
+        file.noncePrefixBase64,
+        file.sizeBytes,
+        file.chunkSize,
+        file.chunkCount,
+      ]),
+      crypto.Hmac(crypto.sha256, utf8.encode(secret)),
+      initial.next,
+    );
+    final through = saved?['through'];
+    final stamps = saved?['routes'];
+    if (saved?.length != 2 ||
+        through is! int ||
+        through <= 0 ||
+        stamps is! List ||
+        stamps.isEmpty ||
+        stamps.length > BlobAnnouncement.maxRelays ||
+        result._plan(0, through) == null) {
+      return result;
+    }
+    for (final item in stamps) {
+      if (item is! List || item.length != 2) continue;
+      final expiry = item.first;
+      final tag = item.last;
+      if (expiry is int &&
+          expiry > 0 &&
+          expiry <= 9007199254740991 &&
+          tag is String &&
+          tag.length == 44) {
+        result._stamps.add((expiry: expiry, tag: tag));
+      }
+    }
+    result._saved = through;
+    return result;
+  }
+
+  ({int next, int batch})? _plan(int index, int saved) =>
+      ProviderCoordinator.uploadPrefix(
+        bytes: _file.sizeBytes,
+        block: _file.chunkSize,
+        count: _file.chunkCount,
+        index: index,
+        saved: saved,
+      );
+
+  String _tag(PeerEndpoint relay, String pin, int count, int expiry) {
+    final fields = jsonEncode([
+      _scope,
+      relay.routeKey,
+      relay.path,
+      pin,
+      count,
+      expiry,
+    ]);
+    return base64Url.encode(_mac.convert(utf8.encode(fields)).bytes);
+  }
+
+  /// Called only for registered routes. A tag ranks a candidate, while
+  /// only an authenticated response can save a PUT.
+  bool canProbe(PeerEndpoint relay, String pin, int nowMs) {
+    if (pin.isEmpty) return false;
+    for (final stamp in _stamps) {
+      if (stamp.expiry > nowMs &&
+          stamp.tag == _tag(relay, pin, _saved, stamp.expiry)) {
+        _routes[relay.routeKey] = (
+          path: relay.path,
+          pin: pin,
+          expiry: stamp.expiry,
+        );
+        _next = _plan(0, _saved)!.next;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  int get nextCheckpoint => _next;
+  bool get hasStamps => _stamps.isNotEmpty;
+
+  /// An old relay might not return the expiry of a deduplicated PUT.
+  /// Never infer a deadline from another accepted block on that route.
+  void withoutExpiry(String route) => _noDeadline.add(route);
+
+  // Availability alone never adds a name to a partial attempt's cleanup
+  // list. Keep the count for the next checkpoint, even on a second crash.
+  void noteReused(String route) => _reused[route] = (_reused[route] ?? 0) + 1;
+
+  void announced(LeftBlobs left, BlobAnnouncement offer) {
+    for (final route in offer.relays) {
+      if (_reused.containsKey(route)) {
+        left.uploads[route] = offer.blobHashes.toSet();
+      }
+    }
+  }
+
+  Map<String, dynamic>? checkpoint(
+    int count,
+    Iterable<PeerEndpoint> active,
+    LeftBlobs accepted,
+    int nowMs,
+  ) {
+    if (count != _next || _next == 0) return null;
+    _next = _plan(count, 0)!.next;
+    final stamps = <List<Object>>[];
+    for (final relay in active) {
+      final route = relay.routeKey;
+      final source = accepted.relays[route];
+      final expiry = accepted.expiryOf(route);
+      if (source == null ||
+          source.key.isEmpty ||
+          source.endpoint.path != relay.path ||
+          expiry == null ||
+          expiry <= nowMs ||
+          expiry > 9007199254740991 ||
+          _noDeadline.contains(route) ||
+          (accepted.uploads[route]?.length ?? 0) + (_reused[route] ?? 0) <
+              count) {
+        continue;
+      }
+      stamps.add([expiry, _tag(relay, source.key, count, expiry)]);
+    }
+    return stamps.isEmpty || stamps.length > BlobAnnouncement.maxRelays
+        ? null
+        : {'through': count, 'routes': stamps};
+  }
+
+  int batch(int index, Iterable<PeerEndpoint> working, int nowMs) {
+    if (index >= _saved || _routes.isEmpty) return 0;
+    for (final relay in working) {
+      final route = relay.routeKey;
+      final known = _routes[route];
+      if (known != null &&
+          known.path == relay.path &&
+          known.expiry > nowMs &&
+          !_probes.unsupported(route)) {
+        return _plan(index, _saved)?.batch ?? 0;
+      }
+    }
+    return 0;
+  }
+
+  Future<int?> confirmed({
+    required PeerEndpoint relay,
+    required String pin,
+    required int index,
+    required String hash,
+    required int start,
+    required List<String> names,
+    required bool Function() permitted,
+    required int Function() nowMs,
+    required Future<Set<String>> Function(List<String>) lookup,
+  }) async {
+    final known = _routes[relay.routeKey];
+    if (known == null ||
+        known.path != relay.path ||
+        known.pin != pin ||
+        start < 0 ||
+        index < start ||
+        index - start >= names.length ||
+        names.length > 8 ||
+        names.length > _saved - start ||
+        names[index - start] != hash) {
+      return null;
+    }
+    return _probes.confirmed(
+      key: relay.routeKey,
+      expiry: known.expiry,
+      index: index,
+      hash: hash,
+      matches: true,
+      offset: start,
+      names: names,
+      permitted: permitted,
+      nowMs: nowMs,
+      lookup: lookup,
+    );
+  }
+}
+
 /// A restart may find blocks already stored under this sender's original
 /// read secret. Cache only the current bounded query at each pinned server.
 /// A confirmation cannot extend an earlier expiry or grant delete rights.
@@ -634,8 +864,7 @@ final class RelayUploadResume {
 
   final LeftBlobs previous;
   final _verifiedPaths = <String>{};
-  final _queries = <String, (int, Future<Set<String>>)>{};
-  final _unsupported = <String>{};
+  final _probes = _RelayProbes();
 
   int? _boundExpiry(PeerEndpoint relay, String pin) {
     final key = relay.routeKey;
@@ -645,7 +874,7 @@ final class RelayUploadResume {
         binding.key != pin ||
         binding.endpoint.path != relay.path ||
         (relay.path != null && !_verifiedPaths.contains(key)) ||
-        _unsupported.contains(key) ||
+        _probes.unsupported(key) ||
         previous.announcement?.relays.contains(key) != true) {
       return null;
     }
@@ -680,9 +909,44 @@ final class RelayUploadResume {
         index >= 0 &&
         index < names.length &&
         names[index] == hash;
+    return _probes.confirmed(
+      key: key,
+      expiry: expiry,
+      index: index,
+      hash: hash,
+      matches: matches,
+      offset: 0,
+      names: names,
+      permitted: permitted,
+      nowMs: nowMs,
+      lookup: lookup,
+    );
+  }
+}
+
+/// Only one outstanding availability window per pinned destination.
+final class _RelayProbes {
+  final _queries = <String, (int, Future<Set<String>>)>{};
+  final _unsupported = <String>{};
+
+  bool unsupported(String route) => _unsupported.contains(route);
+
+  Future<int?> confirmed({
+    required String key,
+    required int expiry,
+    required int index,
+    required String hash,
+    required bool matches,
+    required int offset,
+    required List<String> names,
+    required bool Function() permitted,
+    required int Function() nowMs,
+    required Future<Set<String>> Function(List<String>) lookup,
+  }) async {
+    if (unsupported(key)) return null;
     (RelayResume, int, int) plan(bool? held) => ProviderCoordinator.resume(
       count: names.length,
-      index: index,
+      index: index - offset,
       remainingMs: expiry - nowMs(),
       authorized: permitted(),
       sameObject: matches,
@@ -692,9 +956,9 @@ final class RelayUploadResume {
     if (action == RelayResume.stop) throw StateError('Relay copy retired.');
     if (action != RelayResume.query) return null;
     var pending = _queries[key];
-    if (pending == null || pending.$1 != start) {
+    if (pending == null || pending.$1 != start + offset) {
       pending = (
-        start,
+        start + offset,
         Future<Set<String>>.sync(() => lookup(names.sublist(start, end))),
       );
       _queries[key] = pending;

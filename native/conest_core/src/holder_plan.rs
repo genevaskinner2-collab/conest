@@ -15,9 +15,10 @@ pub struct Candidate {
     /// Current holder choices on this device.
     pub enabled: u8,
     pub relay: u8,
-    /// Pacing remains with the owning adapter. Busy accounts lose priority,
-    /// not their ordinary chance to send when no better path is available.
+    /// A near-limit account or cooling path loses priority while keeping
+    /// its ordinary chance to send when no better path is available.
     pub busy: u8,
+    /// An eligible non-carrier adapter or legacy endpoint is present.
     pub other_route: bool,
     pub failing: bool,
     /// Rank supplied by the existing gateway election, including its
@@ -53,7 +54,10 @@ pub fn plan(candidates: &[Candidate]) -> Option<Plan> {
         }
         let admitted = row.reachable & row.policy & row.enabled;
         result.carriers[index] = admitted;
-        if row.failing || (admitted == 0 && !row.other_route) {
+        // A fresh observation describes this sibling's path to the
+        // destination. It cannot make our own busy carrier available.
+        // Keep the admitted bits so the ordinary fallback can still use it.
+        if row.failing || (admitted & !row.busy == 0 && !row.other_route) {
             continue;
         }
         let rank = if admitted & row.relay & !row.busy != 0 {
@@ -131,6 +135,35 @@ mod tests {
             ..fresh
         };
         assert_eq!(plan(&[chosen, blocked]).unwrap().first, None);
+    }
+
+    #[test]
+    fn busy_carriers_cannot_regain_priority_from_a_fresh_report() {
+        let direct = Candidate {
+            other_route: true,
+            gateway_rank: 5,
+            heard_ago_seconds: Some(0),
+            ..Candidate::default()
+        };
+        for enabled in 0..=CARRIERS {
+            for busy in 0..=CARRIERS {
+                for other_route in [false, true] {
+                    let candidate = Candidate {
+                        enabled,
+                        busy,
+                        relay: enabled,
+                        other_route,
+                        heard_ago_seconds: Some(0),
+                        ..relay()
+                    };
+                    let available = other_route || enabled & !busy != 0;
+                    let result = plan(&[candidate, direct]).unwrap();
+                    assert_eq!(result.first, Some(usize::from(!available)));
+                    assert_eq!(result.carriers[0], enabled);
+                    assert_eq!(plan(&[candidate]).unwrap().first, available.then_some(0));
+                }
+            }
+        }
     }
 
     #[test]

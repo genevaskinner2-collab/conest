@@ -154,6 +154,150 @@ void registerM45LocalSessionCases() {
   const secondBridge = '192.0.2.2:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413';
 
   group('M45 local carrier restoration', () {
+    Future<void> contacts(MessengerController receiver, bool enabled) {
+      final prefs = receiver.identity!.connectivity;
+      return receiver.updateGlobalConnectivity(
+        prefs.copyWith(
+          ownDeviceSync: prefs.ownDeviceSync.withCategory(
+            SyncCategory.contacts,
+            enabled ? SyncAmount.all : SyncAmount.off,
+          ),
+        ),
+      );
+    }
+
+    for (final change in ['fresh', 'consent', 'elapsed']) {
+      test(
+        'a parked reach report retains its receipt across $change',
+        () async {
+          final f = _ForwardFixture();
+          await f.start(sibling: true);
+          f.unblock();
+          final receiver = f.holder;
+          final sender = f.client;
+          final local = receiver.identity!;
+          final peer = sender.identity!;
+          final id = peer.deviceId;
+          f.network.blockedPairs
+            ..add((local.irohEndpointId!, peer.irohEndpointId!))
+            ..add((peer.irohEndpointId!, local.irohEndpointId!));
+          f.relay.shouldFailStore = (_, _, _, _, _) => true;
+          f.now = f.now.add(const Duration(days: 8));
+          expect(receiver.unconfirmedOwnDevices.single.deviceId, id);
+          final crypto = CryptoService(identityProvider: () => peer);
+          final envelope = await crypto.encryptPayloadEnvelope(
+            kind: 'account_sync',
+            messageId: 'parked-mixed',
+            conversationId: crypto.conversationIdFor(local.deviceId),
+            senderAccountId: peer.accountId,
+            senderDeviceId: id,
+            recipientDeviceId: local.deviceId,
+            contact: sender.ownDevices.single,
+            plaintext: jsonEncode({
+              'events': [
+                {
+                  'type': 'sent',
+                  'chat': 'saved',
+                  'id': 'parked-saved',
+                  'payload': 'saved while away',
+                },
+                {
+                  'type': 'reach',
+                  'heard': {'parked-route': 1},
+                },
+              ],
+            }),
+            createdAt: f.now,
+          );
+          await receiver.processEnvelopesForTesting([
+            envelope,
+          ], failOnProcessingError: true);
+          bool imported() => receiver
+              .messagesFor(local.deviceId)
+              .any((message) => message.id == 'parked-saved');
+          expect(imported(), isFalse);
+          expect(receiver.ownReachForTesting(id)?['parked-route'], isNull);
+          if (change == 'consent') {
+            await contacts(receiver, false);
+            await contacts(receiver, true);
+          } else if (change == 'elapsed') {
+            f.now = f.now.add(const Duration(minutes: 15, microseconds: 1));
+          }
+          await receiver.confirmOwnDevice(id);
+          expect(receiver.unconfirmedOwnDevices, isEmpty);
+          expect(imported(), isTrue);
+          expect(
+            receiver.ownReachForTesting(id)?['parked-route'],
+            change == 'fresh' ? 1 : null,
+          );
+        },
+      );
+    }
+
+    for (final change in ['contacts off', 'off and on', 'role removed']) {
+      test('a reach report expires on $change', () async {
+        final f = _ForwardFixture();
+        await f.start(sibling: true);
+        f.unblock();
+        final receiver = f.holder;
+        final sender = f.client;
+        final peer = sender.identity!.deviceId;
+
+        // A separate event identifies dispatch of the whole encrypted
+        // bundle, even when the reach report itself must be discarded.
+        Future<void> report(int age) async {
+          final done = Completer<void>();
+          receiver.afterOwnSyncDispatchForTesting = (type) {
+            if (type != 'seen') return;
+            receiver.afterOwnSyncDispatchForTesting = null;
+            done.complete();
+          };
+          await sender.sendAccountSyncBatchForTesting(
+            receiver.identity!.deviceId,
+            [
+              {'type': 'seen', 'ids': <String>[]},
+              {
+                'type': 'reach',
+                'heard': {'route': age},
+              },
+            ],
+          );
+          await _waitForIroh(() {
+            unawaited(receiver.pollNow());
+            return done.isCompleted;
+          });
+        }
+
+        await report(2);
+        expect(receiver.ownReachForTesting(peer)?['route'], 2);
+        if (change == 'role removed') {
+          receiver.clearOwnDeviceRoleForTesting(peer);
+          expect(receiver.ownDevices, isEmpty);
+          expect(receiver.ownReachForTesting(peer), isNull);
+          return;
+        }
+        var switched = false;
+        if (change == 'contacts off') {
+          await contacts(receiver, false);
+          expect(receiver.ownReachForTesting(peer), isNull);
+        } else {
+          receiver.afterOwnSyncDecryptionForTesting = (type) async {
+            if (type != 'seen') return;
+            receiver.afterOwnSyncDecryptionForTesting = null;
+            await contacts(receiver, false);
+            await contacts(receiver, true);
+            switched = true;
+          };
+        }
+        await report(3);
+        expect(switched, change == 'off and on');
+        expect(receiver.ownReachForTesting(peer)?['route'], isNull);
+        if (change == 'contacts off') await contacts(receiver, true);
+        await report(4);
+        expect(receiver.ownReachForTesting(peer)?['route'], 4);
+      });
+    }
+
     test(
       'a reload interrupts a withdrawal queued behind old consent',
       () async {

@@ -637,7 +637,394 @@ class _IndependentRelays extends _FakeRelayClient {
   }
 }
 
+class _InterruptedRelay extends _FakeRelayClient {
+  _InterruptedRelay()
+    : super(
+        shouldBlackholeStore: (_, _, _, _, envelope) =>
+            envelope.kind == 'attachment_offer' ||
+            envelope.kind == 'attachment_blobs',
+      );
+
+  final probes = <List<String>>[];
+  Future<void>? waitForProbe;
+  final probing = Completer<void>();
+
+  @override
+  Future<Set<String>> hasBlobs({
+    required String host,
+    required int port,
+    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
+    required List<String> hashes,
+    required String secret,
+    Duration timeout = const Duration(seconds: 6),
+    String? expectedIdentityPublicKeyBase64,
+    bool Function()? stillAllowed,
+  }) async {
+    expect(expectedIdentityPublicKeyBase64, isNotEmpty);
+    final actual = await super.hasBlobs(
+      host: host,
+      port: port,
+      protocol: protocol,
+      hashes: hashes,
+      secret: secret,
+      expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+      stillAllowed: stillAllowed,
+    );
+    probes.add(hashes);
+    if (probes.length == 2 && waitForProbe != null) {
+      if (!probing.isCompleted) probing.complete();
+      await waitForProbe;
+    }
+    return actual;
+  }
+}
+
 void registerProviderControllerCases() {
+  const block = 128 * 1024;
+
+  Future<
+    ({
+      String id,
+      _InterruptedRelay relay,
+      VaultStore vault,
+      Directory root,
+      MessengerController sender,
+      Future<MessengerController> Function() reopen,
+      void Function() stop,
+    })
+  >
+  pendingSpool(
+    Uint8List bytes, {
+    DateTime Function()? nowProvider,
+    EnergyPolicy? recoveryEnergy,
+  }) async {
+    final delay = MessengerController.blobLeaveDelay;
+    MessengerController.blobLeaveDelay = const Duration(minutes: 2);
+    addTearDown(() => MessengerController.blobLeaveDelay = delay);
+    final relay = _InterruptedRelay()
+      ..blobExpiryMs = DateTime.now()
+          .add(const Duration(hours: 1))
+          .millisecondsSinceEpoch;
+    final vault = await _retainedTrialVault('conest-relay-upload-', false);
+    final root = _tempDirRemovedAfterTest('conest-relay-spool-');
+    Future<MessengerController> open(bool initial) => _createController(
+      relayClient: relay,
+      displayName: 'Sender',
+      vaultStore: vault,
+      attachmentRootProvider: () async => root,
+      createIdentity: initial,
+      nowProvider: nowProvider,
+      lanAddresses: const [],
+      energyPolicy: !initial && recoveryEnergy != null
+          ? recoveryEnergy
+          : EnergyPolicy.fixed(EnergyMode.unconstrained),
+    );
+    final sender = await open(true);
+    var stopped = false;
+    addTearDown(() {
+      if (!stopped) sender.dispose();
+    });
+    final receiver = await _createController(
+      relayClient: relay,
+      displayName: 'Receiver',
+      lanAddresses: const [],
+    );
+    addTearDown(receiver.dispose);
+    await _pairControllers(sender, receiver);
+    await sender.registerWithRelay(sender.identity!.configuredRelays.first);
+    await _waitForIroh(() {
+      unawaited(sender.pollNow());
+      unawaited(receiver.pollNow());
+      return sender.contacts.single.featureCapabilities.contains(
+        ApplicationCapability.relayBlobAttachmentsV1,
+      );
+    });
+    await sender.sendAttachment(
+      contact: sender.contacts.single,
+      bytes: bytes,
+      fileName: 'resume.bin',
+    );
+    final id = sender
+        .messagesFor(receiver.identity!.deviceId)
+        .singleWhere((message) => message.hasAttachment)
+        .attachment!
+        .id;
+    await sender.flushPendingChanges();
+    return (
+      id: id,
+      relay: relay,
+      vault: vault,
+      root: root,
+      sender: sender,
+      reopen: () => open(false),
+      stop: () {
+        sender.dispose();
+        stopped = true;
+      },
+    );
+  }
+
+  test(
+    'M53 relay upload resumes only confirmed blocks after an interrupted PUT',
+    () async {
+      final s = await pendingSpool(Uint8List(66 * block + 5));
+      final id = s.id;
+      final sender = s.sender;
+      final relay = s.relay;
+      final vault = s.vault;
+      final waiting = Completer<void>();
+      final release = Completer<void>();
+      final interrupted = Completer<void>();
+      final settle = Completer<void>();
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+        if (!settle.isCompleted) settle.complete();
+      });
+      var puts = 0;
+      relay.afterBlobPut = () async {
+        if (++puts == 64) {
+          waiting.complete();
+          await release.future;
+        } else if (puts == 65 || puts == 66) {
+          if (puts == 66) interrupted.complete();
+          await settle.future;
+        }
+      };
+      final first = sender.leaveBlobsForTesting(id);
+      await waiting.future.timeout(const Duration(seconds: 15));
+      expect(
+        (await vault.load()).transferSessions.single.relayUploadProgress,
+        isNull,
+      );
+      release.complete();
+      await interrupted.future.timeout(const Duration(seconds: 5));
+      final pending = (await vault.load()).transferSessions.single;
+      expect(pending.relayBlobOffer, isNull);
+      expect(pending.relayUploadProgress?['through'], 64);
+      expect(pending.completedChunks, isEmpty);
+      expect(pending.bytesTransferred, 0);
+      expect(sender.relayCopyAnnounced(id), isFalse);
+      final prefix = relay.blobs.keys.take(64).toList();
+      s.stop();
+      settle.complete();
+      await first;
+      expect(relay.blobDeletes, isEmpty);
+      expect(puts, 66);
+
+      // An in-flight query from a retired interface grants no later PUT.
+      final blocked = await s.reopen();
+      final resumeProbe = Completer<void>();
+      relay.waitForProbe = resumeProbe.future;
+      final attempt = blocked.leaveBlobsForTesting(id);
+      try {
+        await relay.probing.future.timeout(const Duration(seconds: 5));
+        blocked.onConnectivityChanged(interfaceLabel: 'wifi,metered');
+      } finally {
+        resumeProbe.complete();
+        await attempt;
+        blocked.dispose();
+      }
+      expect(puts, 66);
+      expect(relay.probes, hasLength(2));
+      expect(relay.blobDeletes, isEmpty);
+      relay.waitForProbe = null;
+      relay.probes.clear();
+      // The local checkpoint is only a hint. A missing piece takes the
+      // ordinary PUT path even with a matching private record.
+      relay.blobs.remove(prefix[7]);
+      relay.blobSecrets.remove(prefix[7]);
+      final reopened = await s.reopen();
+      _disposeAfterTrialSaves(reopened);
+      expect(reopened.relayCopyAnnounced(id), isFalse);
+      puts = 0;
+      relay.afterBlobPut = () async {
+        puts++;
+      };
+      await reopened.leaveBlobsForTesting(id);
+      expect(reopened.relayCopyAnnounced(id), isTrue);
+      expect(relay.probes.expand((names) => names), orderedEquals(prefix));
+      expect(relay.probes, hasLength(8));
+      expect(
+        puts,
+        4,
+        reason: 'one missing, two uncertain and one remaining block',
+      );
+      expect(relay.blobs, hasLength(67));
+      expect(relay.blobDeletes, isEmpty);
+      final complete = (await vault.load()).transferSessions.single;
+      expect(complete.relayUploadProgress, isNull);
+      expect(complete.relayBlobOffer, isNotNull);
+      expect(complete.completedChunks, isEmpty);
+      expect(complete.bytesTransferred, 0);
+      // Only after the complete announcement can terminal cleanup include
+      // the reused names together with the four new PUTs.
+      await reopened.cancelTransfer(id);
+      await _waitForIroh(() => relay.blobDeletes.length == 67);
+      expect(relay.blobDeleteBatches, [64, 3]);
+      expect(relay.blobs, isEmpty);
+    },
+  );
+
+  for (final event in [
+    'explicit retry',
+    'registration refresh',
+    'half-finished pair',
+    'network change',
+    'permission change',
+    'saver transition',
+    'legacy undated offer',
+    'signed expiry',
+    'elapsed minute',
+    'clock correction',
+    'damaged reply',
+    'restart',
+  ]) {
+    test('M53 relay spool GET after $event', () async {
+      var elapsed = Duration.zero;
+      const plugged = PowerState(charging: true, hasBattery: true);
+      final power = _MutablePower(plugged);
+      final energy = EnergyPolicy(source: power, isPhone: false);
+      if (event == 'saver transition') await energy.refresh(force: true);
+      final bytes = Uint8List(10 * block + 5);
+      for (var i = 0; i <= 10; i++) {
+        bytes[i * block] = 100 + i;
+      }
+      final s = await pendingSpool(
+        bytes,
+        nowProvider: () => DateTime.now().add(elapsed),
+        recoveryEnergy: event == 'saver transition' ? energy : null,
+      );
+      final id = s.id;
+      final relay = s.relay;
+      final vault = s.vault;
+      if (event == 'legacy undated offer') relay.blobExpiryMs = null;
+      await s.sender.leaveBlobsForTesting(id);
+      expect(s.sender.relayCopyAnnounced(id), isTrue);
+      await s.sender.flushPendingChanges();
+      final saved = (await vault.load()).transferSessions.single;
+      final spool = File(p.join(s.root.path, saved.relativePath));
+      s.stop();
+      await spool.delete();
+      var sender = await s.reopen();
+      addTearDown(() async {
+        try {
+          await sender.flushPendingChanges();
+        } finally {
+          sender.dispose();
+        }
+      });
+      expect(sender.transferSnapshotFor(id)?.phase, TransferPhase.failed);
+      if (event == 'signed expiry') {
+        elapsed = const Duration(minutes: 59, seconds: 30);
+      }
+      Uint8List? first;
+      relay.tamperBlobs = (answer) {
+        first ??= answer;
+        if (event == 'damaged reply') {
+          if (relay.blobGets == 10) answer[0] ^= 1;
+        } else if (relay.blobGets == (event == 'half-finished pair' ? 4 : 9)) {
+          relay.holdBlobGets = true;
+        }
+        return answer;
+      };
+      sender.retryAttachment(id);
+      await _waitForIroh(
+        () =>
+            relay.blobGets >= (event == 'half-finished pair' ? 5 : 10) &&
+            sender.relayRecoveryVerifiedBytes(id) == null,
+        reason: 'interrupted spool recovery did not stop',
+      );
+      expect(await spool.exists(), isFalse);
+      expect(await spool.parent.list().toList(), isEmpty);
+      expect(sender.attachmentAvailableLocally(id), isFalse);
+      await sender.flushPendingChanges();
+      final pending = (await vault.load()).transferSessions.single;
+      expect(pending.completedChunks, isEmpty);
+      expect(pending.bytesTransferred, 0);
+      var before = relay.blobGets;
+      first![0] ^= 1; // The transport can reuse its original response buffer.
+      relay.holdBlobGets = false;
+      relay.tamperBlobs = null;
+      switch (event) {
+        case 'registration refresh':
+          await sender.registerWithRelay(
+            sender.identity!.configuredRelays.first,
+          );
+        case 'network change':
+          sender.onConnectivityChanged(interfaceLabel: 'none');
+          sender.onConnectivityChanged(interfaceLabel: 'wifi');
+        case 'permission change':
+          final prefs = sender.identity!.connectivity;
+          await sender.updateGlobalConnectivity(
+            prefs.copyWith(onlineEnabled: false),
+          );
+          await sender.updateGlobalConnectivity(prefs);
+        case 'elapsed minute':
+          // A second interruption within the window cannot extend its lease.
+          elapsed = const Duration(seconds: 40);
+          relay.holdBlobGets = true;
+          sender.retryAttachment(id);
+          await _waitForIroh(
+            () =>
+                relay.blobGets > before &&
+                sender.relayRecoveryVerifiedBytes(id) == null,
+          );
+          expect(relay.blobGets - before, 1);
+          before = relay.blobGets;
+          relay.holdBlobGets = false;
+          elapsed = const Duration(seconds: 61);
+        case 'signed expiry':
+          elapsed = const Duration(hours: 1, seconds: 1);
+          sender.retryAttachment(id);
+          await _waitForIroh(
+            () => sender.relayRecoveryVerifiedBytes(id) == null,
+          );
+          expect(relay.blobGets, before);
+          expect(await spool.parent.list().toList(), isEmpty);
+          expect(sender.attachmentAvailableLocally(id), isFalse);
+          return;
+        case 'clock correction':
+          elapsed = const Duration(seconds: -61);
+        case 'saver transition':
+          power.state = const PowerState(
+            charging: true,
+            hasBattery: true,
+            batterySaver: true,
+          );
+          await energy.refresh(force: true);
+          power.state = plugged;
+          await energy.refresh(force: true);
+        case 'restart':
+          sender.dispose();
+          sender = await s.reopen();
+      }
+      final gate = Completer<void>();
+      relay.blobReadGate = gate.future;
+      final retained = switch (event) {
+        'explicit retry' || 'registration refresh' => 8,
+        'half-finished pair' => 3,
+        _ => 0,
+      };
+      try {
+        expect(relay.blobGets, before);
+        sender.retryAttachment(id);
+        await _waitForIroh(() => relay.blobGets > before);
+        expect(
+          relay.blobGets - before,
+          1,
+          reason: 'a fresh relay proof is required',
+        );
+        expect(sender.relayRecoveryVerifiedBytes(id), retained * block);
+      } finally {
+        gate.complete();
+      }
+      await _waitForIroh(() => sender.attachmentAvailableLocally(id));
+      expect(relay.blobGets - before, 11 - retained);
+      expect(relay.blobDeletes, isEmpty);
+      expect(await spool.readAsBytes(), bytes);
+    });
+  }
+
   group('M53 XMPP retained copy', () {
     testWidgets('Transfers asks before disclosure and retires a stale choice', (
       tester,

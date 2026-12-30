@@ -1778,6 +1778,18 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      // Check dispatch independently of reach markers, which require
+      // both a current link and consent to sync contacts.
+      Completer<void> syncDispatch(MessengerController receiver, String first) {
+        final done = Completer<void>();
+        receiver.afterOwnSyncDispatchForTesting = (type) {
+          if (type != first) return;
+          receiver.afterOwnSyncDispatchForTesting = null;
+          done.complete();
+        };
+        return done;
+      }
+
       for (final (label, prefs) in [
         (
           'independent',
@@ -1902,7 +1914,9 @@ void registerMessengerControllerShard10() {
               'createdAt': now.toIso8601String(),
               'payload': 'saved alias',
             });
+            final dispatched = syncDispatch(again, 'seen');
             await phone.sendAccountSyncBatchForTesting(aliceId, [
+              {'type': 'seen', 'ids': <String>[]},
               {
                 'type': 'sent',
                 'chat': bobId,
@@ -1952,9 +1966,12 @@ void registerMessengerControllerShard10() {
             await _waitForIroh(() {
               unawaited(again.pollNow());
               unawaited(phone.pollNow());
-              return again.ownReachForTesting(phoneId)?['category-sentinel'] ==
-                  123;
+              return dispatched.isCompleted;
             }, reason: 'authenticated sibling mixed bundle was not processed');
+            expect(
+              again.ownReachForTesting(phoneId)?['category-sentinel'],
+              prefs.allows(SyncCategory.contacts) ? 123 : null,
+            );
             for (var i = 0; i < 10; i++) {
               await again.pollNow();
               await Future<void>.delayed(const Duration(milliseconds: 30));
@@ -2540,6 +2557,7 @@ void registerMessengerControllerShard10() {
           final outgoing = alice
               .messagesFor(bobId)
               .lastWhere((m) => m.body == 'direct outbound');
+          final dispatched = syncDispatch(alice, 'read');
           await phone.sendAccountSyncBatchForTesting(aliceId, [
             {'type': 'read', 'chat': bobId, 'id': incoming.id},
             {
@@ -2555,11 +2573,12 @@ void registerMessengerControllerShard10() {
           ]);
           await _waitForIroh(() {
             unawaited(alice.pollNow());
-            return alice.ownReachForTesting(
-                  phone.identity!.deviceId,
-                )?['control-sentinel'] ==
-                123;
+            return dispatched.isCompleted;
           }, reason: 'control bundle was not processed');
+          expect(
+            alice.ownReachForTesting(phone.identity!.deviceId)?['control-sentinel'],
+            isNull,
+          );
           expect(alice.unreadCountFor(bobId), 0);
           expect(
             alice
@@ -2864,18 +2883,6 @@ void registerMessengerControllerShard10() {
         });
       }
 
-      // A stale link must not write even the reach marker in the same
-      // bundle. Observe completion independently, then check its effects.
-      Completer<void> syncDispatch(MessengerController receiver, String first) {
-        final done = Completer<void>();
-        receiver.afterOwnSyncDispatchForTesting = (type) {
-          if (type != first) return;
-          receiver.afterOwnSyncDispatchForTesting = null;
-          done.complete();
-        };
-        return done;
-      }
-
       for (final change in ['same profile', 'revoke then restore']) {
         test('history dispatch after decrypt and $change', () async {
           final vault = _MemoryVaultStore();
@@ -3126,6 +3133,7 @@ void registerMessengerControllerShard10() {
             createdAt: DateTime.now().toUtc(),
           );
           armed = true;
+          final dispatched = syncDispatch(alice, saved ? 'sent' : 'rx');
           await phone.sendAccountSyncBatchForTesting(aliceId, [
             {
               'type': saved ? 'sent' : 'rx',
@@ -3148,11 +3156,12 @@ void registerMessengerControllerShard10() {
           ]);
           await _waitForIroh(() {
             unawaited(alice.pollNow());
-            return alice.ownReachForTesting(
-                  phone.identity!.deviceId,
-                )?['wait-sentinel'] ==
-                123;
+            return dispatched.isCompleted;
           }, reason: 'mixed bundle did not finish');
+          expect(
+            alice.ownReachForTesting(phone.identity!.deviceId)?['wait-sentinel'],
+            routeLoss || manual ? 123 : null,
+          );
           expect(
             alice.messagesFor(chat).any((m) => m.id == 'before-wait'),
             isTrue,
@@ -3269,6 +3278,7 @@ void registerMessengerControllerShard10() {
           await existing.parent.create(recursive: true);
           if (seed) await existing.writeAsBytes([1, 2, 3, 4, 5]);
           armed = true;
+          final dispatched = syncDispatch(alice, 'rx');
           await phone.sendAccountSyncBatchForTesting(aliceId, [
             {
               'type': 'rx',
@@ -3291,11 +3301,12 @@ void registerMessengerControllerShard10() {
           ]);
           await _waitForIroh(() {
             unawaited(alice.pollNow());
-            return alice.ownReachForTesting(
-                  phone.identity!.deviceId,
-                )?['wait-sentinel'] ==
-                123;
+            return dispatched.isCompleted;
           }, reason: 'mixed bundle did not finish');
+          expect(
+            alice.ownReachForTesting(phone.identity!.deviceId)?['wait-sentinel'],
+            optOut ? null : 123,
+          );
           expect(
             alice.messagesFor(bobId).any((m) => m.id == 'before-wait'),
             isTrue,
@@ -11074,6 +11085,9 @@ void registerMessengerControllerShard10() {
           }
           await dispatch;
           if (change == 'arrival clock') {
+            // The poll retires immediately. Closing the old group history
+            // can still be in progress before reset enters the platform.
+            await bridge.started!.future.timeout(const Duration(seconds: 1));
             expect(bridge.started!.isCompleted, isTrue);
           }
           final admitted = change == 'same owner';

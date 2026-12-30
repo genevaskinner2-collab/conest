@@ -506,11 +506,11 @@ pub fn dialogs(keys: &[i64], targets: Option<&[u8]>, indices: &mut [u32]) -> Opt
     Some(DialogOrder { count, ties })
 }
 
-/// A retry must reuse the failed TDLib message exactly. Each nine-word row
-/// carries chat, message, sender, date, edit, reply, file, size and flags.
-/// The last three words are the explicit reply chat, required Stars and
-/// retry conditions. Text, file names and paths never enter this policy.
-pub fn retry(input: &[i64; 21]) -> bool {
+/// Identify the exact failed outgoing TDLib message before a retry or
+/// removal. Each row carries chat, message, sender, date, edit, reply,
+/// file, size and flags. The final word is the explicit reply chat.
+/// Text, file names and paths never enter this policy.
+pub fn failed_row(input: &[i64; 19]) -> bool {
     let &[chat, id, sender, date, edit, reply, file, size, flags, ..] = input;
     let fresh_size = input[16];
     let reply_chat = input[18];
@@ -535,10 +535,13 @@ pub fn retry(input: &[i64; 21]) -> bool {
         && fresh_size >= 0
         && (file != 0 || fresh_size == 0)
         && (size == 0 || size == fresh_size)
-        && input[19] == 0
-        // Only can_retry is set. Changing sender, replacing a quote,
-        // dropping a reply and waiting all require a different decision.
-        && input[20] == 1
+}
+
+/// Retrying also requires zero Stars and only can_retry set. Changing
+/// the sender, replacing a quote, dropping a reply and waiting all require
+/// a different decision. These terms never grant permission to delete.
+pub fn retry(input: &[i64; 21]) -> bool {
+    input[19] == 0 && input[20] == 1 && input.first_chunk::<19>().is_some_and(failed_row)
 }
 
 /// Main, archive and the 64 folders supported by this client.
@@ -2867,6 +2870,32 @@ mod dialog_tests {
         rows[2][2] = 0;
         rows[4][2] = 1;
         assert_eq!(unread_context(-5, 42, &rows), None);
+    }
+
+    #[test]
+    fn failed_identity_stays_separate_from_retry_terms() {
+        let row = [9, 4, 3, 10, 0, 7, 42, 100, 3];
+        let mut identity = [0; 19];
+        identity[..9].copy_from_slice(&row);
+        identity[9..18].copy_from_slice(&row);
+        identity[18] = 9;
+        assert!(failed_row(&identity));
+        let mut terms = [0; 21];
+        terms[..19].copy_from_slice(&identity);
+        assert!(!retry(&terms));
+        terms[19] = 2;
+        terms[20] = 1;
+        assert!(!retry(&terms));
+        for i in 0..identity.len() {
+            let mut other = identity;
+            other[i] += 1;
+            assert!(!failed_row(&other));
+        }
+        for state in [0, 1, 2, 4, 5, 6, 7] {
+            identity[8] = state;
+            identity[17] = state;
+            assert!(!failed_row(&identity));
+        }
     }
 
     #[test]

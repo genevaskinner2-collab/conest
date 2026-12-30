@@ -45,6 +45,12 @@ class _Engine extends FakeTdEngine {
     Map<String, Object?> request, {
     Duration timeout = const Duration(seconds: 60),
   }) async {
+    if (request['@type'] == 'getMessage') {
+      requests.add(request);
+      return history[request['chat_id']]!.singleWhere(
+        (row) => row['id'] == request['message_id'],
+      );
+    }
     if (denyEdit && request['@type'] == 'getMessageProperties') {
       requests.add(request);
       return {'@type': 'messageProperties', 'can_be_edited': false};
@@ -68,6 +74,9 @@ class _Service extends Fake implements TelegramService {
   _Service(this.client);
   @override
   final TelegramClient client;
+  @override
+  bool ownsClient(TelegramClient value) =>
+      identical(client, value) && client.bridgeLogin != null;
   @override
   void addListener(VoidCallback listener) => client.addListener(listener);
   @override
@@ -120,7 +129,7 @@ void main() {
     nav = GlobalKey<NavigatorState>();
   });
 
-  Future<void> start(WidgetTester tester) async {
+  Future<void> start(WidgetTester tester, {bool canary = false}) async {
     final owner = _Owner(client);
     await client.start();
     await tester.pumpWidget(
@@ -140,6 +149,7 @@ void main() {
                       id,
                       client: client,
                       actor: client.selfUserId,
+                      canaryFeatures: canary,
                     ),
                     child: Text('Open $id'),
                   ),
@@ -405,6 +415,115 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  group('M30 removing failed messages', () {
+    final me = find.byKey(const ValueKey('telegram-delete-me'));
+    final all = find.byKey(const ValueKey('telegram-delete-all'));
+    final confirm = find.byKey(const ValueKey('telegram-confirm-delete'));
+    final cancel = find.byKey(const ValueKey('telegram-cancel-delete'));
+    final bubble = find.byKey(const ValueKey('telegram-message-2'));
+
+    Future<void> menu(WidgetTester tester) async {
+      await tester.longPressAt(tester.getTopLeft(bubble) + const Offset(4, 4));
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(all, findsNothing);
+    }
+
+    for (final replaced in [false, true]) {
+      testWidgets('confirm retains the draft when replaced=$replaced', (
+        tester,
+      ) async {
+        engine.history[10]!.last['sending_state'] = {
+          '@type': 'messageSendingStateFailed',
+          'can_retry': false,
+        };
+        await start(tester, canary: true);
+        await open(tester);
+        await tester.enterText(field, 'Unsent text');
+        final before = engine.requests.length;
+        await menu(tester);
+        expect(me, findsOneWidget);
+        await tester.ensureVisible(me);
+        await tester.tap(me);
+        await tester.pumpAndSettle();
+        await tester.tap(cancel);
+        await tester.pumpAndSettle();
+        expect(engine.requests.skip(before), isEmpty);
+        await menu(tester);
+        await tester.ensureVisible(me);
+        await tester.tap(me);
+        await tester.pumpAndSettle();
+        if (replaced) {
+          final retained = tester.widget<FilledButton>(confirm).onPressed!;
+          engine.emit({
+            '@type': 'updateMessageSendSucceeded',
+            'old_message_id': 2,
+            'message': FakeTdEngine.message(
+              id: 21,
+              chatId: 10,
+              sender: 1,
+              outgoing: true,
+              text: 'My message',
+            ),
+          });
+          await tester.pumpAndSettle();
+          expect(confirm, findsNothing);
+          retained();
+        } else {
+          await tester.tap(confirm);
+        }
+        await tester.pumpAndSettle();
+        expect(draft(tester), 'Unsent text');
+        final changes = engine.requests
+            .skip(before)
+            .where(
+              (r) => {
+                'getMessageProperties',
+                'getMessage',
+                'deleteMessages',
+                'resendMessages',
+              }.contains(r['@type']),
+            );
+        if (replaced) {
+          expect(changes, isEmpty);
+          expect(client.visibleMessage(10, 21)?.sendState, TgSendState.sent);
+        } else {
+          expect(changes.map((r) => r['@type']), [
+            'getMessageProperties',
+            'getMessage',
+            'deleteMessages',
+          ]);
+          expect(changes.last, {
+            '@type': 'deleteMessages',
+            'chat_id': 10,
+            'message_ids': [2],
+            'revoke': false,
+          });
+          expect(
+            client.visibleMessage(10, 2)?.sendState,
+            isNot(TgSendState.failed),
+          );
+        }
+      });
+    }
+
+    for (final mode in ['stable', 'pending', 'incoming']) {
+      testWidgets('no removal for $mode rows', (tester) async {
+        final row = engine.history[10]!.last;
+        row['sending_state'] = {
+          '@type': mode == 'pending'
+              ? 'messageSendingStatePending'
+              : 'messageSendingStateFailed',
+        };
+        if (mode == 'incoming') row['is_outgoing'] = false;
+        await start(tester, canary: mode != 'stable');
+        await open(tester);
+        await menu(tester);
+        expect(me, findsNothing);
+      });
+    }
+  });
 
   testWidgets('M30 confirms the selected deletion scope before sending', (
     tester,

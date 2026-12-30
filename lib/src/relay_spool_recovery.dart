@@ -59,10 +59,165 @@ final class _RelayRecovery {
   }
 }
 
+/// At most one private recovery per controller may keep a small encrypted
+/// prefix. This is a read cache, never a delivery, source or progress record.
+final class _RelayRecoveryPrefix {
+  _RelayRecoveryPrefix(
+    this.session,
+    this.owner,
+    this.network,
+    this.startMs,
+    this.endMs,
+    this.limit,
+  );
+
+  TransferSession session;
+  final Object owner;
+  final Object network;
+  final int startMs;
+  final int endMs;
+  final int limit;
+  final blocks = <int, ({PeerEndpoint source, String pin, Uint8List sealed})>{};
+  late final Timer timer;
+
+  bool live(int nowMs) => nowMs >= startMs && nowMs < endMs;
+}
+
 /// The vault still owns the pending transfer even if the private spool went
 /// missing. A recipient can finish from the relay while this sender is idle.
 extension _RelaySpoolRecovery on MessengerController {
+  static final _retry = Expando<_RelayRecoveryPrefix>();
+
+  PeerEndpoint? _sameSpoolRelay(
+    Iterable<PeerEndpoint>? candidates,
+    PeerEndpoint source,
+  ) {
+    if (candidates == null) return null;
+    for (final relay in candidates) {
+      if (identical(relay, source) ||
+          (relay.routeKey == source.routeKey && relay.path == source.path)) {
+        return relay;
+      }
+    }
+    return null;
+  }
+
+  void _forgetRelayPrefix(_RelayRecoveryPrefix? prefix) {
+    if (prefix == null || !identical(_retry[this], prefix)) return;
+    _retry[this] = null;
+    prefix.timer.cancel();
+    prefix.blocks.clear();
+  }
+
+  _RelayRecoveryPrefix? _takeRelayPrefix(
+    TransferSession session,
+    BlobAnnouncement announcement,
+    List<PeerEndpoint> sources,
+    Object owner,
+    Object network,
+  ) {
+    final now = _now().millisecondsSinceEpoch;
+    final prior = _retry[this];
+    if (prior != null) {
+      if (identical(prior.session, session) &&
+          identical(prior.owner, owner) &&
+          identical(prior.network, network) &&
+          prior.live(now) &&
+          prior.blocks.values.every(
+            (b) => _sameSpoolRelay(sources, b.source) != null,
+          )) {
+        return prior;
+      }
+      if (prior.session.id != session.id &&
+          _recoveringRelaySpools.containsKey(prior.session.id)) {
+        return null;
+      }
+      _forgetRelayPrefix(prior);
+    }
+    final file = session.attachment;
+    if (sources.isEmpty ||
+        file.effectiveChunkCount < 2 ||
+        session.recipientBinding == null) {
+      return null;
+    }
+    var remaining = 60000;
+    for (final relay in sources) {
+      final expiry = announcement.relayExpiryMs[relay.routeKey];
+      if (expiry == null || expiry <= now) return null;
+      remaining = min(remaining, expiry - now);
+    }
+    final plan = ProviderCoordinator.plan(
+      sealedBytes: file.chunkSize + 16,
+      remainingMs: remaining,
+      slots: min(8, file.effectiveChunkCount - 1),
+    );
+    if (plan == null) return null;
+    final prefix = _RelayRecoveryPrefix(
+      session,
+      owner,
+      network,
+      now,
+      now + plan.timeoutMs,
+      plan.pieces,
+    );
+    _retry[this] = prefix;
+    prefix.timer = Timer(
+      Duration(milliseconds: plan.timeoutMs),
+      () => _forgetRelayPrefix(prefix),
+    );
+    return prefix;
+  }
+
+  ContactRecord? _recoveryContact(TransferSession session) {
+    if (!_blobUploadAllowed || session.pausedByMe || session.pausedByPeer) {
+      return null;
+    }
+    final contact = _relayContact(session.peerDeviceIds.single);
+    final key = session.relayBlobOffer?['peerSigningKey'];
+    if (contact == null ||
+        !_transferRecipientMatches(session, contact) ||
+        key is! String ||
+        key.isEmpty ||
+        contact.signingPublicKeyBase64 != key ||
+        !_relayPolicyAllows(contact, session.attachment.sizeBytes)) {
+      return null;
+    }
+    return contact;
+  }
+
+  void _reviewRelayPrefix(String? peerId) {
+    final prefix = _retry[this];
+    if (prefix == null) return;
+    final session = prefix.session;
+    if (peerId != null && session.peerDeviceIds.single != peerId) return;
+    // A routine refresh of the same relay registration keeps the cache.
+    // A removed source, changed pin or permission revocation retires it in
+    // this turn, even when the previous settings are restored immediately.
+    final pins = session.relayBlobOffer?['pins'];
+    if (!prefix.live(_now().millisecondsSinceEpoch) ||
+        !identical(prefix.owner, _contactApprovalOwner) ||
+        !identical(prefix.network, _blockNetwork) ||
+        !identical(_transferSessionById(session.id), session) ||
+        _recoveryContact(session) == null ||
+        pins is! Map ||
+        !prefix.blocks.values.every(
+          (b) =>
+              pins[b.source.routeKey] == b.pin &&
+              _registeredSpoolPin(b.source) == b.pin &&
+              _sameSpoolRelay(identity?.configuredRelays, b.source) != null,
+        )) {
+      _forgetRelayPrefix(prefix);
+    }
+  }
+
   void _stopRelayRecovery(String id, {String? fromDeviceId}) {
+    final prefix = _retry[this];
+    if (prefix != null &&
+        prefix.session.id == id &&
+        (fromDeviceId == null ||
+            prefix.session.peerDeviceIds.single == fromDeviceId)) {
+      _forgetRelayPrefix(prefix);
+    }
     final recovery = _recoveringRelaySpools[id];
     if (recovery != null &&
         (fromDeviceId == null || recovery.peer == fromDeviceId)) {
@@ -71,6 +226,7 @@ extension _RelaySpoolRecovery on MessengerController {
   }
 
   void _stopRelayRecoveries() {
+    _forgetRelayPrefix(_retry[this]);
     for (final recovery in _recoveringRelaySpools.values) {
       recovery.stop();
     }
@@ -336,19 +492,8 @@ extension _RelaySpoolRecovery on MessengerController {
         identical(_transferSessionById(id), session) &&
         !_outboundAttachments.containsKey(id);
     ContactRecord check() {
-      final contact = _relayContact(peer);
-      if (!current() ||
-          !identical(network, _blockNetwork) ||
-          !conestActive ||
-          session.pausedByMe ||
-          session.pausedByPeer ||
-          contact == null ||
-          !_transferRecipientMatches(session, contact) ||
-          key is! String ||
-          key.isEmpty ||
-          contact.signingPublicKeyBase64 != key ||
-          !_blobUploadAllowed ||
-          !_relayPolicyAllows(contact, descriptor.sizeBytes)) {
+      final contact = _recoveryContact(session);
+      if (!current() || !identical(network, _blockNetwork) || contact == null) {
         throw StateError('Relay recovery no longer permitted.');
       }
       return contact;
@@ -357,6 +502,8 @@ extension _RelaySpoolRecovery on MessengerController {
     _recoveringRelaySpools[id] = recovery;
     notifyListeners();
     File? staged;
+    _RelayRecoveryPrefix? activePrefix;
+    var interrupted = false;
     try {
       check();
       _validateIncomingAttachmentDescriptor(descriptor);
@@ -418,10 +565,7 @@ extension _RelaySpoolRecovery on MessengerController {
             pin is String &&
             pin.isNotEmpty &&
             _registeredSpoolPin(relay) == pin &&
-            (identity?.configuredRelays.any(
-                  (r) => r.routeKey == relay.routeKey && r.path == relay.path,
-                ) ??
-                false);
+            _sameSpoolRelay(identity?.configuredRelays, relay) != null;
       }
 
       final used = <PeerEndpoint>{};
@@ -439,6 +583,19 @@ extension _RelaySpoolRecovery on MessengerController {
           _registeredSpoolPin,
           saved: offer,
         );
+        check();
+        final prefix = _takeRelayPrefix(
+          session,
+          announcement,
+          sources,
+          owner,
+          network,
+        );
+        activePrefix = prefix;
+        bool ownsPrefix() =>
+            prefix != null &&
+            identical(_retry[this], prefix) &&
+            prefix.live(_now().millisecondsSinceEpoch);
         // A pin edit or explicit removal must release held reads now,
         // including a queued stream on a still-connected relay session.
         // A surviving second source can finish unless removed bytes
@@ -458,11 +615,60 @@ extension _RelaySpoolRecovery on MessengerController {
           if (sources.isEmpty) recovery.stop();
         };
         final ordering = RouteStriper<PeerEndpoint>(now: _now);
+        final fresh = <PeerEndpoint>{};
+        Future<Uint8List> authenticate(
+          int index,
+          int size,
+          PeerEndpoint relay,
+          Uint8List bytes,
+        ) async {
+          check();
+          if (!sources.contains(relay) ||
+              !authorized(relay) ||
+              bytes.length != size + 16) {
+            throw const FormatException('Invalid relay block.');
+          }
+          final block = await _attachmentBlockWorker.decryptRelay(
+            expectedBlobHash: announcement.blobHashes[index],
+            key: fileKey,
+            nonce: header.nonce(index),
+            aad: header.associatedData(index, size),
+            ciphertext: bytes,
+            expectedHash: announcement.plainHashes[index],
+          );
+          check();
+          if (block.length != size ||
+              !sources.contains(relay) ||
+              !authorized(relay)) {
+            throw const FormatException('Invalid block.');
+          }
+          used.add(relay);
+          return block;
+        }
+
         Future<Uint8List> read(int index) async {
           final size = min(
             descriptor.chunkSize,
             descriptor.sizeBytes - index * descriptor.chunkSize,
           );
+          final cached = ownsPrefix() ? prefix!.blocks[index] : null;
+          if (cached != null) {
+            // Reauthenticate the sealed block against this exact saved offer.
+            // Reading memory cannot warm a route or prove a fresh GET.
+            final source = _sameSpoolRelay(sources, cached.source);
+            if (source == null || pins[source.routeKey] != cached.pin) {
+              throw StateError('Relay retry withdrawn.');
+            }
+            final plain = await authenticate(
+              index,
+              size,
+              source,
+              cached.sealed,
+            );
+            if (!ownsPrefix()) throw StateError('Relay retry expired.');
+            return plain;
+          }
+          var unavailable = false;
           for (final relay in ordering.order(sources)) {
             check();
             if (!sources.contains(relay) || !authorized(relay)) continue;
@@ -472,6 +678,7 @@ extension _RelaySpoolRecovery on MessengerController {
               _now().millisecondsSinceEpoch,
             );
             if (timeout == null) continue;
+            final pin = pins[relay.routeKey] as String;
             final lease = ordering.begin(relay, size + 16);
             var received = false;
             try {
@@ -491,33 +698,22 @@ extension _RelaySpoolRecovery on MessengerController {
                   hash: announcement.blobHashes[index],
                   size: size + 16,
                   secret: announcement.readSecret,
-                  expectedIdentityPublicKeyBase64:
-                      pins[relay.routeKey] as String,
+                  expectedIdentityPublicKeyBase64: pin,
                 ),
               );
               received = true;
-              check();
-              if (!sources.contains(relay) ||
-                  !authorized(relay) ||
-                  bytes.length != size + 16) {
-                throw const FormatException('Invalid relay block.');
-              }
-              final block = await _attachmentBlockWorker.decryptRelay(
-                expectedBlobHash: announcement.blobHashes[index],
-                key: fileKey,
-                nonce: header.nonce(index),
-                aad: header.associatedData(index, size),
-                ciphertext: bytes,
-                expectedHash: announcement.plainHashes[index],
-              );
-              check();
-              if (block.length != size ||
-                  !sources.contains(relay) ||
-                  !authorized(relay)) {
-                throw const FormatException('Invalid block.');
+              final keep =
+                  prefix != null &&
+                  index < prefix.limit &&
+                  bytes.length == size + 16 &&
+                  ownsPrefix();
+              final sealed = keep ? Uint8List.fromList(bytes) : bytes;
+              final block = await authenticate(index, size, relay, sealed);
+              if (keep && ownsPrefix()) {
+                prefix.blocks[index] = (source: relay, pin: pin, sealed: sealed);
               }
               ordering.succeeded(lease);
-              used.add(relay);
+              fresh.add(relay);
               return block;
             } on AttachmentBlockBusy {
               ordering.cancelled(lease);
@@ -529,10 +725,19 @@ extension _RelaySpoolRecovery on MessengerController {
               // retires that destination for the rest of the recovery.
               if (received || error is RelayIdentityMismatchException ||
                   error is FormatException) {
+                _forgetRelayPrefix(prefix);
                 if (sources.remove(relay)) recovery.withdraw(relay);
+              } else if ((error is StateError ||
+                      error is SocketException ||
+                      error is TimeoutException ||
+                      error is HttpException) &&
+                  sources.contains(relay) &&
+                  authorized(relay)) {
+                unavailable = true;
               }
             }
           }
+          if (unavailable) interrupted = true;
           throw StateError('Relay block unavailable.');
         }
 
@@ -549,7 +754,7 @@ extension _RelaySpoolRecovery on MessengerController {
               available++;
               if (ordering.isResting(relay) || ordering.isLate(relay)) continue;
               ready++;
-              proven |= used.contains(relay);
+              proven |= fresh.contains(relay);
             }
             return ProviderCoordinator.recoverySlots(
               available: available,
@@ -654,8 +859,25 @@ extension _RelaySpoolRecovery on MessengerController {
           error:
               'Could not restore the relay copy. Check connectivity and free space, or resend the file.',
         );
+        final prefix = activePrefix;
+        if (interrupted && prefix != null && identical(_retry[this], prefix)) {
+          // A failed two-read batch was never staged. Keep only the contiguous
+          // full blocks already written, bound to the exact failed session.
+          final written = recovery.verifiedBytes ~/ descriptor.chunkSize;
+          prefix.blocks.removeWhere((index, _) => index >= written);
+          final failed = _missingRelayTransfer(id, peer);
+          if (failed != null &&
+              identical(failed.attachment, descriptor) &&
+              identical(failed.relayBlobOffer, offer) &&
+              prefix.blocks.isNotEmpty &&
+              prefix.live(_now().millisecondsSinceEpoch)) {
+            prefix.session = failed;
+            activePrefix = null;
+          }
+        }
       }
     } finally {
+      _forgetRelayPrefix(activePrefix);
       recovery.reviewRoutes = null;
       if (staged != null) {
         try {

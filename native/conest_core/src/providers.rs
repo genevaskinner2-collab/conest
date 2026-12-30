@@ -345,6 +345,76 @@ mod pair_tests {
     }
 }
 
+/// Plan a compact upload checkpoint and the ciphertext needed for the
+/// next availability query. Checkpoints never include the final block.
+/// At most fifteen intermediate writes, spaced by at least 8 MiB.
+pub fn relay_prefix(
+    bytes: u64,
+    block: u32,
+    count: u32,
+    index: u32,
+    saved: u32,
+) -> Option<(u32, u32)> {
+    if block == 0
+        || u64::from(block) + 16 > MAX_SEALED_BYTES
+        || count > 16_384
+        || bytes.div_ceil(u64::from(block)) != u64::from(count)
+        || index >= count
+        || saved >= count
+    {
+        return None;
+    }
+    let stride = (8_u32 * 1024 * 1024)
+        .div_ceil(block)
+        .max(count.div_ceil(16));
+    if !saved.is_multiple_of(stride) {
+        return None;
+    }
+    let boundary = (index.max(saved) / stride + 1) * stride;
+    // Keep at most eight ordinary 128 KiB blocks and their authentication
+    // tags. Never prefetch beyond the last locally accepted position.
+    let batch = saved
+        .saturating_sub(index)
+        .min(MAX_IN_FLIGHT as u32)
+        .min((1024 * 1024 + 8 * 16) / (block + 16));
+    Some((if boundary < count { boundary } else { 0 }, batch))
+}
+
+#[test]
+fn interrupted_uploads_bound_writes_and_preparation() {
+    const BLOCK: u32 = 128 * 1024;
+    for count in [1, 63, 64, 65, 800, 1024, 1025, 16_384] {
+        let bytes = u64::from(count * BLOCK - 11);
+        let mut saved = 0;
+        let mut writes = 0;
+        loop {
+            let (next, batch) = relay_prefix(bytes, BLOCK, count, saved, saved).unwrap();
+            assert_eq!(batch, 0);
+            if next == 0 {
+                break;
+            }
+            assert!(next >= saved + 64 && next < count);
+            assert_eq!(relay_prefix(bytes, BLOCK, count, saved, next).unwrap().1, 8);
+            assert_eq!(
+                relay_prefix(bytes, BLOCK, count, next - 1, next).unwrap().1,
+                1
+            );
+            saved = next;
+            writes += 1;
+        }
+        assert!(writes < 16);
+        assert_eq!(writes == 0, count <= 64);
+    }
+    let bytes = 65 * u64::from(BLOCK);
+    assert_eq!(relay_prefix(bytes, BLOCK, 65, 0, 0), Some((64, 0)));
+    assert_eq!(relay_prefix(bytes, BLOCK, 65, 0, 64), Some((0, 8)));
+    assert_eq!(relay_prefix(bytes, BLOCK, 65, 0, 63), None);
+    assert_eq!(relay_prefix(bytes, BLOCK, 65, 65, 0), None);
+    assert_eq!(relay_prefix(bytes, BLOCK, 65, 0, 65), None);
+    assert_eq!(relay_prefix(bytes, 0, 65, 0, 0), None);
+    assert_eq!(relay_prefix(bytes, BLOCK, 64, 0, 0), None);
+}
+
 /// A saved announcement alone never authorizes reuse. Under the original
 /// pin and read secret the relay must confirm each exact sealed object.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

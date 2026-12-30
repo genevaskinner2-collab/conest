@@ -405,7 +405,15 @@ extension _ConversationTextRetry on MessengerController {
           return null;
         }
       }
-      row = _messageById(_chatIdFor(contact), envelope.messageId);
+      final chat = _chatIdFor(contact);
+      final (held, conflict) = _directCopyRow(chat, envelope);
+      if (conflict ||
+          held == null ||
+          _locallyDeletedMessageIds.contains(envelope.messageId) ||
+          _directDeleted(chat, device, envelope.messageId)) {
+        return null;
+      }
+      row = held;
     } else {
       return null;
     }

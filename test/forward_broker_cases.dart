@@ -83,6 +83,7 @@ class _ForwardFixture {
   late final MessengerController holder;
   late final MessengerController client;
   late TransportRegistry registry;
+  late TransportRegistry clientRegistry;
   var now = DateTime.now().toUtc();
   final entered = Completer<void>();
   final release = Completer<void>();
@@ -113,7 +114,8 @@ class _ForwardFixture {
       displayName: 'Client',
       xmppNetwork: xmpp,
       nowProvider: () => now,
-      transportRegistryFactory: network.registry,
+      transportRegistryFactory: (identity) async =>
+          clientRegistry = (await network.registry(identity))!,
     );
     addTearDown(client.dispose);
     if (sibling) {
@@ -2180,6 +2182,176 @@ void registerForwardBrokerCases() {
         );
       },
     );
+
+    void busySibling({required bool emptyLan, bool cooling = false}) => test(
+      cooling
+          ? 'M45 a cooling XMPP path yields despite unrelated Iroh success'
+          : emptyLan
+          ? 'M45 LAN enabled without an endpoint cannot promote a busy sibling'
+          : 'a fresh sibling with only busy XMPP yields to a willing contact',
+      () async {
+        const kind = TransportKind.xmpp;
+        const quota = 250;
+        final server = FakeXmppServer()
+          ..addAccount('sender', 'one')
+          ..addAccount('sibling', 'two');
+        final network = XmppNetwork(
+          connector: server.connect,
+          webSocketConnector: server.connectWebSocket,
+          webSocketLookup: null,
+        );
+        final f = _ForwardFixture();
+        await f.start(xmpp: network);
+        f.unblock();
+        final sender = f.client;
+        final volunteer = f.holder;
+        Future<MessengerController> create(String name) async {
+          final device = await _createController(
+            relayClient: f.relay,
+            displayName: name,
+            lanAddresses: emptyLan ? const [] : const ['192.168.1.20'],
+            nowProvider: () => f.now,
+            xmppNetwork: network,
+            transportRegistryFactory: f.network.registry,
+          );
+          addTearDown(device.dispose);
+          return device;
+        }
+
+        final target = await create('Target');
+        await _pairControllers(sender, target);
+        final sibling = await create('Sibling');
+        final invite = await sibling.startLinkAsNewDevice();
+        await sender.startLinkFromQrCode(invite);
+        await _waitForIroh(
+          () => sender.linkCode != null && sibling.linkCode != null,
+        );
+        await sibling.confirmLinkCode();
+        await sender.confirmLinkCode();
+        await _waitForIroh(
+          () =>
+              sibling.linkState == LinkState.linked &&
+              sender.ownDevices.isNotEmpty,
+        );
+        final senderId = sender.identity!.deviceId;
+        final siblingId = sibling.identity!.deviceId;
+        final volunteerId = volunteer.identity!.deviceId;
+        final targetId = target.identity!.deviceId;
+        sender.limiterBudgetForTesting = (transport, ordinary) =>
+            transport == kind
+            ? const LimiterBudget(name: 'local', quota: quota)
+            : ordinary;
+        await sender.enableXmppCarrier(
+          jid: 'sender@xmpp.test',
+          password: 'one',
+        );
+        await sibling.enableXmppCarrier(
+          jid: 'sibling@xmpp.test',
+          password: 'two',
+        );
+        await sibling.updateContactRoutingPreferences(
+          senderId,
+          sibling.ownDevices.single.routing.copyWith(carryForContact: true),
+        );
+        bool carries(ContactRecord device) => device.featureCapabilities
+            .contains(ApplicationCapability.forwardForContactsV1);
+        await _waitForIroh(() {
+          unawaited(sender.pollNow());
+          unawaited(sibling.pollNow());
+          final peer = sender.ownDevices.single;
+          return sender.xmppChannel?.state == XmppCarrierState.connected &&
+              sibling.xmppChannel?.state == XmppCarrierState.connected &&
+              peer.carrierAddress(kind) == sibling.xmppChannel!.localAddress &&
+              sibling.ownDevices.single.carrierAddress(kind) ==
+                  sender.xmppChannel!.localAddress &&
+              carries(peer) &&
+              carries(
+                sender.contacts.singleWhere((c) => c.deviceId == volunteerId),
+              );
+        });
+        if (emptyLan) {
+          final peer = sender.ownDevices.single;
+          expect(peer.lanRouteHints, isEmpty);
+          await sender.updateContactRoutingPreferences(
+            siblingId,
+            peer.routing.copyWith(
+              transportPolicies: {
+                for (final transport in TransportKind.values)
+                  transport: transport == kind || transport == TransportKind.lan
+                      ? TransportPolicy.automatic
+                      : TransportPolicy.disabled,
+              },
+            ),
+          );
+        } else {
+          expect(await sender.withdrawPrivateHolder(siblingId), isTrue);
+        }
+        final review = sender.reviewPrivateHolder(
+          deviceId: siblingId,
+          kind: kind,
+          mode: PrivateHolderMode.relay,
+        );
+        expect(
+          await sender.confirmPrivateHolder(review!, consent: true),
+          isTrue,
+        );
+        expect(
+          sender.ownDevices.single.routing.privateHolder.permitsUnscoped,
+          emptyLan,
+        );
+        await sibling.sendAccountSyncForTesting(senderId, {
+          'type': 'reach',
+          'heard': {targetId: 2},
+        });
+        await _waitForIroh(() {
+          unawaited(sender.pollNow());
+          return sender.ownReachForTesting(siblingId)?[targetId] == 2;
+        });
+        final turns = sender.limiterForTesting(kind)!;
+        expect(turns.nearLimit, isFalse);
+        if (cooling) {
+          final registry = f.clientRegistry;
+          const sample = Duration(milliseconds: 40);
+          registry.noteRoundTrip(siblingId, TransportKind.iroh, sample);
+          registry.noteRoundTrip(siblingId, kind, sample);
+          final path = registry.statsFor(siblingId, kind)!;
+          path.recordFailure(f.now, cooldown: const Duration(minutes: 5));
+          expect(path.coolingAt(f.now), isTrue);
+          expect(registry.failingToReach(siblingId), isFalse);
+        } else {
+          await turns.acquire(cost: 200);
+          expect(turns.nearLimit, isTrue);
+        }
+        f.relay.shouldFailStore = (_, _, _, _, _) => true;
+        f.network.blockedPairs.addAll([
+          (sender.identity!.irohEndpointId!, target.identity!.irohEndpointId!),
+          (sibling.identity!.irohEndpointId!, target.identity!.irohEndpointId!),
+        ]);
+        var asked = false;
+        f.network.holdEnvelope = (envelope) async {
+          if (envelope.kind != 'forward_request' ||
+              envelope.senderDeviceId != senderId ||
+              envelope.recipientDeviceId != volunteerId) {
+            return false;
+          }
+          asked = true;
+          return true;
+        };
+        bool queued() => sibling.pendingForwardsForTesting.any(
+          (row) => row.toDeviceId == targetId,
+        );
+        await sender.sendMessage(
+          contact: sender.contacts.singleWhere((c) => c.deviceId == targetId),
+          body: 'prefer a route with capacity',
+        );
+        await _waitForIroh(() => asked || queued());
+        expect(asked, isTrue);
+        expect(queued(), isFalse);
+      },
+    );
+    busySibling(emptyLan: false);
+    busySibling(emptyLan: true);
+    busySibling(emptyLan: false, cooling: true);
 
     test(
       'a fresh private reach report selects a confirmed sibling first',

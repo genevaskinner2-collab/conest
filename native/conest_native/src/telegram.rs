@@ -413,6 +413,20 @@ pub unsafe extern "C" fn conest_telegram_dialogs_v1(
     }
 }
 
+/// Verify two failed outgoing message identities. Does not allow a retry.
+///
+/// # Safety
+/// Caller provides 19 aligned, initialized, readable i64 words for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_failed_row_v1(input: *const i64, words: usize) -> u8 {
+    if words != 19 || input.is_null() || !input.is_aligned() {
+        return 0;
+    }
+    // SAFETY: count and alignment checked, initialized storage supplied by caller.
+    let row = unsafe { &*input.cast::<[i64; 19]>() };
+    u8::from(conest_core::telegram::failed_row(row))
+}
+
 /// Verify two message identities and a server retry decision.
 ///
 /// # Safety
@@ -1558,6 +1572,24 @@ mod tests {
         assert_eq!(conest_telegram_date_context_v1(11, 86411, 45, 33), 45);
         assert_eq!(conest_telegram_date_context_v1(11, 86411, 45, 10), 0);
         assert_eq!(conest_telegram_date_context_v1(11, 86411, 45, i64::MAX), -1);
+    }
+
+    #[test]
+    fn failed_row_reads_exactly_two_rows_and_a_reply_chat() {
+        let row = [9, 4, 3, 10, 0, 7, 42, 100, 3];
+        let mut input = [0; 19];
+        input[..9].copy_from_slice(&row);
+        input[9..18].copy_from_slice(&row);
+        let check = conest_telegram_failed_row_v1;
+        let words = input.as_ptr();
+        // SAFETY: initialized input or rejected before dereferencing.
+        unsafe {
+            assert_eq!(check(words, 19), 1);
+            assert_eq!(check(words, 18), 0);
+            assert_eq!(check(words, 21), 0);
+            assert_eq!(check(std::ptr::null(), 19), 0);
+            assert_eq!(check(words.cast::<u8>().add(1).cast(), 19), 0);
+        }
     }
 
     #[test]

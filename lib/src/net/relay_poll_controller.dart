@@ -1,7 +1,7 @@
 part of '../messenger_controller.dart';
 
-/// Captured once per request. A profile restored on the same device still
-/// owns a distinct inbox, and a pending lease belongs to its original key.
+/// Captured once per request. Replacing a profile retires the inbox even
+/// when the original device returns. A lease belongs to its original key.
 final class _MailboxTurn {
   _MailboxTurn(this.controller, this.me)
     : owner = controller._relayOwner,
@@ -152,6 +152,27 @@ extension _RelayPollController on MessengerController {
   Duration _heartbeatIntervalForCurrentRuntime(IdentityRecord me) =>
       _cadence().heartbeat;
 
+  // A reload can retire the poll after decryption yet preserve the direct
+  // inbox. Only finish the lease for exact copies that inbox still holds.
+  // A seen ID alone also covers discarded traffic and is insufficient.
+  bool _holdsDirectLease(_MailboxTurn original, List<RelayEnvelope> rows) {
+    if (_historyInactive ||
+        !identical(original.inbox, _directInboxOwner) ||
+        rows.isEmpty) {
+      return false;
+    }
+    for (final row in rows) {
+      if (row.kind != 'direct_message' ||
+          !_seenEnvelopeIdSet.contains(row.messageId) ||
+          _receiptSender(original.inbox, row) == null ||
+          _snapshot.seenMessageDigests[row.messageId] !=
+              MessengerController._envelopeDigest(row)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// Polls, long polls and subscriptions share one durable handoff.
   /// A failed save, a contended batch or a stale owner leaves the lease
   /// at the relay for replay. Transfer-only telemetry can be replayed.
@@ -162,7 +183,8 @@ extension _RelayPollController on MessengerController {
     RelayFetchBatch batch, {
     RelayPollSlot? slot,
   }) async {
-    bool current() => (slot?.active ?? true) && turn.accepts(route, pin);
+    var delivery = turn;
+    bool current() => (slot?.active ?? true) && delivery.accepts(route, pin);
     if (!current()) return null;
     final envelopes = batch.envelopes;
     final outcome = await _processEnvelopeBatch(
@@ -171,11 +193,31 @@ extension _RelayPollController on MessengerController {
       callerSavesBeforeAck: true,
       route: _routeForPolled(route),
     );
-    if (!current()) return null;
+    if (!current()) {
+      // Only a completed, direct-only dispatch may cross a same-owner
+      // reload. A late fetch, canceled watcher or mixed batch never can.
+      if (slot != null ||
+          batch.leaseId == null ||
+          outcome.contended ||
+          outcome.failed != 0 ||
+          outcome.parked != 0 ||
+          _relayOwner == null ||
+          identical(turn.owner, _relayOwner) ||
+          !_holdsDirectLease(turn, envelopes)) {
+        return null;
+      }
+      // Keep the original route configuration and pin through the fresh
+      // save. Do not revive the old poll or its remaining routes.
+      delivery = _MailboxTurn(this, turn.me);
+      if (!current()) return null;
+    }
     final durable = _needsEnvelopeDurability(envelopes);
     if (durable) {
       await _saveSnapshotSilently(notify: false);
-      if (!current()) return null;
+      if (!current() ||
+          !identical(turn, delivery) && !_holdsDirectLease(turn, envelopes)) {
+        return null;
+      }
     }
     var acknowledged = false;
     if (batch.leaseId case final leaseId? when !outcome.contended) {

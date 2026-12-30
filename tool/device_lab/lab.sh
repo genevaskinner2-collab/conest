@@ -81,6 +81,7 @@ TUNNELS=${TUNNELS:-}
 EXISTING_ACCOUNTS_ONLY=${EXISTING_ACCOUNTS_ONLY-0}
 cleanup_accounts=0
 android_uid="" android_pid="" instrument_helper="" instrument_armed=0
+android_user=0 android_generation=0 android_owner_uid="" android_owner_pin="" android_name=""
 
 # The private preflight leases the named phone and its sole owner profile.
 # Pin all further calls, including the bounded child-shell report probes.
@@ -89,25 +90,133 @@ strict_adb() {
 }
 export -f strict_adb
 
+# The private owner creates a full user after the cleanup trap is armed.
+# Check both rosters and the package independently of its prepare receipt.
+strict_android_identity() {
+  local users details packages
+  users=$(strict_adb shell pm list users) || return 1
+  details=$(strict_adb shell dumpsys user) || return 1
+  packages=$(strict_adb shell pm list packages -U --user "$android_user" "$PACKAGE") || return 1
+  python3 -c '
+import hashlib, re, sys
+user, generation, name, package = sys.argv[1:]
+def require(ok):
+    if not ok:
+        sys.exit(1)
+roster, dump, packages = sys.stdin.read().split("\n---\n")
+expected = {"0", user}
+record = r"UserInfo\{([0-9]+):([^{}]*):([a-fA-F0-9]+)\}"
+lines = roster.strip().splitlines()
+require(lines and lines[0].strip() == "Users:")
+listed = {}
+for line in lines[1:]:
+    row = re.fullmatch(record + r"(?:\s+running)?", line.strip())
+    require(row and row[1] not in listed)
+    listed[row[1]] = (row[2], row[3])
+require(set(listed) == expected)
+seen, typed, current, foreground = set(), set(), None, False
+for line in dump.splitlines():
+    line = line.strip()
+    if line.startswith("Current user:"):
+        require(not foreground and line.split(":", 1)[1].strip() == user)
+        foreground = True
+    if line.startswith("UserInfo{"):
+        row = re.fullmatch(record + r"\s+serialNo=([0-9]+)(?:\s+.*)?", line)
+        require(row and row[1] in listed and row[1] not in seen)
+        current = row[1]
+        seen.add(current)
+        label, flags = listed[current]
+        require(row[3] == flags)
+        if current == "0":
+            # PM can supply a localized owner label when dumpsys stores null.
+            # Pin both views for this run without passing the label to children.
+            require(row[4] == "0" and label.isprintable() and (row[2] == label or row[2] == "null"))
+            owner = hashlib.sha256("\0".join((label, row[2], flags)).encode()).hexdigest()
+        else:
+            require(row[4] == generation and row[2] == label == name)
+    if current is not None and line.startswith("Type:"):
+        kind = "SYSTEM" if current == "0" else "SECONDARY"
+        require(current not in typed and line.split(":", 1)[1].strip() == "android.os.usertype.full." + kind)
+        typed.add(current)
+require(foreground and seen == typed == expected)
+prefix = "package:" + package
+app = [line.strip() for line in packages.splitlines() if line.split()[:1] == [prefix]]
+require(len(app) == 1 and re.fullmatch(re.escape(prefix) + r" uid:[1-9][0-9]*", app[0]))
+print(app[0].split("uid:")[1] + ":" + owner)
+' "$android_user" "$android_generation" "$android_name" "$PACKAGE" \
+    <<<"$users"$'\n---\n'"$details"$'\n---\n'"$packages" 2>/dev/null
+}
+
 strict_android_target() {
-  local serial user uid
+  local serial user uid declared pin expected=${android_user:-0}
+  local -a scope=()
   serial=$(strict_adb get-serialno) || return 1
   user=$(strict_adb shell am get-current-user) || return 1
-  uid=$(strict_adb shell run-as "$PACKAGE" id -u) || return 1
+  [[ "${serial%$'\r'}" = "$ANDROID_SERIAL" && "${user%$'\r'}" = "$expected" ]] || return 1
+  if [ "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]; then
+    declared=$(strict_android_identity) || return 1
+    [[ "$declared" =~ ^([1-9][0-9]*):([a-f0-9]{64})$ ]] || return 1
+    declared=${BASH_REMATCH[1]}
+    pin=${BASH_REMATCH[2]}
+    if [[ -z "${android_owner_pin:-}" ]]; then
+      [[ "$expected" = 0 ]] || return 1
+      android_owner_pin=$pin
+    else
+      [[ "$pin" = "$android_owner_pin" ]] || return 1
+    fi
+    [[ "${android_uid:-$declared}" = "$declared" ]] || return 1
+    scope=(--user "$expected")
+  else
+    [[ "$expected" = 0 ]] || return 1
+  fi
+  uid=$(strict_adb shell run-as "$PACKAGE" "${scope[@]}" id -u) || return 1
   uid=${uid%$'\r'}
-  [[ "${serial%$'\r'}" = "$ANDROID_SERIAL" && "${user%$'\r'}" = 0 &&
-     "$uid" =~ ^1[0-9]{4}$ && "${android_uid:-$uid}" = "$uid" ]] || return 1
+  [[ "${declared:-$uid}" = "$uid" && "${android_uid:-$uid}" = "$uid" ]] || return 1
+  if [ "$expected" = 0 ]; then
+    [[ "$uid" =~ ^1[0-9]{4}$ ]] || return 1
+  else
+    [[ "$uid" = "$expected$android_owner_uid" ]] || return 1
+  fi
   android_uid=$uid
 }
 
 strict_android_process() {
-  local value
+  local value uid
   # Distinguish an inactive package from a failed adb connection.
   value=$(strict_adb shell "pidof $PACKAGE || { [ \$? = 1 ] && echo inactive; }") || return 1
   value=${value%$'\r'}
   [[ "$value" = inactive || "$value" =~ ^[1-9][0-9]*$ ]] || return 1
+  if [[ "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 && "$value" != inactive ]]; then
+    uid=$(strict_adb shell ps -p "$value" -o UID=) || return 1
+    [[ "$uid" =~ ^[[:space:]]*([1-9][0-9]*)[[:space:]]*$ &&
+       "${BASH_REMATCH[1]}" = "$android_uid" ]] || return 1
+  fi
   printf '%s' "$value"
 }
+
+strict_android_bound() {
+  local pid
+  [[ "$android_user" != 0 && -n "$android_owner_uid" ]] || return 1
+  strict_android_target || return 1
+  pid=$(strict_android_process) || return 1
+  case "$1" in
+    fresh) [[ "$pid" = inactive ]] ;;
+    invite) [[ "$pid" = "$android_pid" && "$pid" != inactive ]] ;;
+    report) [[ -n "$android_pid" && ( "$pid" = inactive || "$pid" = "$android_pid" ) ]] ;;
+    tunnel) [[ "$pid" = inactive || "$pid" = "$android_pid" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+strict_android_file() {
+  local phase=$1 transport=$2
+  shift 2
+  # Distinguish lost ownership from a report which is still being written.
+  strict_android_bound "$phase" || return 125
+  strict_adb "$transport" run-as "$PACKAGE" --user "$android_user" "$@"
+}
+export -f strict_android_identity strict_android_target strict_android_process \
+  strict_android_bound strict_android_file
 
 strict_instrument_preflight() {
   ENERGY=${ENERGY:-0} SCREEN=${SCREEN:-on} BACKGROUND=${BACKGROUND:-foreground}
@@ -171,9 +280,11 @@ check_windows_pin() {
 }
 
 account_preflight() {
-  case "$EXISTING_ACCOUNTS_ONLY" in
-    0) return 0 ;;
-    1) ;;
+  case "${CONEST_LAB_ANDROID_SECONDARY-0}:$EXISTING_ACCOUNTS_ONLY" in
+    0:0) return 0 ;;
+    0:1) ;;
+    1:1) [[ "${CONEST_LAB_GATE:-0}" = 1 &&
+       "${CONEST_LAB_RUN_ID:-}" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9]+$ ]] || return 1 ;;
     *) return 1 ;;
   esac
   unset MATRIX_PASSWORD
@@ -358,6 +469,9 @@ acquire_strict_tunnels() {
   for port in "${ports[@]}"; do
     [[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$port" -le 65535 ]] || return 1
     [[ " $tunnel_ports " == *" $port "* ]] && continue
+    if [ "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]; then
+      strict_android_bound fresh || return 1
+    fi
     strict_adb reverse --no-rebind "tcp:$port" "tcp:$port" >/dev/null || return $?
     tunnel_ports="${tunnel_ports:+$tunnel_ports }$port"
   done
@@ -365,6 +479,9 @@ acquire_strict_tunnels() {
 
 release_strict_tunnel() {
   local address="tcp:$1" records device remote local_address extra found=0
+  if [ "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]; then
+    strict_android_bound tunnel || return 1
+  fi
   records=$(strict_adb reverse --list) || return $?
   while read -r device remote local_address extra; do
     [ -n "$device" ] || continue
@@ -373,7 +490,11 @@ release_strict_tunnel() {
     [[ "$local_address" = "$address" && "$found" = 0 ]] || return 1
     found=1
   done <<<"${records//$'\r'/}"
-  [ "$found" = 0 ] || strict_adb reverse --remove "$address"
+  [ "$found" = 1 ] || return 0
+  if [ "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]; then
+    strict_android_bound tunnel || return 1
+  fi
+  strict_adb reverse --remove "$address"
 }
 
 release_strict_android() {
@@ -382,7 +503,10 @@ release_strict_android() {
   current=$(strict_android_process) || return 1
   [ "$current" != inactive ] || return 0
   [ "$current" = "$android_pid" ] || return 1
-  strict_adb shell am force-stop --user 0 "$PACKAGE" || return 1
+  strict_adb shell am force-stop --user "${android_user:-0}" "$PACKAGE" || return 1
+  if [ "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]; then
+    strict_android_target || return 1
+  fi
   [[ "$(strict_android_process)" = inactive ]]
 }
 
@@ -513,6 +637,33 @@ arm_lab_cleanup() {
   trap cleanup_lab EXIT
 }
 
+prepare_strict_profiles() {
+  if [ "${CONEST_LAB_ANDROID_SECONDARY:-0}" != 1 ]; then
+    "$CONEST_LAB_ACCOUNT_HELPER" prepare </dev/null >/dev/null 2>&1
+    return $?
+  fi
+  local receipt
+  # Only the leased owner's successful prepare may select a secondary user.
+  # A single bounded receipt also pins the independent creation serial and name.
+  receipt=$("$CONEST_LAB_ACCOUNT_HELPER" prepare </dev/null 2>/dev/null |
+    python3 -c '
+import re, sys
+line = sys.stdin.buffer.read(96)
+if not re.fullmatch(rb"[1-9][0-9]{0,4}:[1-9][0-9]{5,9}:[1-9][0-9]{0,9}:ConestTrial[0-9a-f]{24}\n", line):
+    sys.exit(1)
+sys.stdout.buffer.write(line)
+') || return 1
+  android_owner_uid=$android_uid
+  IFS=: read -r android_user android_uid android_generation android_name <<<"$receipt" || return 1
+  # Android allocates a 100000-UID range per user. The original verified
+  # application ID is five decimal digits and must match both installations.
+  [[ "$android_owner_uid" =~ ^1[0-9]{4}$ && "$android_uid" = "$android_user$android_owner_uid" &&
+     "$android_uid" -le 2147483647 && "$android_generation" -le 2147483647 ]] || return 1
+  strict_android_bound fresh || return 1
+  export CONEST_LAB_ANDROID_SECONDARY PACKAGE android_user android_uid android_owner_uid \
+    android_generation android_name android_pid android_owner_pin
+}
+
 # A protected run needs fresh synthetic profiles on all three devices.
 # Only the adapter holding the verified backup and exclusive lease can
 # prepare these profiles. Never fall through to the legacy reset path.
@@ -524,7 +675,7 @@ if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
   linux_pid="" android_pid="" instrument_armed=0
   arm_lab_cleanup
   cleanup_accounts=1
-  if ! "$CONEST_LAB_ACCOUNT_HELPER" prepare </dev/null >/dev/null 2>&1; then
+  if ! prepare_strict_profiles; then
     echo 'Could not prepare reversible lab profiles.' >&2
     exit 1
   fi
@@ -618,6 +769,8 @@ wait_for() { # description, command that succeeds when ready, tries
       if timeout -k 2 "$((remaining < 30 ? remaining : 30))" bash -c "$2" >/dev/null 2>&1; then
         strict_now && (( strict_time < cutoff )) && return 0
         break
+      elif [[ $? = 125 && "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]]; then
+        return 1
       fi
       strict_now || return 1
       remaining=$((cutoff - strict_time))
@@ -681,11 +834,17 @@ start_phone() { # serial ("" = adb's default), name, group title or "", invitesâ
   if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
     [[ -z "$serial" || "$serial" = "$ANDROID_SERIAL" ]] || return 1
     adb=(strict_adb)
-    strict_android_target || return 1
-    [[ "$(strict_android_process)" = inactive ]] || return 1
+    local -a scope=()
+    if [ "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]; then
+      strict_android_bound fresh || return 1
+      scope=(--user "$android_user")
+    else
+      strict_android_target || return 1
+      [[ "$(strict_android_process)" = inactive ]] || return 1
+    fi
     # The adapter must have prepared a fresh profile. Never erase stale
     # evidence or attempt to change the package's permission state here.
-    strict_adb shell run-as "$PACKAGE" sh -c \
+    strict_adb shell run-as "$PACKAGE" "${scope[@]}" sh -c \
       "'for f in $android_report $android_report.invite $android_report.email; do [ ! -e \"\$f\" ] && [ ! -L \"\$f\" ] || exit 1; done'" || return 1
   else
     "${adb[@]}" shell am force-stop "$PACKAGE"
@@ -707,20 +866,32 @@ start_phone() { # serial ("" = adb's default), name, group title or "", invitesâ
   if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
     local launch component="$PACKAGE/dev.conest.conest.MainActivity"
     [[ "$args" != *"'"* && "$args" != *[[:cntrl:]]* ]] || return 1
-    [[ "$(strict_android_process)" = inactive ]] || return 1
-    launch=$(strict_adb shell am start -W --user 0 -n "$component" \
+    if [ "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]; then
+      strict_android_bound fresh || return 1
+    else
+      [[ "$(strict_android_process)" = inactive ]] || return 1
+    fi
+    launch=$(strict_adb shell am start -W --user "${android_user:-0}" -n "$component" \
       --es conestDebugArgs "'$args'") || return 1
     launch=$'\n'${launch//$'\r'/}$'\n'
     [[ "$launch" = *$'\nStatus: ok\n'* && "$launch" = *$'\n'"Activity: $component"$'\n'* &&
        "$launch" != *Warning:* ]] || return 1
+    if [ "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]; then
+      strict_android_target || return 1
+    fi
     android_pid=$(strict_android_process) || return 1
     [[ "$android_pid" != inactive ]] || return 1
   else
     "${adb[@]}" shell am start -n "$PACKAGE/dev.conest.conest.MainActivity" \
       --es conestDebugArgs "'$args'" >/dev/null
   fi
-  wait_for "the $name invite" "${adb[*]} shell run-as $PACKAGE test -s $android_report.invite" 300
-  phone_invite=$("${adb[@]}" exec-out run-as "$PACKAGE" cat "$android_report.invite")
+  if [ "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]; then
+    wait_for "the $name invite" "strict_android_file invite shell test -s $android_report.invite" 300 || return 1
+    phone_invite=$(strict_android_file invite exec-out cat "$android_report.invite") || return 1
+  else
+    wait_for "the $name invite" "${adb[*]} shell run-as $PACKAGE test -s $android_report.invite" 300
+    phone_invite=$("${adb[@]}" exec-out run-as "$PACKAGE" cat "$android_report.invite")
+  fi
   echo "$name is up."
   # BACKGROUND=home: the run goes on with the lab app behind the home
   # screen (the screen stays on); does a backgrounded app keep its network?
@@ -934,14 +1105,23 @@ strict_probe() {
 # Probe and read share the same deadline, including after a long Linux wait.
 strict_collect() {
   local windows=0 android=0 remaining failed=0
+  local -a android_test=(strict_adb shell run-as "$PACKAGE") android_read=(strict_adb exec-out run-as "$PACKAGE")
+  if [ "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]; then
+    android_test=(strict_android_file report shell)
+    android_read=(strict_android_file report exec-out)
+  fi
   while (( !windows || !android )); do
     if (( !windows )) && strict_probe win "if exist \"$win_report\" (exit 0) else (exit 1)" >/dev/null; then
       strict_probe win "type \"$win_report\"" | head -c 33554433 >"$out/windows.json" || failed=1
       windows=1
     fi
-    if (( !android )) && strict_probe strict_adb shell run-as "$PACKAGE" test -s "$android_report" >/dev/null; then
-      strict_probe strict_adb exec-out run-as "$PACKAGE" cat "$android_report" | head -c 33554433 >"$out/android.json" || failed=1
-      android=1
+    if (( !android )); then
+      if strict_probe "${android_test[@]}" test -s "$android_report" >/dev/null; then
+        strict_probe "${android_read[@]}" cat "$android_report" | head -c 33554433 >"$out/android.json" || failed=1
+        android=1
+      elif [[ $? = 125 && "${CONEST_LAB_ANDROID_SECONDARY:-0}" = 1 ]]; then
+        return 1
+      fi
     fi
     strict_now
     remaining=$((strict_until - strict_time))

@@ -53,7 +53,7 @@ abstract final class AndroidRadioLinks {
         link._input.add(data);
       } else if (event['closed'] == true) {
         _open.remove(link._handle);
-        link._finish(event['error'] as String?);
+        link._finish(event['error'] as String?, event['confirmed'] == true);
       }
     });
   }
@@ -153,7 +153,7 @@ abstract final class AndroidRadioLinks {
 }
 
 /// One open USB or Bluetooth link.
-class AndroidRadioLink implements ByteLink {
+class AndroidRadioLink implements ByteLink, RadioCloseEvidence {
   AndroidRadioLink._(this._handle, this.label, this.keepsMessages);
 
   final int _handle;
@@ -164,6 +164,11 @@ class AndroidRadioLink implements ByteLink {
   final _input = StreamController<Uint8List>.broadcast();
   final _closed = Completer<Object?>();
   final WriteQueue _queue = WriteQueue();
+  Future<void>? _closing;
+  bool _confirmed = false;
+
+  @override
+  bool get closeConfirmed => _confirmed;
 
   @override
   Stream<Uint8List> get input => _input.stream;
@@ -173,7 +178,9 @@ class AndroidRadioLink implements ByteLink {
 
   @override
   Future<void> write(List<int> bytes) async {
-    if (_closed.isCompleted) throw StateError('The radio link is closed.');
+    if (_closed.isCompleted || _closing != null) {
+      throw StateError('The radio link is closed.');
+    }
     await _queue.run(
       () => AndroidRadioLinks._methods.invokeMethod<void>('write', {
         'handle': _handle,
@@ -183,17 +190,31 @@ class AndroidRadioLink implements ByteLink {
   }
 
   @override
-  Future<void> close() async {
-    AndroidRadioLinks._open.remove(_handle);
+  Future<void> close() => _closing ??= Future.microtask(_close);
+
+  Future<void> _close() async {
+    if (_closed.isCompleted) return;
+    var confirmed = false;
     try {
-      await AndroidRadioLinks._methods.invokeMethod<void>('close', {
-        'handle': _handle,
-      });
+      final result = await AndroidRadioLinks._methods.invokeMethod<Object?>(
+        'close',
+        {'handle': _handle, 'confirm': true},
+      );
+      // Older plugins return null after scheduling a close. Keep the
+      // public best-effort close, but do not grant the next owner on it.
+      confirmed =
+          result is Map &&
+          result['handle'] == _handle &&
+          result['confirmed'] == true;
     } catch (_) {}
-    _finish(null);
+    if (identical(AndroidRadioLinks._open[_handle], this)) {
+      AndroidRadioLinks._open.remove(_handle);
+    }
+    _finish(null, confirmed);
   }
 
-  void _finish(String? error) {
+  void _finish(String? error, bool confirmed) {
+    _confirmed |= confirmed;
     if (_closed.isCompleted) return;
     _closed.complete(error);
     unawaited(_input.close());

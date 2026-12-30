@@ -25,6 +25,8 @@ class _Engine extends FakeTdEngine {
   final retries = <Map<String, Object?>>[];
   final fresh = <String, Object?>{};
   Completer<void>? paused;
+  Object? deletionPermission = true;
+  bool refuseDeletion = false;
   bool wrongResult = false;
   bool edited = false;
   @override
@@ -33,7 +35,21 @@ class _Engine extends FakeTdEngine {
     Duration timeout = const Duration(seconds: 60),
   }) async {
     switch (request['@type']) {
+      case 'getMessageProperties':
+        requests.add(request);
+        return {
+          '@type': 'messageProperties',
+          'can_be_deleted_only_for_self': deletionPermission,
+          'can_be_deleted_for_all_users': true,
+        };
+      case 'deleteMessages':
+        if (refuseDeletion) {
+          requests.add(request);
+          return {'@type': 'error'};
+        }
+        return super.send(request, timeout: timeout);
       case 'getMessage':
+        requests.add(request);
         await paused?.future;
         return {
           ...FakeTdEngine.message(
@@ -76,6 +92,12 @@ void main() {
         Platform.environment['CONEST_TELEGRAM_RETRY_NATIVE'] ??
         Platform.environment['CONEST_TELEGRAM_NATIVE'];
     if (mode != null) expect(TelegramRetryPolicy.native, mode == '1');
+    final identity =
+        Platform.environment['CONEST_TELEGRAM_FAILED_ROW_NATIVE'] ??
+        Platform.environment['CONEST_TELEGRAM_NATIVE'];
+    if (identity != null) {
+      expect(TelegramRetryPolicy.nativeIdentity, identity == '1');
+    }
     engine = _Engine()..failSends = true;
     client = TelegramClient(
       engine: engine,
@@ -93,6 +115,185 @@ void main() {
     failed = client.messagesOf(2).single;
     expect(failed.sendState, TgSendState.failed);
     expect(client.draftOf(2), same(saved));
+  });
+
+  group('M30 failed discard', () {
+    Future<void> discard() =>
+        client.discardFailed(failed, stillCurrent: current);
+    Iterable<Map<String, Object?>> deletions() =>
+        engine.requests.where((r) => r['@type'] == 'deleteMessages');
+
+    test('only private, saved and ordinary groups support local removal', () {
+      for (final (kind, basic, supergroup, allowed) in [
+        (TgChatKind.private, 0, 0, true),
+        (TgChatKind.saved, 0, 0, true),
+        (TgChatKind.group, 2, 0, true),
+        (TgChatKind.group, 0, 2, false),
+        (TgChatKind.channel, 0, 2, false),
+        (TgChatKind.secret, 0, 0, false),
+      ]) {
+        final chat = TgChat(
+          id: 2,
+          title: 'Review',
+          kind: kind,
+          userId: 2,
+          basicGroupId: basic,
+          supergroupId: supergroup,
+        );
+        expect(chat.supportsDiscard(failed), allowed);
+        expect(
+          chat.supportsDiscard(failed.copyWith(sendState: TgSendState.sending)),
+          isFalse,
+        );
+        expect(
+          chat.supportsDiscard(failed.copyWith(sendState: TgSendState.sent)),
+          isFalse,
+        );
+        expect(chat.supportsDeletion(failed, forEveryone: true), isFalse);
+        expect(chat.supportsDeletion(failed, forEveryone: false), isFalse);
+      }
+    });
+
+    for (final newer in [false, true]) {
+      test(
+        'unretryable sends retain the ${newer ? 'new' : 'matching'} draft',
+        () async {
+          engine.flags['can_retry'] = false;
+          engine.flags['required_paid_message_star_count'] = 5;
+          final draft = newer
+              ? client.saveDraft(client.bridgeLogin!, 2, 'newer')
+              : saved;
+          expect(await retry(), isFalse);
+          await expectLater(
+            client.delete(2, failed.id, forEveryone: true),
+            throwsStateError,
+          );
+          await discard();
+          await Future<void>.delayed(Duration.zero);
+          expect(client.draftOf(2), same(draft));
+          expect(deletions().single, {
+            '@type': 'deleteMessages',
+            'chat_id': 2,
+            'message_ids': [failed.id],
+            'revoke': false,
+          });
+          expect(engine.retries, isEmpty);
+          expect(await retry(), isFalse);
+        },
+      );
+    }
+
+    test('a server refusal never widens scope or consumes the draft', () async {
+      for (final denied in [false, null, 'true', 1]) {
+        engine.deletionPermission = denied;
+        await expectLater(discard(), throwsStateError);
+      }
+      expect(engine.requests.where((r) => r['@type'] == 'getMessage'), isEmpty);
+      expect(deletions(), isEmpty);
+      engine.deletionPermission = true;
+      engine.refuseDeletion = true;
+      await expectLater(discard(), throwsStateError);
+      expect(deletions().single['revoke'], false);
+      expect(client.draftOf(2), same(saved));
+      engine.refuseDeletion = false;
+      await discard();
+      expect(deletions(), hasLength(2));
+    });
+
+    test(
+      'a changed, scheduled, pending or delivered server row is retained',
+      () async {
+        for (final value in <Map<String, Object?>>[
+          {'id': failed.id + 1},
+          {'chat_id': 3},
+          {
+            'sender_id': {'@type': 'messageSenderChat', 'chat_id': 1},
+          },
+          {
+            'scheduling_state': {
+              '@type': 'messageSchedulingStateSendWhenOnline',
+            },
+          },
+          {
+            'sending_state': {'@type': 'messageSendingStatePending'},
+          },
+          {'sending_state': null},
+          {'is_outgoing': false},
+          {
+            'content': FakeTdEngine.message(
+              id: failed.id,
+              chatId: 2,
+              text: 'edited',
+            )['content'],
+          },
+        ]) {
+          engine.fresh
+            ..clear()
+            ..addAll(value);
+          await expectLater(discard(), throwsStateError);
+        }
+        expect(deletions(), isEmpty);
+        expect(client.draftOf(2), same(saved));
+      },
+    );
+
+    for (final change in ['logout', 'covered', 'rename', 'delivery']) {
+      test(
+        'retirement during $change blocks both discard and competing retry',
+        () async {
+          final gate = engine.paused = Completer<void>();
+          var visible = true;
+          final pending = client.discardFailed(
+            failed,
+            stillCurrent: () => visible,
+          );
+          try {
+            await Future<void>.delayed(Duration.zero);
+            expect(engine.requests.last['@type'], 'getMessage');
+            await expectLater(discard(), throwsStateError);
+            expect(await retry(), isFalse);
+            switch (change) {
+              case 'logout':
+                client.retireSession();
+              case 'covered':
+                visible = false;
+              case 'rename':
+                client.chats[2]!.title = 'Replaced';
+              case 'delivery':
+                engine.emit({
+                  '@type': 'updateMessageSendSucceeded',
+                  'old_message_id': failed.id,
+                  'message': FakeTdEngine.message(
+                    id: 43,
+                    chatId: 2,
+                    sender: 1,
+                    outgoing: true,
+                    text: 'My draft',
+                  ),
+                });
+                await Future<void>.delayed(Duration.zero);
+            }
+          } finally {
+            gate.complete();
+          }
+          await expectLater(pending, throwsStateError);
+          expect(deletions(), isEmpty);
+          expect(engine.retries, isEmpty);
+        },
+      );
+    }
+
+    test('an in-progress retry owns the row through the send', () async {
+      final gate = engine.paused = Completer<void>();
+      final pending = retry();
+      try {
+        await expectLater(discard(), throwsStateError);
+        expect(deletions(), isEmpty);
+      } finally {
+        gate.complete();
+      }
+      expect(await pending, isTrue);
+    });
   });
 
   test(

@@ -6,6 +6,7 @@ import '../transfer/gateway_election.dart' show RouteScore;
 typedef _Native =
     Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64);
 typedef _Batch = int Function(int, int, int, int, int, int, int, int);
+typedef _Planner = ({_Batch batch, bool honorsBusy});
 
 /// An ordinal in the current signed account list. Each mask uses three bits
 /// for XMPP, Matrix and email. No account or peer identifiers cross the ABI.
@@ -26,13 +27,20 @@ final class HolderCandidate {
   final int policy;
   final int enabled;
   final int relay;
+
+  /// Account pacing and per-path cooldowns affect priority only.
   final int busy;
+
+  /// At least one eligible non-carrier first hop is present.
   final bool otherRoute;
   final bool failing;
   final int gatewayRank;
   final Duration? heardAgo;
 
-  int get _packed {
+  bool _canLead(int carriers) =>
+      !failing && (otherRoute || carriers & ~busy != 0);
+
+  int _packed(bool honorsBusy) {
     final micros = heardAgo?.inMicroseconds;
     // The reach window ends on an exact second. Rounding up puts even
     // a one-microsecond overrun on the other side of that boundary.
@@ -41,13 +49,19 @@ final class HolderCandidate {
         : micros == 0
         ? 0
         : (1 + (micros - 1) ~/ Duration.microsecondsPerSecond).clamp(0, 1022);
+    // Older v1 planners let a fresh reach report promote an otherwise
+    // busy account. Their failing flag only removes priority, leaving
+    // all authorized routes available for the usual fallback.
+    final yieldPriority = honorsBusy
+        ? failing
+        : !_canLead(reachable & policy & enabled);
     return reachable |
         (policy << 3) |
         (enabled << 6) |
         (relay << 9) |
         (busy << 12) |
         (otherRoute ? 1 << 15 : 0) |
-        (failing ? 1 << 16 : 0) |
+        (yieldPriority ? 1 << 16 : 0) |
         (gatewayRank << 17) |
         (seconds << 21);
   }
@@ -75,8 +89,9 @@ final class HolderPlan {
 
   static final _native = _load();
   static bool get isNative => _native != null;
+  static bool get isBusyNative => _native?.honorsBusy ?? false;
 
-  static _Batch? _load() {
+  static _Planner? _load() {
     const symbol = 'conest_holder_plan_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
@@ -93,7 +108,12 @@ final class HolderPlan {
       if (call(863, 0, 0, 0, 0, 0, 0, 0) != ((1 << 48) | 1)) {
         throw StateError('Holder planner ABI mismatch.');
       }
-      return call;
+      // One fresh candidate with all carriers authorized and busy.
+      final busy = call(0x7fff, 0, 0, 0, 0, 0, 0, 0);
+      if (busy != _all && busy != ((1 << 48) | _all)) {
+        throw StateError('Holder planner capacity ABI mismatch.');
+      }
+      return (batch: call, honorsBusy: busy == _all);
     }
     return null;
   }
@@ -105,7 +125,7 @@ final class HolderPlan {
   static HolderPlan compatibilityForTesting(List<HolderCandidate> rows) =>
       _select(rows, null);
 
-  static HolderPlan _select(List<HolderCandidate> rows, _Batch? native) {
+  static HolderPlan _select(List<HolderCandidate> rows, _Planner? native) {
     final n = rows.length;
     if (n > capacity) throw RangeError.range(n, 0, capacity);
     for (final row in rows) {
@@ -121,11 +141,13 @@ final class HolderPlan {
     if (native == null) return _compat(rows);
     int pair(int first) {
       if (first >= n) return 0;
-      final low = rows[first]._packed;
-      return first + 1 == n ? low : low | (rows[first + 1]._packed << 32);
+      final low = rows[first]._packed(native.honorsBusy);
+      return first + 1 == n
+          ? low
+          : low | (rows[first + 1]._packed(native.honorsBusy) << 32);
     }
 
-    final bits = native(
+    final bits = native.batch(
       pair(0),
       pair(2),
       pair(4),
@@ -146,7 +168,7 @@ final class HolderPlan {
       final row = rows[i];
       final offered = selected.carriers(i);
       if (offered & ~(row.policy & row.reachable & row.enabled) != 0 ||
-          (i == first && (row.failing || (offered == 0 && !row.otherRoute)))) {
+          (i == first && !row._canLead(offered))) {
         throw StateError('Holder plan expanded a route.');
       }
     }
@@ -161,7 +183,7 @@ final class HolderPlan {
       final row = rows[i];
       final allowed = row.reachable & row.policy & row.enabled;
       bits |= allowed << (3 * i);
-      if (row.failing || (allowed == 0 && !row.otherRoute)) continue;
+      if (!row._canLead(allowed)) continue;
       final elapsed = row.heardAgo;
       final priority = allowed & row.relay & ~row.busy != 0
           ? 0

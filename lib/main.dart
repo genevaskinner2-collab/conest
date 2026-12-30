@@ -22320,7 +22320,7 @@ Future<String?> bulkSaveAttachments(
 /// first member). Each tile reuses `_AttachmentRow` so the existing Pause /
 /// Save / Copy actions stay one-tile-deep.
 class _AlbumBubble extends StatelessWidget {
-  const _AlbumBubble({
+  _AlbumBubble({
     required this.firstIndex,
     this.conversationGroupId,
     this.conversationPeerDeviceId,
@@ -22339,8 +22339,9 @@ class _AlbumBubble extends StatelessWidget {
     this.onForwardAlbum,
     this.selectedIds = const <String>{},
     this.onToggleMember,
-  });
+  }) : _owner = controller.appModeOwner;
 
+  final Object? _owner;
   final int firstIndex;
   final List<ChatMessage> members;
   final String? conversationGroupId;
@@ -22431,16 +22432,25 @@ class _AlbumBubble extends StatelessWidget {
   }
 
   Future<void> _onAlbumMenu(String? value) async {
+    if (_owner == null || !identical(_owner, controller.appModeOwner)) return;
     final albumId = members.isNotEmpty ? members.first.albumId : null;
+    final chat = conversationGroupId ?? conversationPeerDeviceId;
+    if (chat == null || albumId == null) return;
+    AlbumSelection selection() => AlbumSelection(
+      controller,
+      chatId: chat,
+      group: conversationGroupId != null,
+      members: members,
+    );
     switch (value) {
       case 'select':
         onToggleSelection?.call(members);
       case 'forward':
         await onForwardAlbum?.call(members);
       case 'cancel':
-        if (albumId != null) await controller.cancelAlbum(albumId);
+        await controller.cancelAlbum(albumId, selection: selection());
       case 'delete':
-        if (albumId != null) await controller.deleteAlbum(albumId);
+        await controller.deleteAlbum(albumId, selection: selection());
     }
   }
 

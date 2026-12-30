@@ -4,10 +4,13 @@ import 'dart:io';
 import 'package:conest/src/external_attachment.dart';
 import 'package:conest/src/file_metadata_consent.dart';
 import 'package:conest/src/matrix_service.dart';
+import 'package:conest/src/matrix_timeline.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _UploadApi implements MatrixNativeApi {
   final uploads = <Map<String, Object?>>[];
+  final operations = <String>[];
+  bool replies = false;
   final entered = Completer<void>();
   Completer<void>? release;
   bool fail = false;
@@ -24,6 +27,12 @@ class _UploadApi implements MatrixNativeApi {
     switch (op) {
       case 'login_password':
         return {'userId': '@me:x', 'deviceId': 'd', 'accessToken': 't'};
+      case 'start_sync':
+        return {
+          'messageCommands': 1,
+          'threads': 1,
+          if (replies) 'attachmentReplies': 1,
+        };
       case 'rooms':
         return {
           'rooms': [
@@ -31,6 +40,8 @@ class _UploadApi implements MatrixNativeApi {
           ],
         };
       case 'send_file':
+      case 'send_file_reply':
+        operations.add(op);
         uploads.add(parameters);
         entered.complete();
         await release?.future;
@@ -50,13 +61,15 @@ void main() {
   late MatrixClientService client;
   var partial = true;
   var noCopy = false;
+  void Function()? cleaned;
 
-  Future<void> start() async {
+  Future<void> start({bool replies = false}) async {
     root = await Directory.systemTemp.createTemp('conest-matrix-upload-');
     addTearDown(() => root.delete(recursive: true));
     clean = File('${root.path}/clean.tmp');
     original = await File('${root.path}/private.jpg').writeAsString('original');
-    api = _UploadApi();
+    api = _UploadApi()..replies = replies;
+    cleaned = null;
     partial = true;
     noCopy = false;
     client = MatrixClientService(
@@ -69,7 +82,9 @@ void main() {
             throw FileMetadataException(name, partial: partial);
           }
           if (noCopy) return null;
-          return (await clean.writeAsString('redacted')).path;
+          await clean.writeAsString('redacted');
+          cleaned?.call();
+          return clean.path;
         },
         rename: (_) => 'alias.jpg',
       ),
@@ -82,15 +97,137 @@ void main() {
     );
   }
 
-  Future<String?> send(Future<bool> Function(bool partial) confirm) =>
-      client.sendFile(
-        '!r:x',
-        path: original.path,
-        name: 'private.jpg',
-        mimeType: 'image/jpeg',
-        visible: () => true,
-        confirm: confirm,
+  Future<String?> send(
+    Future<bool> Function(bool partial) confirm, {
+    MatrixTimelineItem? replyTo,
+    MatrixThreadReply? thread,
+  }) => client.sendFile(
+    '!r:x',
+    path: original.path,
+    name: 'private.jpg',
+    mimeType: 'image/jpeg',
+    replyTo: replyTo,
+    thread: thread,
+    visible: () => true,
+    confirm: confirm,
+  );
+
+  MatrixTimelineItem message(String id, {String? thread}) {
+    final timeline = client.timeline('!r:x');
+    timeline.appendAll([
+      {
+        'event_id': id,
+        'sender': '@other:x',
+        'type': 'm.room.message',
+        'origin_server_ts': 1,
+        'content': {
+          'body': 'original',
+          'msgtype': 'm.text',
+          if (thread != null)
+            'm.relates_to': {'rel_type': 'm.thread', 'event_id': thread},
+        },
+      },
+    ]);
+    return timeline[id]!;
+  }
+
+  test(
+    'Matrix attachment reply sends only the approved partial copy',
+    () async {
+      await start(replies: true);
+      final target = message(r'$parent');
+      final sent = await send((partial) async => partial, replyTo: target);
+      expect(sent, r'$sent');
+      expect(api.operations, ['send_file_reply']);
+      expect(api.uploads.single, {
+        'roomId': '!r:x',
+        'kind': 'reply',
+        'target': r'$parent',
+        'path': clean.path,
+        'name': 'alias.jpg',
+        'mimeType': 'image/jpeg',
+      });
+      expect(await clean.exists(), isFalse);
+      expect(await original.readAsString(), 'original');
+    },
+  );
+
+  test('Matrix attachment reply capability cannot cross a login', () async {
+    await start(replies: true);
+    final old = message(r'$parent');
+    expect(client.canReplyWithAttachment('!r:x', replyTo: old), isTrue);
+    await client.signOut();
+    api.replies = false;
+    await client.signInWithPassword(
+      homeserver: 'https://x',
+      user: 'a',
+      password: 'p',
+    );
+    final next = message(r'$parent');
+    for (final target in [old, next]) {
+      expect(client.canReplyWithAttachment('!r:x', replyTo: target), isFalse);
+      expect(
+        await send((_) async => fail('unavailable target'), replyTo: target),
+        isNull,
       );
+    }
+    expect(api.operations, isEmpty);
+    await send((_) async => true);
+    expect(api.operations, ['send_file']);
+  });
+
+  for (final changed in ['edit', 'copy', 'thread root', 'thread child']) {
+    test(
+      'Matrix attachment retires a changed target during $changed',
+      () async {
+        await start(replies: true);
+        final parent = message(r'$parent');
+        final timeline = client.timeline('!r:x');
+        final thread = changed.startsWith('thread')
+            ? MatrixThreadReply.select(
+                timeline,
+                message(r'$child', thread: parent.eventId),
+              )!
+            : null;
+        void update() => timeline.appendAll([
+          {
+            'event_id': r'$edit',
+            'sender': '@other:x',
+            'type': 'm.room.message',
+            'origin_server_ts': 2,
+            'content': {
+              'm.new_content': {'msgtype': 'm.text', 'body': 'changed'},
+              'm.relates_to': {
+                'rel_type': 'm.replace',
+                'event_id': changed == 'thread child'
+                    ? r'$child'
+                    : parent.eventId,
+              },
+            },
+          },
+        ]);
+        var reviews = 0;
+        final result = await send(
+          (_) async {
+            reviews++;
+            if (changed == 'copy') {
+              cleaned = update;
+            } else {
+              update();
+            }
+            return true;
+          },
+          replyTo: thread == null ? parent : null,
+          thread: thread,
+        );
+        expect(reviews, 1);
+        expect(result, isNull);
+        expect(api.uploads, isEmpty);
+        expect(await clean.exists(), isFalse);
+        expect(await original.readAsString(), 'original');
+      },
+    );
+  }
 
   for (final fail in [true, false]) {
     test(

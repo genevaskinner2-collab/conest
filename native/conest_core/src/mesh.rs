@@ -3,6 +3,61 @@
 
 pub const CAPACITY: u8 = 16;
 
+/// One local physical resource, regardless of which protocol opens it.
+/// A pending open counts as held until its connector and close complete.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RadioAction {
+    Refuse,
+    Open,
+    Wait,
+    Release,
+    Handoff,
+    Quarantine,
+}
+
+pub const RADIO_WAITERS: u8 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RadioSlot {
+    pub resources: u8,
+    pub waiting: u8,
+    pub held: bool,
+    pub uncertain: bool,
+}
+
+impl RadioSlot {
+    pub fn decide(self, finished: bool, current: bool, confirmed: bool) -> RadioAction {
+        use RadioAction::*;
+        if self.resources > CAPACITY
+            || self.waiting > RADIO_WAITERS
+            || self.uncertain
+            || (self.held && self.resources == 0)
+            || (!self.held && self.waiting != 0)
+        {
+            return Refuse;
+        }
+        if finished {
+            if !self.held || !current {
+                return Refuse;
+            }
+            if !confirmed {
+                return Quarantine;
+            }
+            return if self.waiting == 0 { Release } else { Handoff };
+        }
+        if current || confirmed {
+            return Refuse;
+        }
+        if self.held && self.waiting < RADIO_WAITERS {
+            Wait
+        } else if !self.held && self.resources < CAPACITY {
+            Open
+        } else {
+            Refuse
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BudgetSlot {
     Reuse,
@@ -78,6 +133,54 @@ pub enum ForwardSide {
     Destination,
     Request,
     Reply,
+}
+
+/// A missing report leaves the normal pass-on delay in effect. Only a
+/// current report can say that the sibling did not hear a particular peer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReachEvidence {
+    Discard,
+    Unheard,
+    Heard(i64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReachReport {
+    pub contacts_allowed: bool,
+    pub current_link: bool,
+    pub confirmed: bool,
+    pub same_pairing: bool,
+}
+
+impl ReachReport {
+    pub fn evidence(
+        self,
+        elapsed_us: i64,
+        heard_seconds: Option<i64>,
+        window_us: i64,
+    ) -> ReachEvidence {
+        if !self.contacts_allowed
+            || !self.current_link
+            || !self.confirmed
+            || !self.same_pairing
+            || window_us <= 0
+            || !(0..=window_us).contains(&elapsed_us)
+        {
+            return ReachEvidence::Discard;
+        }
+        let Some(seconds) = heard_seconds else {
+            return ReachEvidence::Unheard;
+        };
+        if !(0..=86_400).contains(&seconds) {
+            return ReachEvidence::Discard;
+        }
+        let age = seconds * 1_000_000;
+        if age > window_us - elapsed_us {
+            ReachEvidence::Unheard
+        } else {
+            ReachEvidence::Heard(elapsed_us + age)
+        }
+    }
 }
 
 /// A holder may use a public hint for an unknown destination. A listed
@@ -710,6 +813,88 @@ impl FrameWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_handoff_needs_the_current_owner_and_a_confirmed_close() {
+        use RadioAction::*;
+        for resources in 0..=CAPACITY + 1 {
+            for waiting in 0..=RADIO_WAITERS + 1 {
+                let slot = RadioSlot {
+                    resources,
+                    waiting,
+                    held: true,
+                    uncertain: false,
+                };
+                let valid = (1..=CAPACITY).contains(&resources) && waiting <= RADIO_WAITERS;
+                let expected = if !valid {
+                    Refuse
+                } else if waiting == 0 {
+                    Release
+                } else {
+                    Handoff
+                };
+                assert_eq!(slot.decide(true, true, true), expected);
+                assert_eq!(slot.decide(true, false, true), Refuse);
+                assert_eq!(
+                    slot.decide(true, true, false),
+                    if valid { Quarantine } else { Refuse }
+                );
+                assert_eq!(
+                    slot.decide(false, false, false),
+                    if valid && waiting < RADIO_WAITERS {
+                        Wait
+                    } else {
+                        Refuse
+                    }
+                );
+                let blocked = RadioSlot {
+                    uncertain: true,
+                    ..slot
+                };
+                assert_eq!(blocked.decide(false, false, false), Refuse);
+                assert_eq!(blocked.decide(true, true, true), Refuse);
+                let vacant = RadioSlot {
+                    held: false,
+                    ..slot
+                };
+                assert_eq!(
+                    vacant.decide(false, false, false),
+                    if waiting == 0 && resources < CAPACITY {
+                        Open
+                    } else {
+                        Refuse
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_current_report_can_expedite_or_prefer_a_sibling() {
+        use ReachEvidence::{Discard, Heard, Unheard};
+        let active = ReachReport {
+            contacts_allowed: true,
+            current_link: true,
+            confirmed: true,
+            same_pairing: true,
+        };
+        let window = 900_000_000;
+        assert_eq!(active.evidence(0, None, window), Unheard);
+        assert_eq!(active.evidence(0, Some(0), window), Heard(0));
+        assert_eq!(active.evidence(1_000_000, Some(899), window), Heard(window));
+        assert_eq!(active.evidence(1_000_001, Some(899), window), Unheard);
+        assert_eq!(active.evidence(window + 1, None, window), Discard);
+        assert_eq!(active.evidence(-1, Some(0), window), Discard);
+        assert_eq!(active.evidence(0, Some(-1), window), Discard);
+        assert_eq!(active.evidence(0, Some(86_401), window), Discard);
+        assert_eq!(active.evidence(0, None, 0), Discard);
+        assert_eq!(active.evidence(i64::MAX, Some(1), i64::MAX), Unheard);
+        let retired = ReachReport {
+            current_link: false,
+            ..active
+        };
+        assert_eq!(retired.evidence(0, None, window), Discard);
+    }
 
     #[test]
     fn quota_changes_keep_latest_debits_and_cannot_mint_tokens() {

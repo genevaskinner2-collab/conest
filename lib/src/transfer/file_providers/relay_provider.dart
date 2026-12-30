@@ -273,6 +273,7 @@ extension _RelayProvider on MessengerController {
   /// A permission that was withdrawn and then granted again cannot revive
   /// work from before the withdrawal. A fresh request rechecks the grant.
   void _reviewRelayPermissions({String? peerId}) {
+    _reviewRelayPrefix(peerId);
     if (!_fileRoutesActive) return;
     bool matches(String id) => peerId == null || id == peerId;
     for (final id in _leavingBlobs) {
@@ -286,14 +287,8 @@ extension _RelayProvider on MessengerController {
     for (final recovery in _recoveringRelaySpools.values) {
       if (!matches(recovery.peer)) continue;
       final session = recovery.session;
-      final current = _relayContact(recovery.peer);
-      if (!_blobUploadAllowed ||
-          !identical(_transferSessionById(session.id), session) ||
-          current == null ||
-          !_transferRecipientMatches(session, current) ||
-          current.signingPublicKeyBase64 !=
-              session.relayBlobOffer?['peerSigningKey'] ||
-          !_relayPolicyAllows(current, session.attachment.sizeBytes)) {
+      if (!identical(_transferSessionById(session.id), session) ||
+          _recoveryContact(session) == null) {
         recovery.stop();
       }
     }
@@ -523,25 +518,36 @@ extension _RelayProvider on MessengerController {
         (route) => _registeredRelayRoute(resume!.previous, route),
       ),
     };
-    final candidate = session.copyWith(relayBlobOffer: saved);
-    await _publishVaultDecision(
-      current: () =>
-          !_disposed &&
-          identical(_outboundAttachments[id], state) &&
-          identical(_transferSessionById(id), session),
-      withinWindow: permitted,
-      apply: (source) {
-        final sessions = source.transferSessions.toList(growable: false);
-        final index = sessions.indexWhere((value) => identical(value, session));
-        if (index < 0) {
-          throw const TransportSendCancelled('Relay transfer changed.');
-        }
-        sessions[index] = candidate;
-        return source.copyWith(transferSessions: sessions);
-      },
+    await _publishRelaySession(
+      state,
+      session,
+      session.copyWith(relayBlobOffer: saved),
+      permitted,
     );
     return saved;
   }
+
+  Future<void> _publishRelaySession(
+    _OutboundAttachmentState state,
+    TransferSession session,
+    TransferSession candidate,
+    bool Function() permitted,
+  ) => _publishVaultDecision(
+    current: () =>
+        !_disposed &&
+        identical(_outboundAttachments[session.id], state) &&
+        identical(_transferSessionById(session.id), session),
+    withinWindow: permitted,
+    apply: (source) {
+      final sessions = source.transferSessions.toList(growable: false);
+      final index = sessions.indexWhere((value) => identical(value, session));
+      if (index < 0) {
+        throw const TransportSendCancelled('Relay transfer changed.');
+      }
+      sessions[index] = candidate;
+      return source.copyWith(transferSessions: sessions);
+    },
+  );
 
   void _noteRelayCopyAnnounced(
     _OutboundAttachmentState state,
@@ -1505,6 +1511,72 @@ extension _RelayProvider on MessengerController {
     }
   }
 
+  TransferSession? _relayPrefixSession(
+    _OutboundAttachmentState state,
+    ContactRecord contact,
+  ) {
+    final descriptor = state.descriptor;
+    final session = _transferSessionById(descriptor.id);
+    if (session == null ||
+        session.relayBlobOffer != null ||
+        session.state == TransferState.canceled ||
+        session.state == TransferState.completed ||
+        session.direction != TransferDirection.outbound ||
+        session.sourceKind != TransferSourceKind.privateSpool ||
+        session.sourcePath != null ||
+        session.chatDeviceId != null ||
+        session.relativePath !=
+            p.join('spool', '${attachmentStorageKey(descriptor.id)}.bin') ||
+        state.sourceKind != TransferSourceKind.privateSpool ||
+        state.promoted ||
+        state.servesOwnDevice ||
+        session.messageId != state.messageId ||
+        session.peerDeviceIds.singleOrNull != contact.deviceId ||
+        contact.deviceId != state.peerDeviceId ||
+        contact.signingPublicKeyBase64 == null ||
+        session.recipientBinding == null ||
+        !_transferRecipientMatches(session, contact) ||
+        descriptor.chunkSize != MessengerController._attachmentChunkSize) {
+      return null;
+    }
+    final file = session.attachment;
+    if (file.id != descriptor.id ||
+        file.protocolVersion != descriptor.protocolVersion ||
+        file.chunkSize != descriptor.chunkSize ||
+        file.chunkCount != descriptor.chunkCount ||
+        file.sizeBytes != descriptor.sizeBytes ||
+        file.fileHashBase64 != descriptor.fileHashBase64 ||
+        file.noncePrefixBase64 != descriptor.noncePrefixBase64 ||
+        file.encryptionKeyBase64 != descriptor.encryptionKeyBase64) {
+      return null;
+    }
+    return session;
+  }
+
+  Future<void> _saveRelayPrefix(
+    _OutboundAttachmentState state,
+    ContactRecord contact,
+    Map<String, dynamic> progress,
+    bool Function() permitted,
+  ) async {
+    final session = _relayPrefixSession(state, contact);
+    if (session == null || !permitted()) return;
+    try {
+      await _publishRelaySession(
+        state,
+        session,
+        session.copyWith(relayUploadProgress: progress),
+        permitted,
+      );
+    } catch (error) {
+      // Missing progress costs a later PUT. A complete copy still needs
+      // its own successful durable publication before announcement.
+      if (permitted()) {
+        appendDebugLog('Relay upload checkpoint failed: ${error.runtimeType}');
+      }
+    }
+  }
+
   Future<void> _uploadRelayCopy(
     ContactRecord contact,
     _OutboundAttachmentState state, {
@@ -1570,15 +1642,34 @@ extension _RelayProvider on MessengerController {
               previous!,
               saved: _transferSessionById(id)?.relayBlobOffer,
             );
+      final readSecret = deriveReadSecret(
+        base64Decode(descriptor.encryptionKeyBase64),
+        id,
+      );
+      final partialSession = resume == null
+          ? _relayPrefixSession(state, peer)
+          : null;
+      final progress = partialSession == null
+          ? null
+          : RelayUploadProgress.open(
+              file: descriptor,
+              messageId: state.messageId,
+              recipientBinding: partialSession.recipientBinding!,
+              signingKey: peer.signingPublicKeyBase64!,
+              secret: readSecret,
+              saved: partialSession.relayUploadProgress,
+            );
       final nowMs = _now().millisecondsSinceEpoch;
       final plan = RelayUploadPlan(
         me.configuredRelays,
         _readyUploadPin,
         peerHints: peer.routeHints,
         priorFailures: _blobAttempts[id] ?? 0,
-        reusable: resume == null
-            ? null
-            : (relay, pin) => resume.canProbe(relay, pin, nowMs),
+        reusable: resume != null
+            ? (relay, pin) => resume.canProbe(relay, pin, nowMs)
+            : progress != null && progress.hasStamps
+            ? (relay, pin) => progress.canProbe(relay, pin, nowMs)
+            : null,
       );
       final relays = plan.standby == null
           ? plan.pins
@@ -1595,10 +1686,6 @@ extension _RelayProvider on MessengerController {
       _forgetRelayExpiry(id);
       _leftBlobs[id] = leftNow;
       if (_appInForeground) _scheduleTransferVisualUpdate();
-      final readSecret = deriveReadSecret(
-        base64Decode(descriptor.encryptionKeyBase64),
-        id,
-      );
       // A receiver that was slow is back when it fetches a block after
       // the upload began; one that had not started, when it starts.
       bool receiverBack() => midTransfer
@@ -1626,18 +1713,79 @@ extension _RelayProvider on MessengerController {
         if (_appInForeground) _scheduleTransferVisualUpdate();
       }
 
+      ({int start, List<String> names, List<EncryptedAttachmentBlock> blocks})?
+      prepared;
       for (var index = 0; index < descriptor.effectiveChunkCount; index++) {
         // Stops when the receiver started after all, or the network or
         // energy state no longer allows it.
         if (working.isEmpty || !permitted()) {
           return;
         }
+        if (index > 0 && progress != null && progress.nextCheckpoint == index) {
+          // A pipelined PUT may still own the last position. Never save
+          // it until it is accepted, even when its bytes are on the wire.
+          final prior = outstanding;
+          if (prior != null) {
+            outstanding = null;
+            if (!await prior || !permitted()) return;
+            advanced(index);
+          }
+          final checkpoint = progress.checkpoint(
+            index,
+            working.where(registered),
+            leftNow,
+            _now().millisecondsSinceEpoch,
+          );
+          if (checkpoint != null) {
+            await _saveRelayPrefix(state, peer, checkpoint, permitted);
+            if (!permitted()) return;
+          }
+        }
+        if (prepared != null &&
+            index >= prepared.start + prepared.names.length) {
+          prepared = null;
+        }
+        // After a restart, obtain exact ciphertext names from the ordinary
+        // worker. A missing object uses the same prepared bytes for PUT.
+        if (prepared == null && progress != null && progress.hasStamps) {
+          final batch = progress.batch(
+            index,
+            working,
+            _now().millisecondsSinceEpoch,
+          );
+          if (batch > 0) {
+            final names = <String>[];
+            final blocks = <EncryptedAttachmentBlock>[];
+            for (var offset = 0; offset < batch; offset++) {
+              blocks.add(
+                await _readOutboundAttachmentBlock(
+                  state,
+                  index + offset,
+                  onBlobHash: names.add,
+                ),
+              );
+              if (!permitted()) return;
+            }
+            prepared = (start: index, names: names, blocks: blocks);
+          }
+        }
+        // A pending network call needs the names and its own block only.
+        // Release the rest of the batch before reading the next one.
+        final batch = prepared == null
+            ? null
+            : (start: prepared.start, names: prepared.names);
         late final String name;
-        final block = await _readOutboundAttachmentBlock(
-          state,
-          index,
-          onBlobHash: (hash) => name = hash,
-        );
+        final EncryptedAttachmentBlock block;
+        if (batch == null) {
+          block = await _readOutboundAttachmentBlock(
+            state,
+            index,
+            onBlobHash: (hash) => name = hash,
+          );
+        } else {
+          name = batch.names[index - batch.start];
+          block = prepared!.blocks[index - batch.start];
+        }
         blobHashes.add(name);
         plainHashes.add(block.hash);
         Future<bool> put(PeerEndpoint relay, {bool overlapping = false}) async {
@@ -1647,29 +1795,55 @@ extension _RelayProvider on MessengerController {
             // change. Recheck after those awaits and before each upload.
             if (!permitted() || !registered(relay)) return false;
             _registerHiddenRoute(relay);
-            if (resume != null) {
-              bool live() => permitted() && registered(relay);
-              final expiry = await resume.confirmed(
-                relay: relay,
-                pin: relays[relay]!,
-                index: index,
-                hash: name,
-                secret: readSecret,
-                permitted: live,
-                nowMs: () => _now().millisecondsSinceEpoch,
-                lookup: (hashes) => _relayClient.hasBlobs(
-                  host: relay.host,
-                  port: relay.port,
-                  protocol: relay.protocol,
-                  hashes: hashes,
-                  secret: readSecret,
-                  expectedIdentityPublicKeyBase64: relays[relay],
-                  stillAllowed: live,
-                ),
-              );
+            if (resume != null || batch != null) {
+              bool live() {
+                if (!permitted() || !registered(relay)) return false;
+                if (batch == null) return true;
+                final current = _acceptedFileRecipient(state.recipient);
+                return current != null &&
+                    _relayPrefixSession(state, current) != null;
+              }
+
+              int now() => _now().millisecondsSinceEpoch;
+              Future<Set<String>> lookup(List<String> hashes) =>
+                  _relayClient.hasBlobs(
+                    host: relay.host,
+                    port: relay.port,
+                    protocol: relay.protocol,
+                    hashes: hashes,
+                    secret: readSecret,
+                    expectedIdentityPublicKeyBase64: relays[relay],
+                    stillAllowed: live,
+                  );
+              final expiry = resume != null
+                  ? await resume.confirmed(
+                      relay: relay,
+                      pin: relays[relay]!,
+                      index: index,
+                      hash: name,
+                      secret: readSecret,
+                      permitted: live,
+                      nowMs: now,
+                      lookup: lookup,
+                    )
+                  : await progress!.confirmed(
+                      relay: relay,
+                      pin: relays[relay]!,
+                      index: index,
+                      hash: name,
+                      start: batch!.start,
+                      names: batch.names,
+                      permitted: live,
+                      nowMs: now,
+                      lookup: lookup,
+                    );
               if (!live()) return false;
               if (expiry != null && expiry > _now().millisecondsSinceEpoch) {
-                leftNow.note(relay.routeKey, name);
+                if (resume != null) {
+                  leftNow.note(relay.routeKey, name);
+                } else {
+                  progress!.noteReused(relay.routeKey);
+                }
                 leftNow.noteExpiry(relay.routeKey, expiry);
                 return accepted = true;
               }
@@ -1680,6 +1854,7 @@ extension _RelayProvider on MessengerController {
             if (ownerToken == null || grant == null) return false;
             final until = grant.expiry;
             leftNow.note(relay.routeKey, name);
+            var dated = false;
             accepted = await _relayClient.putBlob(
               ownerToken: ownerToken,
               timeout: grant.timeout,
@@ -1699,9 +1874,11 @@ extension _RelayProvider on MessengerController {
                   throw const FormatException('Invalid relay expiry.');
                 }
                 leftNow.noteExpiry(relay.routeKey, expiry);
+                dated = true;
               },
               expectedIdentityPublicKeyBase64: relays[relay],
             );
+            if (accepted && !dated) progress?.withoutExpiry(relay.routeKey);
             return accepted;
           } catch (error) {
             appendDebugLog('Blob upload failed: ${error.runtimeType}');
@@ -1826,6 +2003,7 @@ extension _RelayProvider on MessengerController {
       if (attached() && identical(_leftBlobs[id], leftNow)) {
         announced = true;
         leftNow.announcement = announcement;
+        progress?.announced(leftNow, announcement);
         final partial = leftNow.takePartial(announcement.relays.toSet());
         partial.preserve(previous);
         if (partial.uploads.isNotEmpty) {

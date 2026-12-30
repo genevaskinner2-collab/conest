@@ -274,6 +274,10 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
     _loginOperation = null;
     _enterPhone = false;
     _error = null;
+    _clearSignInFields();
+  }
+
+  void _clearSignInFields() {
     _phone.clear();
     _email.clear();
     _code.clear();
@@ -493,26 +497,48 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
         child: Text(label),
       ),
     );
-    void enterPhone() {
+    void togglePhone() {
       if (!_visible(view) || _busy) return;
       setState(() {
         _view = Object();
-        _enterPhone = true;
+        _enterPhone = !_enterPhone;
+        _error = null;
+        _clearSignInFields();
       });
     }
+
+    Widget phoneChoice() => TextButton(
+      key: ValueKey(
+        _enterPhone ? 'telegram-cancel-phone' : 'telegram-back-to-phone',
+      ),
+      onPressed: _busy ? null : togglePhone,
+      child: Text(_enterPhone ? l10n.actionCancel : l10n.telegramPhoneField),
+    );
+
+    Widget requestCode() => TextButton(
+      key: const ValueKey('telegram-request-code'),
+      onPressed: _busy
+          ? null
+          : () => _run(
+              view,
+              () => client.requestAnotherCode(challenge!),
+              signIn: true,
+            ),
+      child: Text(l10n.uiRequestAgain7B0434),
+    );
 
     Future<void> requestQr() => _run(view, () {
       // Going back to the QR from manual phone entry can leave TDLib on
       // the same waitQr stage. Retire that phone control immediately.
       if (_enterPhone) _view = Object();
       _enterPhone = false;
-      _phone.clear();
-      _code.clear();
+      _clearSignInFields();
       return client.requestQrLogin(revision: challenge);
     }, signIn: true);
 
+    final step = _enterPhone ? TgAuth.waitPhone : client.auth;
     return [
-      switch (_enterPhone ? TgAuth.waitPhone : client.auth) {
+      switch (step) {
         TgAuth.starting => ListTile(
           dense: true,
           contentPadding: EdgeInsets.zero,
@@ -540,11 +566,6 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
               l10n.actionContinue,
               const ValueKey('telegram-phone-continue'),
               () => client.submitPhone(_phone.text, revision: challenge),
-            ),
-            TextButton(
-              key: const ValueKey('telegram-qr-login'),
-              onPressed: _busy ? null : requestQr,
-              child: Text(l10n.telegramQrLogin),
             ),
           ],
         ),
@@ -586,6 +607,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
                 return client.submitEmailCode(challenge!, code);
               },
             ),
+            if (client.canRequestAnotherCode) requestCode(),
           ],
         ),
         TgAuth.waitCode => Column(
@@ -606,11 +628,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
                 return client.submitCode(code, revision: challenge);
               },
             ),
-            TextButton(
-              key: const ValueKey('telegram-qr-login'),
-              onPressed: _busy ? null : requestQr,
-              child: Text(l10n.telegramQrLogin),
-            ),
+            if (client.canRequestAnotherCode) requestCode(),
           ],
         ),
         TgAuth.waitPassword => Column(
@@ -646,11 +664,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
                 ),
               ),
             Text(l10n.telegramQrHint, style: theme.textTheme.bodySmall),
-            TextButton(
-              key: const ValueKey('telegram-back-to-phone'),
-              onPressed: _busy ? null : enterPhone,
-              child: Text(l10n.telegramPhoneField),
-            ),
+            phoneChoice(),
           ],
         ),
         TgAuth.noAccount => Column(
@@ -660,11 +674,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
               l10n.telegramNoAccount,
               key: const ValueKey('telegram-no-account'),
             ),
-            TextButton(
-              key: const ValueKey('telegram-back-to-phone'),
-              onPressed: _busy ? null : enterPhone,
-              child: Text(l10n.telegramPhoneField),
-            ),
+            phoneChoice(),
           ],
         ),
         TgAuth.ready => Column(
@@ -832,7 +842,20 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
           ],
         ),
       },
-      if (authError != null)
+      if (step == TgAuth.waitPhone || client.canCorrectLoginNumber)
+        Wrap(
+          children: [
+            if (client.canCorrectLoginNumber) phoneChoice(),
+            TextButton(
+              key: const ValueKey('telegram-qr-login'),
+              onPressed: _busy ? null : requestQr,
+              child: Text(l10n.telegramQrLogin),
+            ),
+          ],
+        ),
+      if (authError != null &&
+          (!client.canCorrectLoginNumber ||
+              _enterPhone == authError.startsWith('PHONE_NUMBER_')))
         Text(
           authError,
           key: const ValueKey('telegram-auth-error'),

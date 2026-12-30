@@ -267,6 +267,82 @@ void main() {
       },
     );
 
+    for (final replaced in [false, true]) {
+      test('pause after eviction preserves replacement=$replaced', () async {
+        final playing = toggle();
+        await player.started.future;
+        player.playbackVolume = 0;
+        player.progress.add(const Duration(milliseconds: 25));
+        expect(playback.playing, isTrue);
+        await clip.delete();
+        if (replaced) player.playingItemId = 'other';
+
+        await toggle();
+        expect(playback.busy, isFalse);
+        expect(playback.playing, isFalse);
+        expect(player.isPlaying, replaced);
+        expect(player.playingItemId, replaced ? 'other' : null);
+        expect(opened(), isEmpty);
+        if (replaced) player.released.complete();
+        await playing;
+        await expectLater(toggle(), throwsStateError);
+      });
+    }
+
+    test('hidden pause drops listeners without stopping a new item', () async {
+      final playing = toggle();
+      await player.started.future;
+      player.playbackVolume = 0;
+      player.progress.add(const Duration(milliseconds: 25));
+      expect(playback.playing, isTrue);
+      expect(player.progress.hasListener, isTrue);
+
+      final pausing = toggle();
+      expect(playback.busy, isTrue);
+      visible = false;
+      player.playingItemId = 'other';
+      await pausing;
+      expect(player.progress.hasListener, isFalse);
+      expect(playback.busy, isFalse);
+      expect(playback.playing, isFalse);
+      player.playbackVolume = 1;
+      player.progress.add(const Duration(seconds: 1));
+      player.released.complete();
+      await playing;
+      expect(player.isPlaying, isTrue);
+      expect(player.playingItemId, 'other');
+      expect(opened(), isEmpty);
+    });
+
+    for (final event in ['invalid header', 'hidden']) {
+      test('music pause retires owned audio after $event', () async {
+        await clip.writeAsBytes(ogg());
+        Future<void> music() => playback.toggle(
+          root: root.path,
+          path: clip.path,
+          music: true,
+          service: () => player,
+          current: () => visible,
+          opened: () async => fail('Muted playback must not send a receipt'),
+        );
+
+        final playing = music();
+        await player.started.future;
+        player.playbackVolume = 0;
+        player.progress.add(const Duration(milliseconds: 25));
+        expect(playback.playing, isTrue);
+        if (event == 'invalid header') await clip.writeAsBytes([1, 2, 3]);
+        final pausing = music();
+        if (event == 'hidden') visible = false;
+        await pausing;
+        expect(player.isPlaying, isFalse);
+        expect(player.playingItemId, isNull);
+        expect(playback.busy, isFalse);
+        expect(playback.playing, isFalse);
+        await playing;
+      });
+    }
+
     test(
       'files outside this login are refused before the player starts',
       () async {

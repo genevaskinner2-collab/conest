@@ -1,8 +1,11 @@
 import 'dart:async';
 
 import 'package:conest/src/conest_theme.dart';
+import 'package:conest/src/external_attachment.dart';
+import 'package:conest/src/file_metadata_consent.dart';
 import 'package:conest/src/matrix_service.dart';
 import 'package:conest/src/ui/courier_chat.dart';
+import 'package:conest/src/ui/file_metadata_consent.dart';
 import 'package:conest/src/ui/matrix_room_screen.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -46,6 +49,8 @@ class _Native extends FakeMatrixNative {
   final joins = <String>[];
   bool messageCommands = false;
   bool threads = false;
+  bool attachmentReplies = false;
+  final files = <(String, Map<String, Object?>)>[];
   final commands = <Map<String, Object?>>[];
   bool privateRooms = false;
   bool reviewedLeave = false;
@@ -104,6 +109,7 @@ class _Native extends FakeMatrixNative {
       return {
         if (messageCommands) 'messageCommands': 1,
         if (threads) 'threads': 1,
+        if (attachmentReplies) 'attachmentReplies': 1,
         if (privateRooms) 'privateRooms': 1,
         if (localDrafts) 'localDrafts': 1,
         if (reviewedLeave) 'reviewedLeave': 1,
@@ -223,6 +229,9 @@ class _Native extends FakeMatrixNative {
       transactions.add(parameters['transaction'] as String);
       commands.add(parameters);
     }
+    if (op == 'send_file' || op == 'send_file_reply') {
+      files.add((op, parameters));
+    }
     if (op == 'join_address') joins.add(parameters['address'] as String);
     if (op == 'room_pins') pinRequests.add(parameters);
     final held = _held.remove(op);
@@ -249,9 +258,13 @@ Future<void> _login(MatrixClientService client) => client.signInWithPassword(
   password: 'fixture',
 );
 
-Future<MatrixClientService> _client(_Native native) async {
+Future<MatrixClientService> _client(
+  _Native native, {
+  ExternalAttachmentPolicy? uploadPolicy,
+}) async {
   final client = MatrixClientService(
     api: native,
+    uploadPolicy: uploadPolicy,
     store: () async => (path: '/store', passphrase: 'fixture'),
     onSession: (_) async {},
     notificationsAllowed: native.roomAlerts ? () => true : null,
@@ -1927,6 +1940,207 @@ void main() {
     expect(tester.widget<TextField>(field).controller!.text, isEmpty);
     expect(native.ops, isNot(contains('send_raw')));
   });
+
+  FilePickerResult attachment() => FilePickerResult([
+    PlatformFile(name: 'note.txt', path: '/fixture/note.txt', size: 2),
+  ]);
+  const removeParent = {
+    'event_id': r'$remove',
+    'sender': '@bob:test',
+    'type': 'm.room.redaction',
+    'redacts': r'$parent',
+    'origin_server_ts': 2,
+    'content': <String, dynamic>{},
+  };
+
+  for (final outcome in [
+    'sent',
+    'typed',
+    'failure',
+    'cancel',
+    'redacted',
+    'gap',
+    'room switch',
+    'edit',
+    'review approve',
+    'review decline',
+    'review redaction',
+  ]) {
+    testWidgets('Matrix targeted attachment handles $outcome', (tester) async {
+      final native = _Native()
+        ..messageCommands = true
+        ..attachmentReplies = true;
+      final review = outcome.startsWith('review');
+      final client = await _client(
+        native,
+        uploadPolicy: review
+            ? ExternalAttachmentPolicy(
+                clean: (_, name, {acceptPartial = false}) async =>
+                    throw FileMetadataException(name),
+                rename: (_) => 'approved.txt',
+              )
+            : null,
+      );
+      final edit = outcome == 'edit';
+      final message = {
+        ..._message,
+        'event_id': r'$parent',
+        if (edit) 'sender': client.userId!,
+      };
+      client.timeline(_roomId).appendAll([message]);
+      final picker = Completer<FilePickerResult?>();
+      await _show(tester, client, pick: () => picker.future);
+      await startTarget(tester, edit: edit);
+      if (edit) {
+        expect(tester.widget<IconButton>(fileButton).onPressed, isNull);
+        expect(native.files, isEmpty);
+        return;
+      }
+      expect(tester.widget<IconButton>(fileButton).onPressed, isNotNull);
+      await tester.tap(attach);
+      await tester.pump();
+      if (outcome == 'redacted' || outcome == 'gap') {
+        native.emit({
+          'type': 'timeline',
+          'roomId': _roomId,
+          if (outcome == 'gap') 'limited': true,
+          'events': [outcome == 'gap' ? message : removeParent],
+        });
+        await tester.pump();
+      } else if (outcome == 'room switch') {
+        await _show(tester, client, roomId: _otherId);
+      }
+      final submitted = [
+        'sent',
+        'typed',
+        'failure',
+        'review approve',
+      ].contains(outcome);
+      final upload = submitted ? native.hold('send_file_reply') : null;
+      picker.complete(outcome == 'cancel' ? null : attachment());
+      await tester.pump();
+      if (review) {
+        await tester.pumpAndSettle();
+        final dialog = find.byType(FileMetadataConsentDialog);
+        expect(dialog, findsOneWidget);
+        expect(native.files, isEmpty);
+        if (outcome == 'review redaction') {
+          native.emit({
+            'type': 'timeline',
+            'roomId': _roomId,
+            'events': [removeParent],
+          });
+        } else {
+          await tester.tap(
+            find.descendant(
+              of: dialog,
+              matching: find.byType(submitted ? FilledButton : TextButton),
+            ),
+          );
+        }
+        await tester.pump();
+      }
+      if (upload == null) {
+        expect(native.files, isEmpty);
+      } else {
+        final (operation, request) = native.files.single;
+        expect(operation, 'send_file_reply');
+        expect(request['roomId'], _roomId);
+        expect(request['kind'], 'reply');
+        expect(request['target'], r'$parent');
+        expect(request.containsKey('root'), isFalse);
+        expect(request['name'], review ? 'approved.txt' : 'note.txt');
+        if (outcome == 'typed') await tester.enterText(field, 'keep typing');
+        if (outcome == 'failure') {
+          upload.completeError(StateError('private upload details'));
+        } else {
+          upload.complete({'eventId': r'$file'});
+        }
+      }
+      await tester.pumpAndSettle();
+      expect(find.byType(FileMetadataConsentDialog), findsNothing);
+      expect(native.commands, isEmpty);
+      expect(native.ops, isNot(contains('send_file')));
+      expect(
+        find.textContaining('Reply to'),
+        outcome == 'sent' ||
+                outcome == 'review approve' ||
+                outcome == 'room switch'
+            ? findsNothing
+            : findsOneWidget,
+      );
+      expect(composerText(tester), outcome == 'typed' ? 'keep typing' : '');
+      expect(find.textContaining('private upload details'), findsNothing);
+      if (outcome == 'failure') {
+        expect(
+          find.textContaining('Could not send attachment'),
+          findsOneWidget,
+        );
+        expect(tester.widget<IconButton>(fileButton).onPressed, isNotNull);
+      }
+    });
+  }
+
+  for (final quote in [false, true]) {
+    testWidgets(
+      'Matrix thread attachment keeps its original child, quote=$quote',
+      (tester) async {
+        final native = _Native()
+          ..messageCommands = true
+          ..threads = true
+          ..attachmentReplies = true;
+        final client = await _client(native);
+        final child = {
+          ..._message,
+          'event_id': r'$child',
+          'content': {
+            'msgtype': 'm.text',
+            'body': 'Child',
+            'm.relates_to': {'rel_type': 'm.thread', 'event_id': r'$root'},
+          },
+        };
+        client.timeline(_roomId).appendAll([
+          {..._message, 'event_id': r'$root'},
+          child,
+        ]);
+        final picker = Completer<FilePickerResult?>();
+        await _show(tester, client, pick: () => picker.future);
+        await tester.tap(find.byKey(const ValueKey(r'matrix-thread-$child')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(
+            ValueKey(
+              quote ? r'matrix-thread-quote-$child' : 'matrix-thread-compose',
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(attach);
+        await tester.pump();
+        native.emit({
+          'type': 'timeline',
+          'roomId': _roomId,
+          'events': [
+            {...child, 'event_id': r'$newest'},
+          ],
+        });
+        await tester.pump();
+        final upload = native.hold('send_file_reply');
+        picker.complete(attachment());
+        await tester.pump();
+        final (operation, request) = native.files.single;
+        expect(operation, 'send_file_reply');
+        expect(request['kind'], 'thread');
+        expect(request['root'], r'$root');
+        expect(request['target'], r'$child');
+        expect(request['fallback'], !quote);
+        upload.complete({'eventId': r'$file'});
+        await tester.pumpAndSettle();
+        expect(cancelTarget, findsNothing);
+        expect(native.commands, isEmpty);
+      },
+    );
+  }
 
   for (final outcome in ['cancel', 'failure', 'upload']) {
     testWidgets('Matrix attachment picker defers reads until $outcome', (

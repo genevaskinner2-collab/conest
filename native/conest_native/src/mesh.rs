@@ -1,5 +1,31 @@
 use conest_core::mesh::{BindingDelta, BudgetSlot, BudgetUse, Mode, Permission};
 
+/// A local handoff receives only occupancy counts and verified facts.
+/// Resource names and all connector handles remain inside the app.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_radio_session_v1(flags: i64, resources: i64, waiting: i64) -> i64 {
+    use conest_core::mesh::{RadioAction, RadioSlot};
+    let (0..=31, Ok(resources), Ok(waiting)) =
+        (flags, u8::try_from(resources), u8::try_from(waiting))
+    else {
+        return 0;
+    };
+    let slot = RadioSlot {
+        resources,
+        waiting,
+        held: flags & 1 != 0,
+        uncertain: flags & 2 != 0,
+    };
+    match slot.decide(flags & 4 != 0, flags & 8 != 0, flags & 16 != 0) {
+        RadioAction::Refuse => 0,
+        RadioAction::Open => 1,
+        RadioAction::Wait => 2,
+        RadioAction::Release => 3,
+        RadioAction::Handoff => 4,
+        RadioAction::Quarantine => 5,
+    }
+}
+
 /// Reuse = 0, vacant = 1, retire ordinal i = 2+i. Refusal and malformed
 /// requests are distinct, and neither permits a new account allowance.
 #[unsafe(no_mangle)]
@@ -61,6 +87,33 @@ pub extern "C" fn conest_mesh_owner_v1(flags: i64, choice: i64) -> i64 {
         Mode::Off => 0,
         Mode::Merge => 1,
         Mode::Relay => 2,
+    }
+}
+
+/// -1 discards the report, -2 is a current report without a recent path.
+/// Nonnegative results are the elapsed microseconds since the last signal.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_reach_v1(
+    flags: i64,
+    elapsed_us: i64,
+    heard_seconds: i64,
+    window_us: i64,
+) -> i64 {
+    use conest_core::mesh::{ReachEvidence, ReachReport};
+    if !(0..=15).contains(&flags) {
+        return -1;
+    }
+    let report = ReachReport {
+        contacts_allowed: flags & 1 != 0,
+        current_link: flags & 2 != 0,
+        confirmed: flags & 4 != 0,
+        same_pairing: flags & 8 != 0,
+    };
+    let heard = (heard_seconds != -1).then_some(heard_seconds);
+    match report.evidence(elapsed_us, heard, window_us) {
+        ReachEvidence::Discard => -1,
+        ReachEvidence::Unheard => -2,
+        ReachEvidence::Heard(age) => age,
     }
 }
 
@@ -519,6 +572,38 @@ pub unsafe extern "C" fn conest_mesh_bytes_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_actions_reject_invalid_counts_and_uncertain_owners() {
+        let next = conest_mesh_radio_session_v1;
+        assert_eq!(next(0, 0, 0), 1);
+        assert_eq!(next(1, 16, 2), 2);
+        assert_eq!(next(29, 1, 0), 3);
+        assert_eq!(next(29, 1, 1), 4);
+        assert_eq!(next(13, 1, 1), 5);
+        for flags in [-1, 2, 3, 5, 9, 17, 21, 31, 32, i64::MAX] {
+            assert_eq!(next(flags, 1, 1), 0);
+        }
+        for count in [-1, 17, 256, i64::MAX] {
+            assert_eq!(next(0, count, 0), 0);
+            assert_eq!(next(29, 1, count), 0);
+        }
+    }
+
+    #[test]
+    fn reach_needs_each_verified_fact_and_a_valid_clock() {
+        let check = conest_mesh_reach_v1;
+        for flags in -1..=31 {
+            let heard = check(flags, 1, 2, 2_000_001);
+            let missing = check(flags, 1, -1, 2_000_001);
+            assert_eq!(heard, if flags == 15 { 2_000_001 } else { -1 });
+            assert_eq!(missing, if flags == 15 { -2 } else { -1 });
+        }
+        assert_eq!(check(15, 2, 2, 2_000_001), -2);
+        assert_eq!(check(15, 0, -2, 1), -1);
+        assert_eq!(check(15, 0, i64::MAX, 1), -1);
+        assert_eq!(check(15, i64::MIN, 0, 1), -1);
+    }
 
     #[test]
     fn quota_change_only_publishes_a_complete_bounded_plan() {

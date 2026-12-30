@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:conest/src/models.dart' show GlobalConnectivityPreferences;
 import 'package:conest/src/sync/hybrid_clock.dart';
 import 'package:conest/src/sync/settings_core.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,6 +17,46 @@ void main() {
       'storageReserveEnabled',
       'irohTransferLimitEnabled',
     ]);
+  });
+
+  test('legacy retries require a genuinely absent shared clock', () {
+    final at = us(23060);
+    final original = GlobalConnectivityPreferences(settingsChangedAt: at);
+    int replay(Map<String, Object?> clocks, {bool renew = false}) {
+      final image = original.toJson();
+      if (clocks.isNotEmpty) image['settingsClocks'] = clocks;
+      final decoded = GlobalConnectivityPreferences.fromJson(
+        jsonDecode(jsonEncode(image)) as Map<String, dynamic>,
+      );
+      final restored = GlobalConnectivityPreferences.fromJson(
+        jsonDecode(jsonEncode(decoded.toJson())) as Map<String, dynamic>,
+      );
+      expect(restored.settingsChangedAt, at);
+      return SettingsCore.projection(
+        offered: at,
+        deviceId: 'mine',
+        last: restored.settingsChangedAt,
+        clocks: restored.settingsClocks,
+        unchanged: 7,
+        renew: renew,
+      );
+    }
+
+    expect(replay({}), 7);
+    expect(replay({}, renew: true), 0);
+    expect(replay({'suppressReadReceipts': '23|other'}), 7);
+    expect(replay({'suppressReadReceipts': false}), 7);
+    expect(replay({SettingsCore.reserve: '23|other'}), 0);
+    expect(replay({SettingsCore.reserve: '023|mine'}), 0);
+    expect(replay({SettingsCore.reserve: 'x' * 200}), 0);
+    final malformed = <Object?>['x' * 201, null, 23, false, <String>[]];
+    for (final key in SettingsCore.keys) {
+      expect(
+        [for (final value in malformed) replay({key: value})],
+        everyElement(0),
+        reason: key,
+      );
+    }
   });
 
   test('settings projection keeps only unchanged local fields on retry', () {

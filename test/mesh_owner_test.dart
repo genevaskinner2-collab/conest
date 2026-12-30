@@ -13,6 +13,37 @@ class _Pushback implements ServerSlowDown {
 }
 
 void main() {
+  test('M45 sibling reach respects consent, pairing and both clocks', () {
+    final mode = Platform.environment['CONEST_MESH_REACH_NATIVE'];
+    if (mode != null) expect(MeshOwner.isReachNative, mode == '1');
+    const window = 900000000;
+    for (var flags = 0; flags < 16; flags++) {
+      for (final age in [-1, 0, 1, 999999, 1000000, window, window + 1]) {
+        for (final seconds in [null, -1, 0, 1, 899, 900, 901, 86400, 86401]) {
+          final result = MeshOwner.reach(
+            contactsAllowed: flags.isOdd,
+            currentLink: flags & 2 != 0,
+            confirmed: flags & 4 != 0,
+            samePairing: flags & 8 != 0,
+            elapsed: Duration(microseconds: age),
+            heardSeconds: seconds,
+          );
+          final valid =
+              flags == 15 &&
+              age >= 0 &&
+              age <= window &&
+              (seconds == null || (seconds >= 0 && seconds <= 86400));
+          final total = seconds == null ? null : seconds * 1000000 + age;
+          expect(result.reported, valid);
+          expect(
+            result.heardAgo?.inMicroseconds,
+            valid && total != null && total <= window ? total : null,
+          );
+        }
+      }
+    }
+  });
+
   group('M45 mailbox changes', () {
     final ordinary = NetworkBudgets.email();
     final chatmail = NetworkBudgets.email(chatmail: true);

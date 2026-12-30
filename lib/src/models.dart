@@ -661,105 +661,14 @@ extension AutoDownloadPresetPolicy on AutoDownloadPreset {
     required int sizeBytes,
     required NetworkCostClass network,
     required bool verifiedContact,
-  }) {
-    if (!verifiedContact ||
-        sizeBytes <= 0 ||
-        network == NetworkCostClass.offline) {
-      return false;
-    }
-    final kind = mimeType.startsWith('image/')
-        ? DownloadMediaKind.photo
-        : mimeType.startsWith('video/')
-        ? DownloadMediaKind.video
-        : mimeType.startsWith('audio/')
-        ? DownloadMediaKind.audio
-        : DownloadMediaKind.document;
-    const mib = 1024 * 1024;
-    final limitMiB = switch ((this, network, kind)) {
-      (
-        AutoDownloadPreset.low,
-        NetworkCostClass.unmetered,
-        DownloadMediaKind.photo || DownloadMediaKind.audio,
-      ) =>
-        2,
-      (
-        AutoDownloadPreset.low,
-        NetworkCostClass.unmetered,
-        DownloadMediaKind.document,
-      ) =>
-        1,
-      (
-        AutoDownloadPreset.medium,
-        NetworkCostClass.unmetered,
-        DownloadMediaKind.photo || DownloadMediaKind.audio,
-      ) =>
-        10,
-      (
-        AutoDownloadPreset.medium,
-        NetworkCostClass.unmetered,
-        DownloadMediaKind.video,
-      ) =>
-        20,
-      (
-        AutoDownloadPreset.medium,
-        NetworkCostClass.unmetered,
-        DownloadMediaKind.document,
-      ) =>
-        5,
-      (
-        AutoDownloadPreset.medium,
-        NetworkCostClass.metered,
-        DownloadMediaKind.photo,
-      ) =>
-        2,
-      (
-        AutoDownloadPreset.medium,
-        NetworkCostClass.metered,
-        DownloadMediaKind.video || DownloadMediaKind.audio,
-      ) =>
-        5,
-      (
-        AutoDownloadPreset.medium,
-        NetworkCostClass.metered,
-        DownloadMediaKind.document,
-      ) =>
-        1,
-      (
-        AutoDownloadPreset.high,
-        NetworkCostClass.unmetered,
-        DownloadMediaKind.photo ||
-            DownloadMediaKind.audio ||
-            DownloadMediaKind.document,
-      ) =>
-        50,
-      (
-        AutoDownloadPreset.high,
-        NetworkCostClass.unmetered,
-        DownloadMediaKind.video,
-      ) =>
-        100,
-      (
-        AutoDownloadPreset.high,
-        NetworkCostClass.metered,
-        DownloadMediaKind.photo || DownloadMediaKind.document,
-      ) =>
-        10,
-      (
-        AutoDownloadPreset.high,
-        NetworkCostClass.metered,
-        DownloadMediaKind.video || DownloadMediaKind.audio,
-      ) =>
-        20,
-      (
-        AutoDownloadPreset.high,
-        NetworkCostClass.roaming,
-        DownloadMediaKind.photo,
-      ) =>
-        1,
-      _ => 0,
-    };
-    return limitMiB > 0 && sizeBytes <= limitMiB * mib;
-  }
+  }) => AutomaticDownloads.admit(
+    profile: null,
+    preset: index,
+    network: network.index,
+    verifiedContact: verifiedContact,
+    mimeType: mimeType,
+    sizeBytes: sizeBytes,
+  );
 }
 
 class GlobalConnectivityPreferences {
@@ -1017,7 +926,10 @@ class GlobalConnectivityPreferences {
             'suppressReadReceipts',
           ])
             if (clocks[key] case final String clock when clock.length <= 200)
-              key: clock,
+              key: clock
+            // A damaged shared clock must not enable legacy bundle retries.
+            else if (key != 'suppressReadReceipts' && clocks.containsKey(key))
+              key: '',
       },
       syncSpeed: SyncSpeed.values.firstWhere(
         (value) => value.name == json['syncSpeed'],
@@ -4960,6 +4872,7 @@ class TransferSession {
     this.storageReserveBlocked = false,
     this.chatDeviceId,
     this.relayBlobOffer,
+    this.relayUploadProgress,
     this.recipientBinding,
     this.automaticAdmission = false,
   });
@@ -4976,6 +4889,10 @@ class TransferSession {
   /// Authenticated relay locations and block metadata for an unfinished
   /// transfer. Private to the encrypted vault, like the file key.
   final Map<String, dynamic>? relayBlobOffer;
+
+  /// Local hint for resuming an interrupted private-spool upload. This
+  /// cannot establish availability, delivery, or permission to delete.
+  final Map<String, dynamic>? relayUploadProgress;
 
   /// Local recipient identity at preparation. Absent on legacy transfers.
   final String? recipientBinding;
@@ -5016,6 +4933,7 @@ class TransferSession {
     bool clearLastError = false,
     bool? storageReserveBlocked,
     Map<String, dynamic>? relayBlobOffer,
+    Map<String, dynamic>? relayUploadProgress,
     String? recipientBinding,
     bool? automaticAdmission,
   }) {
@@ -5051,6 +4969,13 @@ class TransferSession {
           state == TransferState.canceled || state == TransferState.completed
           ? null
           : relayBlobOffer ?? this.relayBlobOffer,
+      relayUploadProgress:
+          state == TransferState.canceled ||
+              state == TransferState.completed ||
+              relayBlobOffer != null ||
+              this.relayBlobOffer != null
+          ? null
+          : relayUploadProgress ?? this.relayUploadProgress,
     );
   }
 
@@ -5061,6 +4986,8 @@ class TransferSession {
       if (chatDeviceId != null) 'chatDeviceId': chatDeviceId,
       if (automaticAdmission) 'automaticAdmission': true,
       if (relayBlobOffer != null) 'relayBlobOffer': relayBlobOffer,
+      if (relayUploadProgress != null)
+        'relayUploadProgress': relayUploadProgress,
       if (recipientBinding != null) 'recipientBinding': recipientBinding,
       'peerDeviceIds': peerDeviceIds,
       'state': state.name,
@@ -5135,6 +5062,15 @@ class TransferSession {
       automaticAdmission: json['automaticAdmission'] == true,
       relayBlobOffer: json['relayBlobOffer'] is Map<String, dynamic>
           ? json['relayBlobOffer'] as Map<String, dynamic>
+          : null,
+      relayUploadProgress:
+          json['relayBlobOffer'] == null &&
+              json['direction'] == TransferDirection.outbound.name &&
+              json['sourceKind'] == TransferSourceKind.privateSpool.name &&
+              json['state'] != TransferState.completed.name &&
+              json['state'] != TransferState.canceled.name &&
+              json['relayUploadProgress'] is Map<String, dynamic>
+          ? json['relayUploadProgress'] as Map<String, dynamic>
           : null,
     );
   }

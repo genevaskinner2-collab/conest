@@ -401,6 +401,7 @@ class TgMessage {
     this.senderName = '',
     this.replyToId,
     this.editedAt,
+    this.isPinned,
     this.reactions = const {},
     this.myReactions = const {},
     this.replyCount = -1,
@@ -420,6 +421,8 @@ class TgMessage {
   final String senderName;
   final int? replyToId;
   final DateTime? editedAt;
+  // Absence is not a request to pin an older or incomplete message.
+  final bool? isPinned;
 
   /// Emoji to how many people reacted with it, and which ones the user did.
   final Map<String, int> reactions;
@@ -465,6 +468,7 @@ class TgMessage {
     int? id,
     TgContent? content,
     DateTime? editedAt,
+    bool? isPinned,
     Map<String, int>? reactions,
     Set<String>? myReactions,
     int? replyCount,
@@ -483,6 +487,7 @@ class TgMessage {
     senderName: senderName ?? this.senderName,
     replyToId: replyToId,
     editedAt: editedAt ?? this.editedAt,
+    isPinned: isPinned ?? this.isPinned,
     reactions: reactions ?? this.reactions,
     myReactions: myReactions ?? this.myReactions,
     replyCount: replyCount ?? this.replyCount,
@@ -598,6 +603,7 @@ class TgMessage {
       senderIsChat: senderIsChat,
       replyToId: replyId == null || replyId == 0 ? null : replyId,
       editedAt: editedAt,
+      isPinned: json['is_pinned'] is bool ? json['is_pinned'] as bool : null,
       reactions: counts,
       myReactions: mine,
       replyCount: parseReplyCount(json['interaction_info']),
@@ -822,6 +828,15 @@ class TgChat {
   bool channelMember = false;
   bool channelAdministrator = false;
   bool hasProtectedContent;
+
+  /// Older pages and surrounding messages use the same read authority.
+  /// Unconfirmed channel readers may still search rows already on screen.
+  bool get supportsHistoryPages => switch (kind) {
+    TgChatKind.private || TgChatKind.saved || TgChatKind.group => true,
+    TgChatKind.channel => channelMember,
+    TgChatKind.secret || TgChatKind.other => false,
+  };
+
   bool supportsEdit(TgMessage row) =>
       row.outgoing &&
       row.chatId == id &&
@@ -835,9 +850,21 @@ class TgChat {
       permits(row.content.kind) &&
       access(row).copy;
 
+  bool supportsDeletion(TgMessage row, {required bool forEveryone}) =>
+      row.sendState == TgSendState.sent &&
+      _allowsDeletion(row, forEveryone: forEveryone);
+
+  bool supportsDiscard(TgMessage row) =>
+      row.sendState == TgSendState.failed &&
+      row.outgoing &&
+      !row.selfDestruct &&
+      !row.content.secret &&
+      row.content.kind != TgContentKind.other &&
+      _allowsDeletion(row, forEveryone: false);
+
   // TDLib always revokes in supergroups, channels and secret chats, even
   // with revoke=false. A local-only request must never reach those chats.
-  bool supportsDeletion(TgMessage row, {required bool forEveryone}) {
+  bool _allowsDeletion(TgMessage row, {required bool forEveryone}) {
     if (row.chatId != id ||
         id == 0 ||
         id <= -(1 << 53) ||
@@ -845,7 +872,6 @@ class TgChat {
         row.id <= 0 ||
         row.id >= (1 << 53) ||
         row.scheduled ||
-        row.sendState != TgSendState.sent ||
         row.content.kind == TgContentKind.deleted) {
       return false;
     }

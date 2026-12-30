@@ -1852,15 +1852,9 @@ extension GroupAccountsController on MessengerController {
     final scores = <String, RouteScore>{
       me.deviceId: _routeScoreFor(event.authorDeviceId, now),
     };
+    final reports = _reachByPeer(event.authorDeviceId, now);
     for (final sibling in siblings) {
-      final report = _syncContactsAllowed ? _ownReach[sibling] : null;
-      final heard = report?.$2[event.authorDeviceId];
-      final elapsed = report == null ? null : now.difference(report.$1);
-      scores[sibling] = RouteScore(
-        heardAgo: heard == null || elapsed == null || elapsed.isNegative
-            ? null
-            : elapsed + Duration(seconds: heard),
-      );
+      scores[sibling] = RouteScore(heardAgo: reports[sibling]?.heardAgo);
     }
     final ranked = rankGateways('$groupId|${event.authorDeviceId}', scores);
     final delay = passOnDelay(me.deviceId, ranked, step: _passOnStep);

@@ -684,6 +684,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       setState(() {});
       return;
     }
+    if (_sending && _roomDialog is DialogRoute<bool> && !_canAttach) {
+      _closeRoomDialog();
+    }
     final partner = _partner;
     if (_partnerStateFor != partner ||
         !identical(_partnerStateRoom, _client.roomIncarnation(widget.roomId))) {
@@ -1091,19 +1094,31 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     }
   }
 
+  bool get _canAttach {
+    if (_editing != null) return false;
+    final reply = _replyTo;
+    if (reply == null) return true;
+    return identical(_targetRoom, _boundRoom) &&
+        reply.contentRevision == _replyRevision &&
+        _client.canReplyWithAttachment(
+          widget.roomId,
+          replyTo: _thread == null ? reply : null,
+          thread: _thread,
+        );
+  }
+
   Future<void> _attach(Object generation, Object intent) async {
-    if (!_canCompose(generation, intent) ||
-        _editing != null ||
-        _replyTo != null) {
-      return;
-    }
+    if (!_canCompose(generation, intent) || !_canAttach) return;
     final client = _client;
     final roomId = widget.roomId;
+    final reply = _replyTo;
+    final thread = _thread;
     bool current() {
       final state = WidgetsBinding.instance.lifecycleState;
       return (state == null || state == AppLifecycleState.resumed) &&
           _canAct(generation) &&
           identical(intent, _composerIntent) &&
+          _canAttach &&
           client.room(roomId)?.invited == false;
     }
 
@@ -1128,14 +1143,27 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         );
         return;
       }
-      await client.sendFile(
+      final sent = await client.sendFile(
         roomId,
         path: path,
         name: file.name,
         mimeType: _mimeFor(file.name),
+        replyTo: thread == null ? reply : null,
+        thread: thread,
         visible: current,
         confirm: (partial) => _confirmMetadata(generation, file.name, partial),
       );
+      // The upload does not include composer text. Leave any unsent text
+      // attached to the same reply, including typing during the upload.
+      if (sent != null &&
+          reply != null &&
+          mounted &&
+          identical(generation, _viewGeneration) &&
+          identical(intent, _composerIntent) &&
+          _currentView &&
+          _composer.text.isEmpty) {
+        setState(() => _finishComposition(sent: true));
+      }
     } catch (error) {
       if (mounted && current()) {
         // Platform errors may include full paths and private server details.
@@ -2141,7 +2169,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                   ),
                 IconButton(
                   tooltip: l10nOf(context).uiAttachAFileAE85E4,
-                  onPressed: _sending || _leaving || target != null
+                  onPressed: _sending || _leaving || !_canAttach
                       ? null
                       : () => _attach(generation, intent),
                   icon: const Icon(Icons.attach_file),

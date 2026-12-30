@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 
 import '../native_library.dart' show conestNativeLibraryCandidates;
+import '../transfer/gateway_election.dart' show RouteScore;
 
 typedef _NativeBudget =
     Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64);
@@ -86,8 +87,15 @@ typedef _ForwardNative =
 typedef _Forward = int Function(int, int, int, int, int, int, int);
 typedef _FrameNative = Int64 Function(Int64, Int64, Int64);
 typedef _Frame = int Function(int, int, int);
+typedef _ReachNative = Int64 Function(Int64, Int64, Int64, Int64);
+typedef _Reach = int Function(int, int, int, int);
+
+/// A recent sibling report may explicitly lack a route to this target.
+typedef ReachEvidence = ({bool reported, Duration? heardAgo});
 
 enum SessionCarrier { xmpp, matrix, email }
+
+enum RadioAction { refuse, open, wait, release, handoff, quarantine }
 
 enum ForwardSide { destination, request, reply }
 
@@ -120,6 +128,8 @@ abstract final class MeshOwner {
   static bool get isBotBindingsNative => _native?.bindingSlots == 8;
   static bool get isForwardNative => _native?.forward != null;
   static bool get isFrameNative => _native?.frame != null;
+  static bool get isReachNative => _native?.reach != null;
+  static bool get isRadioSessionNative => _native?.radio != null;
   static bool get isWithdrawalNative => _native?.withdraw != null;
   static bool get isIngressNative => _native?.ingress != null;
   static bool get isPeerNative => _native?.peer != null;
@@ -139,6 +149,8 @@ abstract final class MeshOwner {
     int bindingSlots,
     _Forward? forward,
     _Frame? frame,
+    _Reach? reach,
+    _Frame? radio,
     _Owner? withdraw,
     _Budget? ingress,
     _Owner? peer,
@@ -387,6 +399,36 @@ abstract final class MeshOwner {
               frame(47, 42, maxEnvelopeBytes + 1) != 0)) {
         throw StateError('Forward frame ABI mismatch');
       }
+      const reachName = 'conest_mesh_reach_v1';
+      final reach = library.providesSymbol(reachName)
+          ? library.lookupFunction<_ReachNative, _Reach>(
+              reachName,
+              isLeaf: true,
+            )
+          : null;
+      if (reach != null &&
+          (reach(15, 1, 2, 2000001) != 2000001 ||
+              reach(15, 2, 2, 2000001) != -2 ||
+              reach(15, 0, -1, 1) != -2 ||
+              reach(7, 0, 0, 1) != -1)) {
+        throw StateError('Sibling reach ABI mismatch');
+      }
+      const radioName = 'conest_mesh_radio_session_v1';
+      final radio = library.providesSymbol(radioName)
+          ? library.lookupFunction<_FrameNative, _Frame>(
+              radioName,
+              isLeaf: true,
+            )
+          : null;
+      if (radio != null &&
+          (radio(0, 0, 0) != RadioAction.open.index ||
+              radio(1, capacity, 2) != RadioAction.wait.index ||
+              radio(29, 1, 0) != RadioAction.release.index ||
+              radio(29, 1, 1) != RadioAction.handoff.index ||
+              radio(13, 1, 1) != RadioAction.quarantine.index ||
+              radio(21, 1, 1) != RadioAction.refuse.index)) {
+        throw StateError('Radio session ABI mismatch');
+      }
       return (
         budget: budget,
         owner: owner,
@@ -402,12 +444,104 @@ abstract final class MeshOwner {
         bindingSlots: bindingSlots,
         forward: forward,
         frame: frame,
+        reach: reach,
+        radio: radio,
         withdraw: withdraw,
         ingress: ingress,
         peer: peer,
       );
     }
     return null;
+  }
+
+  /// Own an opening or live resource until the same holder finishes
+  /// closing it. An uncertain release cannot be cleared by a timeout.
+  static RadioAction radioSession({
+    required int resources,
+    required int waiting,
+    required bool held,
+    required bool uncertain,
+    bool finished = false,
+    bool current = false,
+    bool confirmed = false,
+  }) {
+    final check = _native?.radio;
+    if (check == null) {
+      if (resources < 0 ||
+          resources > capacity ||
+          waiting < 0 ||
+          waiting > 3 ||
+          uncertain ||
+          (held && resources == 0) ||
+          (!held && waiting != 0)) {
+        return RadioAction.refuse;
+      }
+      if (finished) {
+        if (!held || !current) return RadioAction.refuse;
+        if (!confirmed) return RadioAction.quarantine;
+        return waiting == 0 ? RadioAction.release : RadioAction.handoff;
+      }
+      if (current || confirmed) return RadioAction.refuse;
+      if (held && waiting < 3) return RadioAction.wait;
+      if (!held && resources < capacity) return RadioAction.open;
+      return RadioAction.refuse;
+    }
+    final flags =
+        (held ? 1 : 0) |
+        (uncertain ? 2 : 0) |
+        (finished ? 4 : 0) |
+        (current ? 8 : 0) |
+        (confirmed ? 16 : 0);
+    final action = check(flags, resources, waiting);
+    return action < 0 || action >= RadioAction.values.length
+        ? RadioAction.refuse
+        : RadioAction.values[action];
+  }
+
+  static const ReachEvidence noReport = (reported: false, heardAgo: null);
+  static const ReachEvidence _unheard = (reported: true, heardAgo: null);
+
+  /// Ages retain microsecond precision across the freshness boundary.
+  /// Only the origin's own measurement was rounded to whole seconds.
+  static ReachEvidence reach({
+    required bool contactsAllowed,
+    required bool currentLink,
+    required bool confirmed,
+    required bool samePairing,
+    required Duration elapsed,
+    required int? heardSeconds,
+  }) {
+    if (heardSeconds != null && heardSeconds < 0) return noReport;
+    final check = _native?.reach;
+    const window = RouteScore.reachWindow;
+    if (check == null) {
+      if (!contactsAllowed ||
+          !currentLink ||
+          !confirmed ||
+          !samePairing ||
+          elapsed.isNegative ||
+          elapsed > window ||
+          (heardSeconds != null && heardSeconds > 86400)) {
+        return noReport;
+      }
+      if (heardSeconds == null) return _unheard;
+      final age = elapsed + Duration(seconds: heardSeconds);
+      return age <= window ? (reported: true, heardAgo: age) : _unheard;
+    }
+    final flags =
+        (contactsAllowed ? 1 : 0) |
+        (currentLink ? 2 : 0) |
+        (confirmed ? 4 : 0) |
+        (samePairing ? 8 : 0);
+    final age = check(
+      flags,
+      elapsed.inMicroseconds,
+      heardSeconds ?? -1,
+      window.inMicroseconds,
+    );
+    if (age == -2) return _unheard;
+    if (age < 0 || age > window.inMicroseconds) return noReport;
+    return (reported: true, heardAgo: Duration(microseconds: age));
   }
 
   /// Resolve private holder, contact and public hint permissions from

@@ -21,10 +21,16 @@ abstract interface class ByteLink {
   bool get keepsMessages;
 }
 
+/// Some deployed adapters finish their stream even on a failed close.
+/// A replacement must wait for positive evidence from those adapters.
+abstract interface class RadioCloseEvidence {
+  bool get closeConfirmed;
+}
+
 /// A serial port on Linux or macOS, set to raw mode with `stty` and read
 /// and written as a file.
-class UnixSerialLink implements ByteLink {
-  UnixSerialLink._(this.label, this._read, this._write) {
+class UnixSerialLink implements ByteLink, RadioCloseEvidence {
+  UnixSerialLink._(this.label, this._device, this._read, this._write) {
     _subscription = _read.listen(
       (bytes) => _input.add(Uint8List.fromList(bytes)),
       onError: (Object error) => _finish(error),
@@ -32,6 +38,10 @@ class UnixSerialLink implements ByteLink {
       cancelOnError: true,
     );
   }
+
+  // Two saved paths (for example a by-id symlink and its tty) can
+  // choose the same port. Claim the resolved name before configuring it.
+  static final _active = <String>{};
 
   static Future<UnixSerialLink> open(String path, {int baud = 115200}) async {
     if (!Platform.isLinux && !Platform.isMacOS) {
@@ -43,18 +53,33 @@ class UnixSerialLink implements ByteLink {
     if (!RegExp(r'^/dev/[A-Za-z0-9._/-]+$').hasMatch(path)) {
       throw ArgumentError('Not a serial device path.');
     }
-    final args = Platform.isMacOS
-        ? ['-f', path, '$baud', 'raw', '-echo']
-        : ['-F', path, '$baud', 'raw', '-echo', '-hupcl'];
-    final stty = await Process.run('stty', args);
-    if (stty.exitCode != 0) {
-      throw FileSystemException('Cannot configure ${stty.stderr}', path);
+    final device = await File(path).resolveSymbolicLinks();
+    if (!device.startsWith('/dev/')) {
+      throw ArgumentError('Not a serial device path.');
     }
-    final file = File(path);
-    final write = await file.open(mode: FileMode.writeOnlyAppend);
-    return UnixSerialLink._(path, file.openRead(), write);
+    if (_active.length >= 16 || !_active.add(device)) {
+      throw StateError('The serial port is unavailable.');
+    }
+    RandomAccessFile? write;
+    try {
+      final args = Platform.isMacOS
+          ? ['-f', device, '$baud', 'raw', '-echo']
+          : ['-F', device, '$baud', 'raw', '-echo', '-hupcl'];
+      final stty = await Process.run('stty', args);
+      if (stty.exitCode != 0) {
+        throw FileSystemException('Cannot configure ${stty.stderr}', path);
+      }
+      final file = File(device);
+      write = await file.open(mode: FileMode.writeOnlyAppend);
+      return UnixSerialLink._(path, device, file.openRead(), write);
+    } catch (_) {
+      await write?.close();
+      _active.remove(device);
+      rethrow;
+    }
   }
 
+  final String _device;
   @override
   final String label;
 
@@ -83,10 +108,28 @@ class UnixSerialLink implements ByteLink {
   }
 
   @override
-  Future<void> close() async {
-    await _subscription.cancel();
-    await _write.close().catchError((Object _) => _write);
-    _finish(null);
+  bool get closeConfirmed => _closedFile;
+  bool _closedFile = false;
+  Future<void>? _closing;
+
+  @override
+  Future<void> close() => _closing ??= Future.microtask(_close);
+
+  Future<void> _close() async {
+    var stopped = false;
+    try {
+      await _subscription.cancel();
+      stopped = true;
+    } finally {
+      try {
+        await _write.close();
+        _closedFile = stopped;
+        if (stopped) _active.remove(_device);
+      } catch (_) {
+        // Preserve the channel's existing best-effort shutdown behavior.
+      }
+      _finish(null);
+    }
   }
 
   void _finish(Object? error) {

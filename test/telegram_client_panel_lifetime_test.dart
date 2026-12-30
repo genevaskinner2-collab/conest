@@ -58,6 +58,25 @@ class _EmailEngine extends _Engine {
 
   final submitted = <Map<String, Object?>>[];
   Completer<void>? delivery;
+  final resends = <Map<String, Object?>>[];
+  Completer<Map<String, dynamic>>? resend;
+
+  void phoneCode({
+    Object? seconds = 0,
+    Object? next = const {'@type': 'authenticationCodeTypeSms'},
+  }) => emit({
+    '@type': 'updateAuthorizationState',
+    'authorization_state': {
+      '@type': 'authorizationStateWaitCode',
+      'code_info': {
+        '@type': 'authenticationCodeInfo',
+        'type': {'@type': 'authenticationCodeTypeTelegramMessage', 'length': 5},
+        'phone_number': phone,
+        'next_type': next,
+        'timeout': seconds,
+      },
+    },
+  });
 
   void challenge(String type) => emit({
     '@type': 'updateAuthorizationState',
@@ -78,6 +97,11 @@ class _EmailEngine extends _Engine {
     Duration timeout = const Duration(seconds: 60),
   }) async {
     switch (request['@type']) {
+      case 'resendAuthenticationCode':
+        resends.add(request);
+        final held = resend;
+        if (held != null) return held.future;
+        return {'@type': 'ok'};
       case 'setAuthenticationEmailAddress':
         submitted.add(request);
         challenge('EmailCode');
@@ -184,6 +208,275 @@ void main() {
     await tester.pumpAndSettle();
     expect(code, findsOneWidget);
   }
+
+  group('M30 switching sign-in methods', () {
+    final change = control('back-to-phone');
+    final cancel = control('cancel-phone');
+    final qr = control('qr-login');
+    for (final (step, field, submit) in [
+      ('Code', code, submitCode),
+      ('EmailAddress', email, submitEmail),
+      ('EmailCode', emailCode, submitEmailCode),
+      ('Password', password, submitPassword),
+    ]) {
+      testWidgets('a phone correction from $step discards the old controls', (
+        tester,
+      ) async {
+        final engine = _EmailEngine();
+        final owner = _Owner([engine]);
+        await _show(tester, owner);
+        engine.challenge(step);
+        await tester.pumpAndSettle();
+        final client = owner.telegram.client!;
+        final revision = client.challengeRevision!;
+        await expectLater(client.submitPhone(engine.phone), throwsStateError);
+        await tester.enterText(field, 'discard');
+        final prior = tester.widget<TextField>(field).controller!;
+        final stale = tester.widget<FilledButton>(submit).onPressed!;
+        final oldQr = tester.widget<TextButton>(qr).onPressed!;
+        final start = engine.calls.length;
+        await tester.tap(change);
+        await tester.pumpAndSettle();
+        expect(prior.text, isEmpty);
+        expect(field, findsNothing);
+        expect(empty(tester, phone), isTrue);
+        stale();
+        oldQr();
+        await tester.enterText(phone, '+15550002');
+        final oldPhone = tester.widget<FilledButton>(submitPhone).onPressed!;
+        await tester.tap(cancel);
+        await tester.pumpAndSettle();
+        expect(empty(tester, field), isTrue);
+        oldPhone();
+        await tester.pumpAndSettle();
+        expect(engine.calls, hasLength(start));
+        expect(engine.submitted, isEmpty);
+        await tester.tap(change);
+        await tester.pumpAndSettle();
+        expect(empty(tester, phone), isTrue);
+        await startCode(tester, engine);
+        expect(client.challengeRevision, isNot(revision));
+        expect(engine.calls.skip(start), ['setAuthenticationPhoneNumber']);
+        await expectLater(
+          client.submitPhone(engine.phone, revision: revision),
+          throwsStateError,
+        );
+      });
+
+      testWidgets('QR login from $step clears the prior input', (tester) async {
+        final engine = _EmailEngine();
+        await _show(tester, _Owner([engine]));
+        engine.challenge(step);
+        await tester.pumpAndSettle();
+        await tester.enterText(field, 'discard');
+        final prior = tester.widget<TextField>(field).controller!;
+        await tester.tap(qr);
+        await tester.pumpAndSettle();
+        expect(prior.text, isEmpty);
+        expect(control('qr'), findsOneWidget);
+        expect(
+          engine.calls.where((op) => op == 'requestQrCodeAuthentication'),
+          hasLength(1),
+        );
+      });
+    }
+
+    testWidgets('phone and code errors stay with their own field', (
+      tester,
+    ) async {
+      final engine = _Engine();
+      await _show(tester, _Owner([engine]));
+      await startCode(tester, engine);
+      await tester.enterText(code, 'wrong');
+      await tester.tap(submitCode);
+      await tester.pumpAndSettle();
+      expect(find.text('PHONE_CODE_INVALID'), findsOneWidget);
+      await tester.tap(change);
+      await tester.pumpAndSettle();
+      expect(control('auth-error'), findsNothing);
+      await tester.enterText(phone, '12');
+      await tester.tap(submitPhone);
+      await tester.pumpAndSettle();
+      expect(find.text('PHONE_NUMBER_INVALID'), findsOneWidget);
+      await tester.tap(cancel);
+      await tester.pumpAndSettle();
+      expect(code, findsOneWidget);
+      expect(control('auth-error'), findsNothing);
+    });
+
+    testWidgets('pending verification blocks a retained phone action', (
+      tester,
+    ) async {
+      final engine = _Engine();
+      final owner = _Owner([engine]);
+      await _show(tester, owner);
+      await startCode(tester, engine);
+      final client = owner.telegram.client!;
+      final previous = tester.widget<TextButton>(change).onPressed!;
+      final pending = engine.hold('checkAuthenticationCode');
+      try {
+        await tester.tap(submitCode);
+        await tester.pump();
+        previous();
+        await tester.pump();
+        expect(phone, findsNothing);
+        expect(tester.widget<TextButton>(change).onPressed, isNull);
+        await expectLater(
+          client.submitPhone(engine.phone, revision: client.challengeRevision),
+          throwsStateError,
+        );
+      } finally {
+        pending.complete();
+      }
+      await tester.pumpAndSettle();
+      expect(
+        engine.calls.where((op) => op == 'setAuthenticationPhoneNumber'),
+        hasLength(1),
+      );
+    });
+  });
+
+  group('M30 code replacement', () {
+    final request = control('request-code');
+
+    testWidgets('phone delivery waits for TDLib and needs one user request', (
+      tester,
+    ) async {
+      final engine = _EmailEngine();
+      final owner = _Owner([engine]);
+      await _show(tester, owner);
+      await startCode(tester, engine);
+      expect(request, findsNothing);
+      engine.phoneCode(seconds: 10);
+      await tester.pumpAndSettle();
+      final client = owner.telegram.client!;
+      final revision = client.challengeRevision!;
+      await expectLater(client.requestAnotherCode(revision), throwsStateError);
+      final oldSubmit = tester.widget<FilledButton>(submitCode).onPressed!;
+      await tester.enterText(code, 'first');
+      await tester.pump(const Duration(seconds: 9));
+      expect(request, findsNothing);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(engine.resends, isEmpty);
+      final oldRequest = tester.widget<TextButton>(request).onPressed!;
+      await tester.tap(request);
+      await tester.pumpAndSettle();
+      expect(owner.telegram.client!.challengeRevision, isNot(revision));
+      await expectLater(client.requestAnotherCode(revision), throwsStateError);
+      expect(empty(tester, code), isTrue);
+      expect(request, findsNothing);
+      await tester.enterText(code, engine.code);
+      oldRequest();
+      oldSubmit();
+      await tester.pumpAndSettle();
+      expect(engine.resends, [
+        {
+          '@type': 'resendAuthenticationCode',
+          'reason': {'@type': 'resendCodeReasonUserRequest'},
+        },
+      ]);
+      expect(engine.calls, isNot(contains('checkAuthenticationCode')));
+      await tester.tap(submitCode);
+      await tester.pumpAndSettle();
+      expect(request, findsNothing);
+      await tester.enterText(password, engine.password!);
+      await tester.tap(submitPassword);
+      await tester.pumpAndSettle();
+      expect(owner.telegram.client!.bridgeLogin, isNotNull);
+    });
+
+    testWidgets('a replacement profile cannot reuse a retained request', (
+      tester,
+    ) async {
+      final engine = _EmailEngine();
+      final owner = _Owner([engine]);
+      await _show(tester, owner);
+      engine.phoneCode();
+      await tester.pumpAndSettle();
+      final client = owner.telegram.client!;
+      final requestCode = tester.widget<TextButton>(request).onPressed!;
+      owner.profile = Object();
+      requestCode();
+      await tester.pumpAndSettle();
+      await expectLater(
+        client.requestAnotherCode(client.challengeRevision!),
+        throwsStateError,
+      );
+      expect(engine.resends, isEmpty);
+    });
+
+    testWidgets('late email reply cannot clear the new code or request again', (
+      tester,
+    ) async {
+      final pending = Completer<Map<String, dynamic>>();
+      final engine = _EmailEngine()..resend = pending;
+      await _show(tester, _Owner([engine]));
+      engine.challenge('EmailCode');
+      await tester.pumpAndSettle();
+      final old = tester.widget<TextButton>(request).onPressed!;
+      old();
+      old();
+      await tester.pump();
+      expect(engine.resends, hasLength(1));
+      engine.challenge('EmailCode');
+      await tester.pumpAndSettle();
+      await tester.enterText(emailCode, 'replacement');
+      pending.complete({'@type': 'ok'});
+      await tester.pumpAndSettle();
+      old();
+      await tester.pumpAndSettle();
+      expect(engine.resends, hasLength(1));
+      expect(
+        tester.widget<TextField>(emailCode).controller!.text,
+        'replacement',
+      );
+      expect(tester.widget<TextButton>(request).onPressed, isNotNull);
+    });
+
+    testWidgets('superseded and malformed phone prompts cannot arm requests', (
+      tester,
+    ) async {
+      final engine = _EmailEngine();
+      await _show(tester, _Owner([engine]));
+      engine.phoneCode(seconds: 3);
+      await tester.pump();
+      engine.phoneCode(next: null);
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 4));
+      expect(request, findsNothing);
+      for (final seconds in [-1, null, '0', 0x80000000]) {
+        engine.phoneCode(seconds: seconds);
+        await tester.pumpAndSettle();
+        expect(request, findsNothing);
+      }
+      engine.phoneCode(next: {'@type': 'unknown'});
+      await tester.pumpAndSettle();
+      expect(request, findsNothing);
+      expect(engine.resends, isEmpty);
+    });
+
+    testWidgets(
+      'a known rejection permits retry but uncertain delivery does not',
+      (tester) async {
+        final engine = _EmailEngine();
+        await _show(tester, _Owner([engine]));
+        engine.phoneCode();
+        await tester.pumpAndSettle();
+        for (final error in [503, 0]) {
+          engine.resend = Completer<Map<String, dynamic>>();
+          await tester.tap(request);
+          await tester.pump();
+          engine.resend!.completeError(TdError(error, 'private fixture'));
+          await tester.pumpAndSettle();
+          expect(find.textContaining('private fixture'), findsNothing);
+          expect(request, error == 0 ? findsNothing : findsOneWidget);
+        }
+        expect(engine.resends, hasLength(2));
+        expect(enabled(tester, submitCode), isTrue);
+      },
+    );
+  });
 
   testWidgets('M30 panel handles Telegram email and then two-step login', (
     tester,

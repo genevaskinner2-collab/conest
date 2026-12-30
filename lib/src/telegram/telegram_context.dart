@@ -39,14 +39,8 @@ final class TelegramMessageContext {
   bool get older => _before && _rows.length > _focus + 1;
   bool get newer => _after && _focus > 0;
 
-  static bool _supported(TgChat chat) => switch (chat.kind) {
-    TgChatKind.private || TgChatKind.saved || TgChatKind.group => true,
-    TgChatKind.channel => chat.channelMember,
-    TgChatKind.secret || TgChatKind.other => false,
-  };
-
   static bool available(TgChat chat, TgMessage row) =>
-      _supported(chat) &&
+      chat.supportsHistoryPages &&
       row.chatId == chat.id &&
       row.id > 0 &&
       row.id <= TelegramPolicy.maxUser &&
@@ -97,7 +91,7 @@ final class TelegramMessageContext {
   }
 
   static bool canJumpToDate(TgChat chat) =>
-      _supported(chat) &&
+      chat.supportsHistoryPages &&
       chat.id != 0 &&
       chat.id >= -TelegramPolicy.maxUser &&
       chat.id <= TelegramPolicy.maxUser;
@@ -149,7 +143,7 @@ final class TelegramMessageContext {
 
   static int? unreadMarker(TgChat chat) {
     final marker = chat.currentInboxMarker;
-    if (!_supported(chat) ||
+    if (!chat.supportsHistoryPages ||
         chat.kind == TgChatKind.saved ||
         chat.unread <= 0 ||
         marker == null ||
@@ -188,7 +182,7 @@ final class TelegramMessageContext {
       identical(history._context, this) &&
       identical(client.bridgeLogin, _login) &&
       history.current &&
-      _supported(chat) &&
+      chat.supportsHistoryPages &&
       (!_standalone ||
           _day != null ||
           (_inbox

@@ -52,6 +52,7 @@ abstract final class ProviderCoordinator {
   static bool get nativePair => _native?.pair != null;
   static bool get nativeSharedPair => _native?.sharedPair != null;
   static bool get nativeResume => _native?.resume != null;
+  static bool get nativePrefix => _native?.prefix != null;
   static bool get nativeRegistration => _native?.registration != null;
   static bool get nativeRead => _native?.read != null;
   static bool get nativeMutation => _native?.mutation != null;
@@ -68,6 +69,7 @@ abstract final class ProviderCoordinator {
     _Step? pair,
     _Step? sharedPair,
     _Dispatch? resume,
+    _Dispatch? prefix,
     _Step? registration,
     _Step? read,
     _Destination? mutation,
@@ -84,6 +86,7 @@ abstract final class ProviderCoordinator {
     const pairName = 'conest_provider_pair_v1';
     const sharedPairName = 'conest_provider_pair_v2';
     const resumeName = 'conest_provider_resume_v1';
+    const prefixName = 'conest_provider_prefix_v1';
     const registrationName = 'conest_provider_registration_v1';
     const readName = 'conest_provider_read_v1';
     const mutationName = 'conest_provider_mutation_us_v1';
@@ -226,6 +229,21 @@ abstract final class ProviderCoordinator {
               resume(69, 1, 1, 2, 2) != -1)) {
         throw StateError('Relay resume ABI mismatch');
       }
+      final prefix = library.providesSymbol(prefixName)
+          ? library.lookupFunction<_DispatchNative, _Dispatch>(
+              prefixName,
+              isLeaf: true,
+            )
+          : null;
+      const piece = 128 * 1024;
+      if (prefix != null &&
+          (prefix(piece * 65, piece, 65, 0, 0) != 64 ||
+              prefix(piece * 65, piece, 65, 0, 64) != 8 << 32 ||
+              prefix(piece * 65, piece, 65, 63, 64) != 1 << 32 ||
+              prefix(piece * 65, piece, 65, 64, 64) != 0 ||
+              prefix(piece * 65, piece, 65, 0, 63) != -1)) {
+        throw StateError('Relay upload checkpoint ABI mismatch');
+      }
       final recovery = library.providesSymbol(recoveryName)
           ? library.lookupFunction<_Native, _Step>(recoveryName, isLeaf: true)
           : null;
@@ -273,6 +291,7 @@ abstract final class ProviderCoordinator {
         pair: pair,
         sharedPair: sharedPair,
         resume: resume,
+        prefix: prefix,
         registration: registration,
         read: read,
         mutation: mutation,
@@ -361,6 +380,53 @@ abstract final class ProviderCoordinator {
       throw StateError('Invalid relay resume range');
     }
     return (RelayResume.query, start, end);
+  }
+
+  /// Next durable prefix and maximum read-ahead for checking that prefix.
+  /// A completed upload must use the separate publication path.
+  static ({int next, int batch})? uploadPrefix({
+    required int bytes,
+    required int block,
+    required int count,
+    required int index,
+    required int saved,
+  }) {
+    final native = _native?.prefix;
+    if (native != null) {
+      final result = native(bytes, block, count, index, saved);
+      if (result < 0) return null;
+      final next = result & 0xffffffff;
+      final batch = result >> 32;
+      if ((next != 0 && (next <= max(index, saved) || next >= count)) ||
+          batch > 8 ||
+          (batch != 0 && index + batch > saved)) {
+        throw StateError('Invalid relay upload checkpoint');
+      }
+      return (next: next, batch: batch);
+    }
+    if (block <= 0 ||
+        block > ProviderDescriptor.maxBytes - 16 ||
+        count < 1 ||
+        count > 16384 ||
+        bytes <= (count - 1) * block ||
+        bytes > count * block ||
+        index < 0 ||
+        index >= count ||
+        saved < 0 ||
+        saved >= count) {
+      return null;
+    }
+    final stride = max(
+      (8 * 1024 * 1024 + block - 1) ~/ block,
+      (count + 15) ~/ 16,
+    );
+    if (saved % stride != 0) return null;
+    final boundary = (max(index, saved) ~/ stride + 1) * stride;
+    final batch = min(8, (1024 * 1024 + 8 * 16) ~/ (block + 16));
+    return (
+      next: boundary < count ? boundary : 0,
+      batch: (saved - index).clamp(0, batch),
+    );
   }
 
   static (int, int?) _unpackPair(int count, int packed) {

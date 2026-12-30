@@ -811,6 +811,129 @@ void main() {
     },
   );
 
+  test('M30 rejoining a channel cannot revive a held history search', () async {
+    make(
+      engine: () => _Engine()
+        ..addChat(
+          10,
+          'Channel',
+          type: 'channel',
+          messages: [for (var id = 1; id <= 60; id++) _Engine.row(id)],
+        ),
+    );
+    addTearDown(service.dispose);
+    final client = await ready();
+    expect(await client.openChat(10), isTrue);
+    final chat = client.chats[10]!;
+    final engine = engines.single;
+    Future<void> membership(bool member) async {
+      engine.emit({
+        '@type': 'updateSupergroup',
+        'supergroup': {
+          '@type': 'supergroup',
+          'id': 10,
+          'is_channel': true,
+          'status': {
+            '@type': member ? 'chatMemberStatusMember' : 'chatMemberStatusLeft',
+          },
+        },
+      });
+      await _until(service, () => chat.channelMember == member);
+    }
+
+    await membership(true);
+    final page = client.searchHistory(chat)!;
+    expect(page.canContinue, isTrue);
+    final before = client.messagesOf(10);
+    engine.holdHistory = true;
+    final held = page.load(stillCurrent: () => true);
+    try {
+      await engine.historyStarted.future;
+      await membership(false);
+      expect(page.current, isFalse);
+      await membership(true);
+    } finally {
+      engine.releaseHistory.complete();
+    }
+    expect(await held, isFalse);
+    expect(page.visibleRows, isEmpty);
+    expect(client.messagesOf(10), before);
+    expect(client.searchHistory(chat)!.canContinue, isTrue);
+  });
+
+  test(
+    'M30 newer results expire on login change during cursor replay',
+    () async {
+      make(
+        engine: () => _Engine()
+          ..addChat(
+            10,
+            'History',
+            messages: [for (var id = 1; id <= 150; id++) _Engine.row(id)],
+          ),
+      );
+      addTearDown(service.dispose);
+      final client = await ready();
+      expect(await client.openChat(10), isTrue);
+      final page = client.searchHistory(client.chats[10]!)!;
+      expect(await page.load(stillCurrent: () => true), isTrue);
+      expect(await page.load(stillCurrent: () => true), isTrue);
+      expect(page.visibleRows.first.id, 50);
+      final engine = engines.single..holdHistory = true;
+      final held = page.load(stillCurrent: () => true, newer: true);
+      try {
+        await engine.historyStarted.future;
+        expect(await page.load(stillCurrent: () => true, newer: true), isFalse);
+        await service.stop();
+      } finally {
+        engine.releaseHistory.complete();
+      }
+      expect(await held, isFalse);
+      expect(page.canGoNewer, isFalse);
+      expect(page.visibleRows, isEmpty);
+      expect((await ready()).messagesOf(10), isEmpty);
+    },
+  );
+
+  test(
+    'M30 newer results bound cursor memory and return to current local rows',
+    () async {
+      make(
+        engine: () => _Engine()
+          ..addChat(
+            10,
+            'History',
+            messages: [for (var id = 1000; id < 1050; id++) _Engine.row(id)],
+          ),
+      );
+      addTearDown(service.dispose);
+      final client = await ready();
+      expect(await client.openChat(10), isTrue);
+      final page = client.searchHistory(client.chats[10]!)!;
+      final engine = engines.single;
+      const pages = maxTelegramMessagesPerChat + 3;
+      for (var i = 1; i <= pages; i++) {
+        engine.page = [_Engine.row(1000 - i)];
+        expect(await page.load(stillCurrent: () => true), isTrue);
+      }
+      engine.incoming(1050);
+      await Future<void>.delayed(Duration.zero);
+      for (var i = pages - 1; i >= 4; i--) {
+        engine.page = [_Engine.row(1000 - i)];
+        expect(await page.load(stillCurrent: () => true, newer: true), isTrue);
+        expect(page.visibleRows.single.id, 1000 - i);
+      }
+      final requests = engine.requests.length;
+      expect(await page.load(stillCurrent: () => true, newer: true), isTrue);
+      expect(page.canGoNewer, isFalse);
+      expect(await page.load(stillCurrent: () => true, newer: true), isFalse);
+      expect(page.visibleRows.first.id, 1050);
+      expect(page.visibleRows.last.id, 1000);
+      expect(engine.requests, hasLength(requests));
+      expect(client.messagesOf(10), page.visibleRows.reversed.toList());
+    },
+  );
+
   test('M30 a retired login never receives an old search page', () async {
     make();
     addTearDown(service.dispose);

@@ -44,6 +44,8 @@ void main() {
   test('M45 runs the requested private holder planner', () {
     final expected = Platform.environment['CONEST_HOLDER_NATIVE'];
     if (expected != null) expect(HolderPlan.isNative, expected == '1');
+    final busy = Platform.environment['CONEST_HOLDER_BUSY_NATIVE'];
+    if (busy != null) expect(HolderPlan.isBusyNative, busy == '1');
     expect(_check([]).first, isNull);
   });
 
@@ -65,6 +67,33 @@ void main() {
     expect(_check(rows.take(5).toList()).first, 3);
     expect(_check(rows.take(3).toList()).first, 0);
     expect(_check(rows.sublist(1, 3)).first, isNull);
+  });
+
+  test('M45 a fresh report cannot bypass a busy carrier-only route', () {
+    final other = _candidate(
+      reachable: 0,
+      otherRoute: true,
+      age: Duration.zero,
+      rank: 4,
+    );
+    for (var enabled = 0; enabled <= 7; enabled++) {
+      for (var busy = 0; busy <= 7; busy++) {
+        for (final direct in [false, true]) {
+          final row = _candidate(
+            enabled: enabled,
+            relay: enabled,
+            busy: busy,
+            age: Duration.zero,
+            otherRoute: direct,
+          );
+          final available = direct || enabled & ~busy != 0;
+          final plan = _check([row, other]);
+          expect(plan.first, available ? 0 : 1);
+          expect(plan.carriers(0), enabled);
+          expect(_check([row]).first, available ? 0 : null);
+        }
+      }
+    }
   });
 
   test(

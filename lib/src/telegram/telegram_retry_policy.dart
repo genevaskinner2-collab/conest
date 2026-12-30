@@ -8,20 +8,32 @@ import 'telegram_native.dart';
 typedef _Native = Uint8 Function(Pointer<Int64>, Size);
 typedef _Check = int Function(Pointer<Int64>, int);
 
-/// Validate a single server-held retry. The native policy compares identities
-/// and retry terms. Message text, attachment names and paths stay local.
+/// Compare a failed outgoing row with TDLib before retrying or discarding.
+/// Message text, attachment names and paths stay local.
 abstract final class TelegramRetryPolicy {
-  static final _check = _load();
+  static final _check = _load('conest_telegram_retry_v1');
+  static final _identity = _load('conest_telegram_failed_row_v1');
   static bool get native => _check != null;
+  static bool get nativeIdentity => _identity != null;
 
-  static _Check? _load() {
-    const symbol = 'conest_telegram_retry_v1';
+  static _Check? _load(String symbol) {
     final library = telegramNativeLibrary;
     if (library == null || !library.providesSymbol(symbol)) return null;
     return library.lookupFunction<_Native, _Check>(symbol, isLeaf: true);
   }
 
-  static bool matches(TgMessage shown, Map<String, dynamic> result) {
+  static bool matches(TgMessage shown, Map<String, dynamic> result) =>
+      _matches(shown, result, retry: true);
+
+  // Identity alone never grants either a resend or a deletion.
+  static bool sameFailedRow(TgMessage shown, Map<String, dynamic> result) =>
+      _matches(shown, result, retry: false);
+
+  static bool _matches(
+    TgMessage shown,
+    Map<String, dynamic> result, {
+    required bool retry,
+  }) {
     final fresh = TgMessage.live(result, destination: shown.chatId);
     final state = result['sending_state'];
     final sender = result['sender_id'];
@@ -37,7 +49,7 @@ abstract final class TelegramRetryPolicy {
       return false;
     }
 
-    // Display rows suppress a foreign or unrecognized reply. A retry must
+    // Display rows suppress a foreign or unrecognized reply. Both actions must
     // still distinguish either one from an actual standalone message.
     final reply = result['reply_to'];
     var source = 0;
@@ -70,16 +82,19 @@ abstract final class TelegramRetryPolicy {
         (state['need_another_reply_quote'] == false ? 0 : 4) |
         (state['need_drop_reply'] == false ? 0 : 8) |
         (state['retry_after'] == 0 ? 0 : 16);
-    final check = _check;
+    final check = retry ? _check : _identity;
     if (check != null) {
       return using((arena) {
-        final input = arena<Int64>(21);
+        final words = retry ? 21 : 19;
+        final input = arena<Int64>(words);
         _write(input, shown);
         _write(input + 9, fresh);
         input[18] = source;
-        input[19] = stars;
-        input[20] = conditions;
-        return check(input, 21) == 1;
+        if (retry) {
+          input[19] = stars;
+          input[20] = conditions;
+        }
+        return check(input, words) == 1;
       });
     }
 
@@ -88,8 +103,7 @@ abstract final class TelegramRetryPolicy {
     final size = shown.content.file?.size ?? 0;
     final bytes = file?.size ?? 0;
     final replyId = fresh.replyToId ?? 0;
-    return conditions == 1 &&
-        stars == 0 &&
+    return (!retry || conditions == 1 && stars == 0) &&
         fresh.id == shown.id &&
         fresh.outgoing &&
         fresh.sendState == TgSendState.failed &&

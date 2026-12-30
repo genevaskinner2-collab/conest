@@ -7,6 +7,7 @@ import 'carrier.dart';
 import 'limits/radio_airtime.dart';
 import 'meshtastic/protobuf.dart';
 import 'meshtastic/radio.dart';
+import 'own_mesh/radio_sessions.dart';
 import 'radio/android_radio_link.dart';
 import 'radio/byte_link.dart';
 import 'transport_models.dart';
@@ -186,7 +187,13 @@ class MeshtasticCarrierChannel
     this.onText,
     this.onAck,
     MeshtasticConnector? connector,
+    RadioSessions? sessions,
   }) : _connector = connector ?? connectMeshtastic,
+       _sessions =
+           sessions ??
+           RadioSessions.forConnector(
+             connector == connectMeshtastic ? null : connector,
+           ),
        _nodeNum = config.nodeNum;
 
   /// A text message from a Meshtastic app user (port 1), when
@@ -199,6 +206,8 @@ class MeshtasticCarrierChannel
 
   final MeshtasticCarrierConfig config;
   final MeshtasticConnector _connector;
+  final RadioSessions _sessions;
+  RadioSession? _session;
 
   /// A frame from the node whose number (8 hex digits) is [sender].
   final void Function(String sender, Uint8List frame) onFrame;
@@ -240,6 +249,8 @@ class MeshtasticCarrierChannel
   Future<void> stop() async {
     _started = false;
     _generation++;
+    _session?.cancel();
+    _frameDestinations.clear();
     _radio = null;
     _wake?.complete();
     _wake = null;
@@ -326,27 +337,37 @@ class MeshtasticCarrierChannel
     while (current()) {
       MeshtasticRadio? radio;
       DateTime? connectedAt;
+      final session = _session = _sessions.request(
+        config.link == MeshtasticLink.serial
+            ? RadioMedium.serial
+            : RadioMedium.tcp,
+        config.host,
+        port: config.port,
+      );
+      bool released;
       try {
         _setState(MeshtasticCarrierState.connecting);
-        final link = await _connector(config);
-        if (!current()) {
-          await link.close();
-          break;
-        }
+        if (!await session.ready) throw StateError('The radio is unavailable.');
+        if (!current()) break;
+        final link = session.bind(await _connector(config));
+        if (!current()) break;
         radio = await MeshtasticRadio.open(link);
         if (!current()) break;
-        final subscription = radio.packets.listen(_receive);
+        final subscription = radio.packets.listen((packet) {
+          if (current()) _receive(packet);
+        });
         _radio = radio;
         final nodeNum = radio.myNodeNum!;
         if (nodeNum != _nodeNum) {
           _nodeNum = nodeNum;
           onNodeNum?.call(nodeNum);
         }
+        if (!current()) break;
         connectedAt = DateTime.now();
         _lastError = null;
-        _setState(MeshtasticCarrierState.connected);
         final wake = Completer<void>();
         _wake = wake;
+        _setState(MeshtasticCarrierState.connected);
         await Future.any([radio.closed, wake.future]);
         await subscription.cancel();
         if (current()) throw StateError('The Meshtastic radio disconnected.');
@@ -357,9 +378,10 @@ class MeshtasticCarrierChannel
         }
       } finally {
         if (identical(_radio, radio)) _radio = null;
-        await radio?.close();
+        if (identical(_session, session)) _session = null;
+        released = await session.finish(radio?.close);
       }
-      if (!current()) break;
+      if (!released || !current()) break;
       if (connectedAt != null &&
           DateTime.now().difference(connectedAt) >
               const Duration(seconds: 30)) {
