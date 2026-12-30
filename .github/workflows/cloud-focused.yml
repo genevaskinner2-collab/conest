@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Telegram spoiler fields and metered recovery on 11d919a1
+run-name: Metered recovery, strict M33 and Telegram compatibility on 84d9c62e
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,11 +18,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      CONEST_BUILD_ID: 11d919a1d1a431cea96c8937ab128bee16d6a5d5
+      CONEST_BUILD_ID: 84d9c62e7cdaab247e9eca518906bf806fe2e3f5
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 11d919a1d1a431cea96c8937ab128bee16d6a5d5
+          ref: 84d9c62e7cdaab247e9eca518906bf806fe2e3f5
           fetch-depth: 2
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -38,7 +38,7 @@ jobs:
       - name: Verify original integration checkout and lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "11d919a1d1a431cea96c8937ab128bee16d6a5d5"
+          test "$(git rev-parse HEAD)" = "84d9c62e7cdaab247e9eca518906bf806fe2e3f5"
           git diff --check HEAD^ HEAD || echo "::warning::Integration diff has whitespace issues"
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD
@@ -78,7 +78,7 @@ jobs:
           elif mode=='spoiler':
               assert counts=={'telegram_spoilers_test.dart':24}
           elif mode=='quota':
-              assert counts['sync_accounting_recovery_test.dart']==36 and counts['sync_accounting_storage_test.dart']==19 and counts['sync_accounting_reconcile_test.dart']==6 and counts['sync_quota_test.dart']>0
+              assert counts['sync_accounting_recovery_test.dart']==43 and counts['sync_accounting_storage_test.dart']==24 and counts['sync_accounting_reconcile_test.dart']==6 and counts['sync_quota_test.dart']==50
           if mode!='negative': assert ok is True and set(done.values())=={'success'}
           PY
           cat > "$RUNNER_TEMP/run-suite" <<'SH'
@@ -124,7 +124,187 @@ jobs:
           assert bytes(get(i) for i in range(len(rev)+1))==rev+b'\0'
           print("Loaded native and core identity",rev.decode())
           PY
-      - name: Confirm both oversized edits are accepted before the fix
+      - name: Strict linked acceptance with discovery check
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/strict.jsonl"
+          status=0
+          sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env CONEST_NATIVE_LIBRARY="$PWD/target/debug/libconest_native.so" CONEST_ENVELOPE_NATIVE=1 CONEST_VAULT_ACCELERATION=1 CONEST_HISTORY_ORDER_NATIVE=1 CONEST_HISTORY_WINDOW_NATIVE=1 CONEST_HISTORY_DIGEST_NATIVE=1 CONEST_SERVICE_NATIVE=1 CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --dart-define=M33_ACCEPTANCE=true --reporter json --name "M33 (delayed history after deletion|contact state after vault restart|transfer integrity)" test/messenger_controller_test.dart
+          ' offline "$(id -un)" "$(command -v flutter)" > "$result" || status=$?
+          python3 - "$result" <<'PY'
+          import json, sys
+          expected = {f'M33 {group} {case}' for group, cases in [
+              ('delayed history after deletion', 'saved-live direct-live saved-off direct-off saved-restart direct-restart'),
+              ('contact state after vault restart', 'control peerRemoved localRemoved reapproved'),
+              ('transfer integrity', 'automatic manual cache'),
+          ] for case in cases.split()}
+          seen, outcomes, complete = {}, {}, False
+          for line in open(sys.argv[1]):
+              if not line.startswith('{'): continue
+              e = json.loads(line)
+              if e.get('type') == 'done':
+                  complete = e.get('success') is True
+              if e.get('type') == 'testStart':
+                  for name in expected:
+                      if e['test']['name'].endswith(name):
+                          seen[e['test']['id']] = name
+              if e.get('type') == 'error': print(e.get('error','')[:500])
+              if e.get('type') == 'testDone' and e['testID'] in seen:
+                  n = seen[e['testID']]
+                  assert n not in outcomes, n
+                  outcomes[n] = 'hidden' if e.get('hidden') else 'skipped' if e.get('skipped') else e['result']
+                  print(n, outcomes[n])
+          print('Discovered',len(seen),'missing',sorted(expected-set(seen.values())))
+          print('Unfinished',sorted(set(seen.values())-outcomes.keys()),'complete',complete)
+          assert complete
+          assert len(seen) == 13 and outcomes.keys() == expected and set(outcomes.values()) == {'success'}
+          PY
+          exit "$status"
+      - name: Rust accounting checks
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          runner=$(mktemp)
+          trap 'rm -f "$runner"' EXIT
+          cat >"$runner" <<'SH'
+          #!/bin/bash
+          exec sudo unshare --net /bin/bash -ec 'ip link set lo up; exec sudo -H -u "$1" -- "${@:2}"' offline "$(id -un)" "$@"
+          SH
+          chmod 700 "$runner"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner"
+          cargo test --locked -p conest_core -p conest_native --lib -- accounting:: | tee "$RUNNER_TEMP/rust"
+          grep -F 'clock_reversal_never_retires_a_newer_day ... ok' "$RUNNER_TEMP/rust"
+          grep -F 'invalid_lengths_pointers_and_capacity_leave_output_untouched ... ok' "$RUNNER_TEMP/rust"
+          cargo clippy --locked -p conest_core -p conest_native --lib
+      - name: Default metered prepayment and companion recovery with both backends
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          file=test/sync_accounting_recovery_test.dart
+          cp "$file" "$RUNNER_TEMP/original.dart"
+          trap 'cp "$RUNNER_TEMP/original.dart" "$file"' EXIT
+          cat > "$RUNNER_TEMP/probe" <<'DART'
+            for (final fault in [
+              'intact',
+              'lost journal',
+              'journal directory',
+              'lost receipt',
+              'interrupted payment',
+              'legacy rewrite',
+              'legacy without receipt',
+            ]) {
+              test('incoming metered recovery after $fault', () async {
+                const flow = QuotaFlow.receivedHistory;
+                Future<QuotaTicket> receive(int amount) async {
+                  final ticket = quota.reserve(first, flow, metered, amount, now, batch: false)!;
+                  expect(await ticket.ensure(persist), isTrue);
+                  expect(ticket.permits(metered, now), isTrue);
+                  return ticket;
+                }
+
+                (await receive(mib)).commit();
+                final older = await vault.readAsBytes();
+                final pending = await receive(7 * mib);
+                if (fault != 'interrupted payment') {
+                  pending.commit();
+                }
+                expect(quota.reserve(other, flow, metered, 1, now), isNull);
+                quota.close();
+                if (fault == 'interrupted payment') {
+                  pending.refund();
+                }
+                expect(await receipt().exists(), isTrue);
+                expect(await usage().exists(), isTrue);
+                final savedJournal = await usage().readAsBytes();
+                final savedReceipt = await receipt().readAsBytes();
+                if (fault.startsWith('legacy')) {
+                  await legacySave();
+                } else {
+                  await File('${vault.path}.bak').writeAsBytes(older, flush: true);
+                  await vault.writeAsBytes([123], flush: true);
+                }
+                final lost = fault == 'lost journal' || fault == 'journal directory';
+                final missingReceipt = fault == 'lost receipt' || fault == 'legacy without receipt';
+                if (lost) {
+                  await usage().delete();
+                }
+                if (fault == 'journal directory') {
+                  await Directory(usage().path).create();
+                }
+                if (missingReceipt) {
+                  await receipt().delete();
+                }
+
+                for (var pass = 1; pass <= 2; pass++) {
+                  final disk = store();
+                  final snapshot = await disk.load();
+                  expect(snapshot.identity!.deviceId, identity.deviceId);
+                  if (pass == 2) {
+                    expect(snapshot.localeCode, 'de');
+                  }
+                  final fresh = disk.openSyncQuota(owner, snapshot.syncQuota);
+                  final held = fresh.meteredHeld(now);
+                  final offer = fresh.reserve(first, flow, metered, 7 * mib, now, batch: false);
+                  var permitted = false;
+                  if (offer != null) {
+                    final durable = await offer.ensure(() async {
+                      final record = fresh.snapshot;
+                      await disk.save(snapshot.copyWith(syncQuota: record));
+                      fresh.saved(record);
+                    });
+                    permitted = durable && offer.permits(metered, now);
+                    offer.refund();
+                  }
+                  stdout.writeln('RECOVERY $fault pass=$pass held=$held offer=${offer != null} permitted=$permitted');
+                  expect(permitted, isFalse);
+                  expect(offer, isNull);
+                  expect(fresh.reserve(other, flow, metered, 1, now), isNull);
+                  expect(fresh.locked, isFalse);
+                  expect(held, lost || missingReceipt);
+                  if (!held) {
+                    expect(fresh.usage(now, metered)!.receivedHistory, cap);
+                  }
+                  final ordinary = fresh.reserve(other, flow, QuotaRate.steady, 1, now);
+                  expect(ordinary, isNotNull);
+                  ordinary!.refund();
+                  if (pass == 1) {
+                    await disk.save(snapshot.copyWith(localeCode: 'de'));
+                  }
+                }
+                if (lost || missingReceipt) {
+                  if (fault == 'journal directory') {
+                    await Directory(usage().path).delete();
+                  }
+                  await usage().writeAsBytes(savedJournal, flush: true);
+                  await receipt().writeAsBytes(savedReceipt, flush: true);
+                  final restored = await reopen();
+                  expect(restored.meteredHeld(now), isFalse);
+                  expect(restored.usage(now, metered)!.receivedHistory, cap);
+                  expect(restored.reserve(other, flow, metered, 1, now), isNull);
+                }
+              });
+            }
+          DART
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p=Path('test/sync_accounting_recovery_test.dart')
+          s=p.read_text()
+          pos=s.index("  test('7 MiB committed")
+          p.write_text(s[:pos]+(Path(os.environ['RUNNER_TEMP'])/'probe').read_text()+'\n'+s[pos:])
+          PY
+          dart format "$file"
+          git diff --check
+          status=0
+          flutter analyze --no-pub "$file" || status=1
+          for flag in 0 1; do
+            "$RUNNER_TEMP/run-suite" quota "$flag" "$file" test/sync_accounting_storage_test.dart test/sync_accounting_reconcile_test.dart test/sync_quota_test.dart || status=1
+          done
+          exit "$status"
+      - name: Check exact 711928ab files and run spoiler tests on both backends
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
           set -euo pipefail
@@ -276,14 +456,6 @@ jobs:
                  (tester) async {
           PATCH
           echo "1741f476a4dd1265889731fdf535da48aee4e550fe030aafa4765396564312dc  $patch" | sha256sum -c -
-          git apply --whitespace=error --include=test/telegram_spoilers_test.dart "$patch"
-          trap 'git apply -R --include=test/telegram_spoilers_test.dart "$patch"' EXIT
-          "$RUNNER_TEMP/run-suite" negative 0 --name 'spoiler fields share one UTF-16|spoiler composition budgets trimmed' test/telegram_spoilers_test.dart
-      - name: Check exact 711928ab files and run spoiler tests on both backends
-        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          patch="$RUNNER_TEMP/sections.patch"
           test ! -e lib/src/ui/telegram_section_limit.dart
           git apply --whitespace=error "$patch"
           trap 'git apply -R "$patch"' EXIT
@@ -292,136 +464,11 @@ jobs:
           test "$(git hash-object lib/src/ui/telegram_spoiler_screen.dart)" = "516c2fa119c03094a277d35863ddb789b14e9187"
           test "$(git hash-object test/telegram_spoilers_test.dart)" = "0e48b448a609a258a4ee4549b3c2435e8e25e8df"
           git diff --check
-          dart format --output=none lib/src/ui/telegram_section_limit.dart lib/src/ui/telegram_spoiler_composer.dart lib/src/ui/telegram_spoiler_screen.dart test/telegram_spoilers_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/ui/telegram_section_limit.dart lib/src/ui/telegram_spoiler_composer.dart lib/src/ui/telegram_spoiler_screen.dart test/telegram_spoilers_test.dart
           status=0
           flutter analyze --no-pub lib/src/ui/telegram_section_limit.dart lib/src/ui/telegram_spoiler_composer.dart lib/src/ui/telegram_spoiler_screen.dart test/telegram_spoilers_test.dart || status=1
           for flag in 0 1; do
             "$RUNNER_TEMP/run-suite" spoiler "$flag" test/telegram_spoilers_test.dart || status=1
-          done
-          exit "$status"
-      - name: Default metered prepayment and companion recovery with both backends
-        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          file=test/sync_accounting_recovery_test.dart
-          cp "$file" "$RUNNER_TEMP/original.dart"
-          trap 'cp "$RUNNER_TEMP/original.dart" "$file"' EXIT
-          cat > "$RUNNER_TEMP/probe" <<'DART'
-            for (final fault in [
-              'intact',
-              'lost journal',
-              'journal directory',
-              'lost receipt',
-              'interrupted payment',
-              'legacy rewrite',
-              'legacy without receipt',
-            ]) {
-              test('incoming metered recovery after $fault', () async {
-                const flow = QuotaFlow.receivedHistory;
-                Future<QuotaTicket> receive(int amount) async {
-                  final ticket = quota.reserve(first, flow, metered, amount, now, batch: false)!;
-                  expect(await ticket.ensure(persist), isTrue);
-                  expect(ticket.permits(metered, now), isTrue);
-                  return ticket;
-                }
-
-                (await receive(mib)).commit();
-                final older = await vault.readAsBytes();
-                final pending = await receive(7 * mib);
-                if (fault != 'interrupted payment') {
-                  pending.commit();
-                }
-                expect(quota.reserve(other, flow, metered, 1, now), isNull);
-                quota.close();
-                if (fault == 'interrupted payment') {
-                  pending.refund();
-                }
-                expect(await receipt().exists(), isTrue);
-                expect(await usage().exists(), isTrue);
-                final savedJournal = await usage().readAsBytes();
-                final savedReceipt = await receipt().readAsBytes();
-                if (fault.startsWith('legacy')) {
-                  await legacySave();
-                } else {
-                  await File('${vault.path}.bak').writeAsBytes(older, flush: true);
-                  await vault.writeAsBytes([123], flush: true);
-                }
-                final lost = fault == 'lost journal' || fault == 'journal directory';
-                final missingReceipt = fault == 'lost receipt' || fault == 'legacy without receipt';
-                if (lost) {
-                  await usage().delete();
-                }
-                if (fault == 'journal directory') {
-                  await Directory(usage().path).create();
-                }
-                if (missingReceipt) {
-                  await receipt().delete();
-                }
-
-                for (var pass = 1; pass <= 2; pass++) {
-                  final disk = store();
-                  final snapshot = await disk.load();
-                  expect(snapshot.identity!.deviceId, identity.deviceId);
-                  if (pass == 2) {
-                    expect(snapshot.localeCode, 'de');
-                  }
-                  final fresh = disk.openSyncQuota(owner, snapshot.syncQuota);
-                  final held = fresh.meteredHeld(now);
-                  final offer = fresh.reserve(first, flow, metered, 7 * mib, now, batch: false);
-                  var permitted = false;
-                  if (offer != null) {
-                    final durable = await offer.ensure(() async {
-                      final record = fresh.snapshot;
-                      await disk.save(snapshot.copyWith(syncQuota: record));
-                      fresh.saved(record);
-                    });
-                    permitted = durable && offer.permits(metered, now);
-                    offer.refund();
-                  }
-                  stdout.writeln('RECOVERY $fault pass=$pass held=$held offer=${offer != null} permitted=$permitted');
-                  expect(permitted, isFalse);
-                  expect(offer, isNull);
-                  expect(fresh.reserve(other, flow, metered, 1, now), isNull);
-                  expect(fresh.locked, isFalse);
-                  expect(held, lost || missingReceipt);
-                  if (!held) {
-                    expect(fresh.usage(now, metered)!.receivedHistory, cap);
-                  }
-                  final ordinary = fresh.reserve(other, flow, QuotaRate.steady, 1, now);
-                  expect(ordinary, isNotNull);
-                  ordinary!.refund();
-                  if (pass == 1) {
-                    await disk.save(snapshot.copyWith(localeCode: 'de'));
-                  }
-                }
-                if (lost || missingReceipt) {
-                  if (fault == 'journal directory') {
-                    await Directory(usage().path).delete();
-                  }
-                  await usage().writeAsBytes(savedJournal, flush: true);
-                  await receipt().writeAsBytes(savedReceipt, flush: true);
-                  final restored = await reopen();
-                  expect(restored.meteredHeld(now), isFalse);
-                  expect(restored.usage(now, metered)!.receivedHistory, cap);
-                  expect(restored.reserve(other, flow, metered, 1, now), isNull);
-                }
-              });
-            }
-          DART
-          python3 - <<'PY'
-          from pathlib import Path
-          import os
-          p=Path('test/sync_accounting_recovery_test.dart')
-          s=p.read_text()
-          pos=s.index("  test('7 MiB committed")
-          p.write_text(s[:pos]+(Path(os.environ['RUNNER_TEMP'])/'probe').read_text()+'\n'+s[pos:])
-          PY
-          dart format "$file"
-          git diff --check
-          status=0
-          flutter analyze --no-pub "$file" || status=1
-          for flag in 0 1; do
-            "$RUNNER_TEMP/run-suite" quota "$flag" "$file" test/sync_accounting_storage_test.dart test/sync_accounting_reconcile_test.dart test/sync_quota_test.dart || status=1
           done
           exit "$status"
       - name: Confirm unchanged tracked files
