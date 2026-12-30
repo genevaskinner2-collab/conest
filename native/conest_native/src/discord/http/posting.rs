@@ -4,8 +4,8 @@
 //! No ordinary OAuth scope grants a standalone personal message inbox.
 //! Never accept caller-supplied webhook URLs, tokens or identities.
 use super::{
-    Error, Exchange, Grant, ME, Transport, Value, ascii, automated, discord, header, json, reqwest,
-    send_bounded,
+    Error, Exchange, Grant, JsonReply, ME, Transport, Value, ascii, automated, discord, header,
+    json, reqwest, send_bounded,
 };
 use std::time::Instant;
 
@@ -13,10 +13,10 @@ use std::time::Instant;
 pub(super) enum Action {
     Authorize,
     Send,
+    Reactions,
     Edit,
     Delete,
     Remove,
-    Forget,
 }
 
 impl Action {
@@ -24,10 +24,10 @@ impl Action {
         match path {
             "channelAuthorize" => Some(Self::Authorize),
             "channelSend" => Some(Self::Send),
+            "channelReactions" => Some(Self::Reactions),
             "channelEditPost" => Some(Self::Edit),
             "channelDeletePost" => Some(Self::Delete),
             "channelRemove" => Some(Self::Remove),
-            "channelForget" => Some(Self::Forget),
             _ => None,
         }
     }
@@ -174,6 +174,25 @@ impl Channel {
 }
 
 impl Transport {
+    /// Local release has no provider request, including when a browser
+    /// result arrives after cancellation. Leave the login and every
+    /// provider retry deadline untouched even if the grant has expired.
+    pub(super) fn forget_channel(&mut self, input: &Value) -> Result<Value, Error> {
+        let channel = self.channel.as_ref().ok_or(Error::Channel("changed"))?;
+        if input.as_object().map(|map| map.len()) != Some(3)
+            || input["owner"] != channel.owner
+            || input["target"] != channel.view()
+            || !self
+                .grant
+                .as_ref()
+                .is_some_and(|grant| channel.belongs_to(grant))
+        {
+            return Err(Error::Invalid);
+        }
+        self.channel = None;
+        Ok(json!({"forgotten":true}))
+    }
+
     pub(super) fn retire_missing_channel(&mut self) {
         if let Some(channel) = &self.channel
             && !self
@@ -214,7 +233,7 @@ impl Transport {
     ) -> Result<Value, Error>
     where
         F: FnMut(reqwest::RequestBuilder) -> Fut,
-        Fut: Future<Output = Result<(u16, Option<f64>, Vec<u8>), Error>>,
+        Fut: Future<Output = Result<JsonReply, Error>>,
     {
         let owner = input["owner"].as_str().ok_or(Error::Invalid)?;
         self.posting_grant(owner)?;
@@ -262,8 +281,8 @@ impl Transport {
         let fields = match action {
             Action::Send => 4,
             Action::Edit => 6,
-            Action::Delete => 5,
-            Action::Remove | Action::Forget => 3,
+            Action::Delete | Action::Reactions => 5,
+            Action::Remove => 3,
             Action::Authorize => unreachable!(),
         };
         if !channel.belongs_to(self.posting_grant(owner)?)
@@ -272,7 +291,7 @@ impl Transport {
         {
             return Err(Error::Invalid);
         }
-        let post = if matches!(action, Action::Edit | Action::Delete) {
+        let post = if matches!(action, Action::Edit | Action::Delete | Action::Reactions) {
             let id = input["message"].as_str().ok_or(Error::Invalid)?;
             let revision = input["revision"].as_u64().ok_or(Error::Invalid)?;
             let (prior, _) = channel
@@ -299,38 +318,37 @@ impl Transport {
                 } else {
                     client.patch(message_url.as_deref().ok_or(Error::Invalid)?)
                 };
-                text_request(request, text)
+                Some(text_request(request, text))
             }
-            Action::Delete => client.delete(message_url.as_deref().ok_or(Error::Invalid)?),
-            Action::Remove => client.delete(channel.endpoint()),
-            // A cancellation can race the response to the OAuth exchange.
-            // Release local access without mutating anything in Discord.
-            Action::Forget => {
-                self.channel = None;
-                return Ok(json!({"forgotten":true}));
-            }
+            Action::Reactions => None,
+            Action::Delete => Some(client.delete(message_url.as_deref().ok_or(Error::Invalid)?)),
+            Action::Remove => Some(client.delete(channel.endpoint())),
             Action::Authorize => unreachable!(),
         };
 
         // A webhook credential can remain valid after the authorizing user
         // leaves. Require a live membership, then re-read the exact hook to
-        // catch a move or rename before issuing the single requested write.
+        // catch a move or rename before reading or changing a post.
         let membership = format!("{ME}/guilds/{}/member", channel.guild);
         let hook = client.get(channel.endpoint());
         let grant = self.posting_grant(owner)?;
         let route = grant.route(&membership).ok_or(Error::Invalid)?;
-        let result = send(
+        let mut result = send(
             client
                 .get(format!("https://discord.com{route}"))
                 .bearer_auth(&grant.bearer),
         )
         .await?;
+        let server_date = result.date.take();
         let member = self.channel_response(result, Step::Member)?;
         if member["user"]["id"] != owner
             || automated(&member["user"])
             || !matches!(member.get("pending"), None | Some(Value::Bool(false)))
             || matches!(action, Action::Send | Action::Edit)
-                && !member["communication_disabled_until"].is_null()
+                && !timeout_clear(
+                    &member["communication_disabled_until"],
+                    server_date.as_ref(),
+                )
         {
             return Err(Error::Channel("member"));
         }
@@ -356,8 +374,11 @@ impl Transport {
                 return Err(Error::Channel("postChanged"));
             }
             self.posting_grant(owner)?;
+            if action == Action::Reactions {
+                return reactions(id, revision, &current).ok_or(Error::Channel("inspection"));
+            }
         }
-        let result = send(write)
+        let result = send(write.ok_or(Error::Invalid)?)
             .await
             .map_err(|_| Error::Channel("unconfirmed"))?;
         if action == Action::Remove {
@@ -366,7 +387,7 @@ impl Transport {
             return Ok(json!({"removed":true}));
         }
         if let Some((id, revision)) = post {
-            if result.0 == 404 {
+            if result.status == 404 {
                 if let Some(channel) = &mut self.channel {
                     channel.posts.retire(id, revision);
                 }
@@ -388,7 +409,12 @@ impl Transport {
 
     fn channel_response(
         &mut self,
-        (status, retry, bytes): (u16, Option<f64>, Vec<u8>),
+        JsonReply {
+            status,
+            retry,
+            bytes,
+            ..
+        }: JsonReply,
         step: Step,
     ) -> Result<Value, Error> {
         if status == 429 {
@@ -426,6 +452,28 @@ impl Transport {
     }
 }
 
+/// Discord can retain a past timeout on a guild member. Compare against
+/// the same authenticated response's Date, never a caller or device clock.
+/// https://docs.discord.com/developers/resources/guild#guild-member-object
+fn timeout_clear(until: &Value, date: Option<&header::HeaderValue>) -> bool {
+    if until.is_null() {
+        return true;
+    }
+    let Some(until) = until.as_str().filter(|value| value.len() <= 64) else {
+        return false;
+    };
+    let Some(date) = date
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() == 29 && v.ends_with(" GMT"))
+    else {
+        return false;
+    };
+    let Ok(now) = chrono::DateTime::parse_from_rfc2822(date) else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(until).is_ok_and(|deadline| deadline < now)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Authorize,
@@ -435,6 +483,33 @@ enum Step {
     Review,
     Post,
     Remove,
+}
+
+/// Get Webhook Message may include aggregate reactions. Never ask for
+/// the users behind them or expose the raw response to the client.
+fn reactions(id: &str, revision: u64, message: &Value) -> Option<Value> {
+    let rows = match message.get("reactions") {
+        None => &[][..],
+        Some(Value::Array(rows)) if rows.len() <= 64 => rows.as_slice(),
+        _ => return None,
+    };
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        let emoji = &row["emoji"];
+        let custom = match &emoji["id"] {
+            Value::Null => None,
+            value => Some(value.as_str()?),
+        };
+        let name = match &emoji["name"] {
+            Value::Null => None,
+            value => Some(value.as_str()?),
+        };
+        let (name, count) = discord::channel_reaction(custom, name, row["count"].as_u64()?)?;
+        result.push(json!({"name":name, "custom":custom.is_some(), "count":count}));
+    }
+    let mut reply = json!({"message":id,"revision":revision});
+    reply["reactions"] = Value::Array(result);
+    Some(reply)
 }
 
 fn text_request(request: reqwest::RequestBuilder, text: &str) -> reqwest::RequestBuilder {
@@ -501,7 +576,14 @@ mod tests {
             .block_on(transport.run_channel_action(action, input, &mut |request| {
                 requests.push(request.build().unwrap());
                 let (status, data) = responses.next().expect("unexpected HTTP call");
-                ready(Ok((status, None, data.to_string().into_bytes())))
+                ready(Ok(JsonReply {
+                    status,
+                    retry: None,
+                    bytes: data.to_string().into_bytes(),
+                    date: Some(header::HeaderValue::from_static(
+                        "Tue, 02 Jan 2024 10:00:00 GMT",
+                    )),
+                }))
             }));
         assert!(responses.next().is_none(), "missing HTTP call");
         (result.map_err(|e| e.reply()), requests)
@@ -658,6 +740,98 @@ mod tests {
     }
 
     #[test]
+    fn reactions_read_only_an_unchanged_post_and_return_counts_without_identities() {
+        let (mut transport, mut input, mut message) = posted();
+        input["path"] = json!("channelReactions");
+        message["reactions"] = json!([
+            {"count":3, "me":true, "emoji":{"id":null,"name":"👍"}},
+            {"count":1, "emoji":{"id":"120","name":"wave","user":{"id":"55"}}},
+            {"count":2, "emoji":{"id":"121","name":null}}
+        ]);
+        let check = |post: Value| {
+            vec![
+                (200, member()),
+                (200, issued()["webhook"].take()),
+                (200, post),
+            ]
+        };
+        let (done, requests) = run(&mut transport, &input, check(message.clone()));
+        assert_eq!(
+            done.unwrap(),
+            json!({
+                "message":"88","revision":1,"reactions":[
+                    {"custom":false,"name":"👍","count":3},
+                    {"custom":true,"name":"wave","count":1},
+                    {"custom":true,"name":null,"count":2}
+                ]
+            })
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.method() == reqwest::Method::GET && r.body().is_none())
+        );
+        assert_eq!(
+            requests[2].url().path(),
+            "/api/v10/webhooks/61/synthetic_hook/messages/88"
+        );
+        assert!(!requests[2].headers().contains_key(header::AUTHORIZATION));
+        message.as_object_mut().unwrap().remove("reactions");
+        assert_eq!(
+            run(&mut transport, &input, check(message.clone()))
+                .0
+                .unwrap()["reactions"],
+            json!([])
+        );
+        message["content"] = json!("different");
+        let (failed, _) = run(&mut transport, &input, check(message));
+        assert_eq!(
+            failed.unwrap_err(),
+            json!({"error":"channel","issue":"postChanged"})
+        );
+        assert!(run(&mut transport, &input, vec![]).0.is_err());
+    }
+
+    #[test]
+    fn a_reaction_check_cannot_be_used_to_browse_other_messages() {
+        let (mut transport, mut input, _) = posted();
+        input["path"] = json!("channelReactions");
+        for (key, value) in [
+            ("message", json!("89")),
+            ("revision", json!(2)),
+            ("owner", json!("97")),
+            ("extra", json!(true)),
+        ] {
+            let mut altered = input.clone();
+            altered[key] = value;
+            assert!(run(&mut transport, &altered, vec![]).0.is_err());
+        }
+        let (mut other, _) = connected();
+        assert!(run(&mut other, &input, vec![]).0.is_err());
+        let (failed, requests) = run(&mut transport, &input, vec![(403, json!({}))]);
+        assert_eq!(
+            failed.unwrap_err(),
+            json!({"error":"channel","issue":"member"})
+        );
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method(), reqwest::Method::GET);
+    }
+
+    #[test]
+    fn a_malformed_reaction_snapshot_cannot_be_partially_published() {
+        let one = json!({"count":1,"emoji":{"name":"👍"}});
+        for invalid in [
+            json!(null),
+            json!([one,{"emoji":{"name":"bad"},"count":2}]),
+            json!([one,{"emoji":{"name":"👍"},"count":0}]),
+            json!([{"emoji":{"id":true},"count":1}]),
+            json!(vec![one.clone(); 65]),
+        ] {
+            assert!(reactions("88", 1, &json!({"reactions":invalid})).is_none());
+        }
+    }
+
+    #[test]
     fn a_foreign_missing_or_modified_webhook_post_is_never_changed() {
         for (field, invalid) in [
             ("id", json!("11")),
@@ -769,6 +943,54 @@ mod tests {
     }
 
     #[test]
+    fn a_past_timeout_on_the_same_member_response_allows_an_explicit_post() {
+        let (mut transport, input) = connected();
+        let mut current = member();
+        current["communication_disabled_until"] = json!("2024-01-02T10:59:59.999999+01:00");
+        let (reply, requests) = run(
+            &mut transport,
+            &input,
+            vec![
+                (200, current),
+                (200, issued()["webhook"].take()),
+                (200, json!({"id":"88","channel_id":"71","webhook_id":"61"})),
+            ],
+        );
+        assert_eq!(reply.unwrap()["message"], "88");
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].method(), reqwest::Method::POST);
+    }
+
+    #[test]
+    fn missing_server_time_and_active_or_ambiguous_timeouts_cannot_authorize_writes() {
+        assert!(timeout_clear(&Value::Null, None));
+        let past = json!("2000-01-01T10:00:00Z");
+        assert!(!timeout_clear(&past, None));
+        assert!(!timeout_clear(
+            &past,
+            Some(&header::HeaderValue::from_static("unknown"))
+        ));
+        let (mut transport, input) = connected();
+        for value in [
+            json!("2024-01-02T10:00:00Z"),
+            json!("2024-01-02T10:00:00.001Z"),
+            json!("2024-01-02T10:00:00-03:00"),
+            json!("2024-01-02T09:00:00"),
+            json!("invalid"),
+            json!(false),
+        ] {
+            let mut current = member();
+            current["communication_disabled_until"] = value;
+            let (reply, requests) = run(&mut transport, &input, vec![(200, current)]);
+            assert_eq!(
+                reply.unwrap_err(),
+                json!({"error":"channel","issue":"member"})
+            );
+            assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[test]
     fn unreviewed_requests_and_removed_memberships_never_post() {
         let (mut transport, input) = connected();
         assert!(run(&mut transport, &consent(), vec![]).0.is_err());
@@ -861,17 +1083,59 @@ mod tests {
     }
 
     #[test]
+    fn local_disconnect_preserves_all_remote_limits_and_needs_no_client() {
+        let runtime = RUNTIME.as_ref().unwrap();
+        for expired in [true, false] {
+            let (mut transport, send) = connected();
+            transport.client = None;
+            let release = json!({"path":"channelForget","owner":"42","target":send["target"]});
+            let mut remove = release.clone();
+            remove["path"] = json!("channelRemove");
+            let retry = (!expired).then(|| Instant::now() + Duration::from_secs(60));
+            transport.retry = retry;
+            let expected = if expired {
+                transport.grant.as_mut().unwrap().expires = Instant::now();
+                "expired"
+            } else {
+                "rateLimited"
+            };
+            for command in [&send, &remove] {
+                let error = runtime.block_on(transport.execute(command)).unwrap_err();
+                assert_eq!(error.reply()["error"], expected);
+            }
+            for invalid in [
+                json!({"path":"channelForget","owner":"43","target":send["target"]}),
+                json!({"path":"channelForget","owner":"42","target":send["target"],"text":"no"}),
+            ] {
+                assert!(runtime.block_on(transport.execute(&invalid)).is_err());
+                assert!(transport.channel.is_some());
+            }
+            let result = runtime
+                .block_on(transport.execute(&release))
+                .map_err(|error| error.reply());
+            assert_eq!(result, Ok(json!({"forgotten":true})));
+            assert!(transport.client.is_none());
+            assert!(transport.channel.is_none());
+            assert!(transport.grant.is_some());
+            assert_eq!(transport.retry, retry);
+            let error = runtime.block_on(transport.execute(&send)).unwrap_err();
+            assert_eq!(error.reply()["error"], expected);
+        }
+    }
+
+    #[test]
     fn cancelled_channel_consent_drops_only_the_matching_local_credential() {
         let (mut transport, mut input) = connected();
+        let runtime = RUNTIME.as_ref().unwrap();
         input["path"] = json!("channelForget");
         input.as_object_mut().unwrap().remove("text");
         input["target"]["channel"] = json!("99");
-        assert!(run(&mut transport, &input, vec![]).0.is_err());
+        assert!(runtime.block_on(transport.execute(&input)).is_err());
         assert!(transport.channel.is_some());
         input["target"]["channel"] = json!("71");
         assert_eq!(
-            run(&mut transport, &input, vec![]).0.unwrap(),
-            json!({"forgotten":true})
+            runtime.block_on(transport.execute(&input)).ok(),
+            Some(json!({"forgotten":true}))
         );
         assert!(transport.channel.is_none());
         assert!(transport.grant.is_some());

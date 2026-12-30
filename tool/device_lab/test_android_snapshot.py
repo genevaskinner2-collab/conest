@@ -203,6 +203,48 @@ class SnapshotTest(unittest.TestCase):
                      data[:-1] + b'x'):
             self.invalid(archive(member('files'), item))
 
+    def test_fragmented_payload_cannot_hide_extra_bytes_in_file_padding(self):
+        directory = member('files')
+        next_entry = member('files/next', b'next')
+        for size in (1, 511, 512, 513, snap.CHUNK - 1, snap.CHUNK, snap.CHUNK + 1):
+            payload = b'Z' * size
+            entry = member('files/body', payload)
+            raw = archive(directory, entry, next_entry)
+            saved = snap.inspect_archive(Pipe(raw))
+            self.assertEqual(saved.summary(), dict(files=2, directories=1, bytes=size + 4))
+            self.assertEqual(saved._entries[b'files/body'].digest, hashlib.sha256(payload).digest())
+            padding = -size % snap.BLOCK
+            if not padding:
+                continue
+            end = len(directory) + len(entry)
+            for offset in {end - padding, end - 1}:
+                with self.subTest(size=size, offset=offset):
+                    # The next header and body digest still match. A stray
+                    # byte identical to the last payload byte is still invalid.
+                    source = Pipe(raw[:offset] + b'Z' + raw[offset + 1:])
+                    with self.assertRaisesRegex(snap.InvalidSnapshot, '^nonzero file padding$'):
+                        snap.inspect_archive(source)
+                    self.assertEqual(source.input.tell(), end)
+
+    def test_text_mode_transport_corruption_is_never_normalized(self):
+        body = b'\x00A\nB\r\nC\rD\xff'
+        directory = member('files')
+        entry = member('files/body', body)
+        raw = archive(directory, entry, member('files/end', b'bound'))
+        saved = snap.inspect_archive(Pipe(raw))
+        self.assertEqual(saved._entries[b'files/body'].digest, hashlib.sha256(body).digest())
+        # A text-mode bridge expands LF even after CR. The header still
+        # verifies, but bytes from the body now spill into its padding.
+        source = Pipe(raw.replace(b'\n', b'\r\n'))
+        with self.assertRaisesRegex(snap.InvalidSnapshot, '^nonzero file padding$'):
+            snap.inspect_archive(source)
+        self.assertEqual(source.input.tell(), len(directory) + len(entry))
+        # CRLF can also be the original file content. It must survive intact.
+        expanded = body.replace(b'\n', b'\r\n')
+        other = inspect(directory, member('files/body', expanded), member('files/end', b'bound'))
+        self.assertEqual(other._entries[b'files/body'].digest, hashlib.sha256(expanded).digest())
+        self.assertFalse(snap.compare(saved, other)['identical'])
+
     def test_truncation_and_ambiguous_trailers(self):
         data = archive(member('files'), member('files/x', b'abc'))
         for size in (0, 511, 512, 520, 1024, 1026, 1029, 1535, 1536, len(data) - 1):
@@ -391,6 +433,18 @@ class RestoreStreamTest(unittest.TestCase):
 
         with self.assertRaises(snap.InvalidSnapshot):
             self.stage(raw, Stalled(), saved, saved)
+
+    def test_matching_inventory_never_authorizes_rewriting_bad_padding(self):
+        payload = b'fixture-body-' + b'Z' * snap.CHUNK
+        raw = self.profile(payload=payload)
+        saved = snap.inspect_archive(Pipe(raw))
+        end = raw.index(payload) + len(payload)
+        corrupt = raw[:end] + b'Z' + raw[end + 1:]
+        out = BytesIO()
+        with self.assertRaisesRegex(snap.InvalidSnapshot, '^nonzero file padding$'):
+            self.stage(corrupt, out, saved, saved)
+        self.assertTrue(out.getvalue().endswith(payload))
+        self.assertNotIn(b'./cache/x', out.getvalue())
 
 
 if __name__ == '__main__':

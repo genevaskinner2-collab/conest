@@ -1,5 +1,7 @@
 part of 'storage.dart';
 
+typedef _AccountingCommit = Future<bool> Function();
+
 // The metered history allowance is shared across routes. A route change
 // never creates a second allowance. The owner includes the account, device
 // and their public keys. Neither the carrier nor the counters leave the vault.
@@ -82,6 +84,26 @@ final class _SyncAccounting {
   int _revision = 0;
   int _published = 0;
   WeakReference<SyncQuota>? _live;
+  final _issuedService = Expando<int>();
+  int _serviceRevision = 0;
+  int _servicePublished = 0;
+  WeakReference<HistoryService>? _liveService;
+
+  HistoryService openService(String scope, Object? saved) {
+    _liveService?.target?.close();
+    final authenticated =
+        (_scope == null || scope == _scope) && identical(saved, _service);
+    _servicePublished = _serviceRevision;
+    final ledger = HistoryService(
+      scope,
+      saved,
+      captured: (record) {
+        if (authenticated) _issuedService[record] = ++_serviceRevision;
+      },
+    );
+    _liveService = WeakReference(ledger);
+    return ledger;
+  }
 
   SyncQuota open(String scope, Object? saved) {
     _live?.target?.close();
@@ -129,6 +151,9 @@ final class _SyncAccounting {
     _heldThrough = null;
     _live?.target?.close();
     _live = null;
+    _liveService?.target?.close();
+    _liveService = null;
+    _servicePublished = _serviceRevision;
     _invalidPrimary = false;
     _published = _revision;
   }
@@ -162,7 +187,7 @@ final class _SyncAccounting {
           .forSyncAccounting(domain)
           .decrypt(
             SecretBox(
-              bytes.sublist(36),
+              Uint8List.sublistView(bytes, 36),
               nonce: bytes.sublist(8, 20),
               mac: Mac(bytes.sublist(20, 36)),
             ),
@@ -253,11 +278,17 @@ final class _SyncAccounting {
     }
     final witness = _UsageMarker.decode(scope, marker);
     var primary = witness;
-    if (opening &&
-        priorHold == null &&
-        witness.valid &&
-        (witness.day != _day(local) || witness.digest != _hash(local, pages))) {
-      primary = _UsageMarker.invalid;
+    if (opening && witness.valid) {
+      final day = _day(local);
+      final digest = _hash(local, pages);
+      if (witness.day != day || witness.digest != digest) {
+        // A held snapshot retains the last verified generation. The old
+        // pair cannot clear that hold when newer usage is present locally.
+        // Keep the original lineage for a later verified recovery.
+        primary = priorHold == null
+            ? _UsageMarker.invalid
+            : _UsageMarker(witness.generation, day, witness.lineage, digest);
+      }
     }
     if (local == false || pages == false) primary = _UsageMarker.invalid;
     _invalidPrimary = primary == _UsageMarker.invalid;
@@ -270,16 +301,23 @@ final class _SyncAccounting {
       bound.day,
       checkpoint.matches(primary) | (checkpoint.matches(bound) << 2),
     );
-    final advanced =
-        decision == AccountingRecovery.advanced && priorHold == null;
-    final merged = advanced
+    // A verified newer generation supersedes a stale backup. An opened
+    // primary with the same verified digest already has exactly these rows.
+    // A legacy primary or held image still needs a conservative merge.
+    final useCheckpoint =
+        priorHold == null &&
+        (decision == AccountingRecovery.advanced ||
+            (opening &&
+                primary.valid &&
+                decision == AccountingRecovery.matched));
+    final merged = useCheckpoint
         ? paid
         : SyncQuota.reconcile(
             scope,
             local == false ? null : local,
             paid == false ? null : paid,
           );
-    final mergedPages = advanced
+    final mergedPages = useCheckpoint
         ? debits
         : HistoryService.reconcile(
             scope,
@@ -298,8 +336,11 @@ final class _SyncAccounting {
       }
     }
     _heldThrough = null;
+    // Saving a detached snapshot without opening this primary does not
+    // verify its usage or release a hold from a failed companion write.
     if (decision == AccountingRecovery.holdMetered ||
-        (decision == AccountingRecovery.legacy && priorHold != null) ||
+        (priorHold != null &&
+            (!opening || decision == AccountingRecovery.legacy)) ||
         merged == false ||
         mergedPages == false) {
       final period = [
@@ -324,6 +365,8 @@ final class _SyncAccounting {
     }
     _digest = body == null || _rewrite || _heldThrough != null
         ? null
+        : checkpoint.valid
+        ? checkpoint.digest
         : _hash(paid, debits);
   }
 
@@ -331,7 +374,10 @@ final class _SyncAccounting {
       value is List &&
       (value[3] as List).any((row) => row[1] != 0 || row[2] != 0);
 
-  Future<void> prepare(
+  // Resolve the exact image before staging the vault. The returned commit
+  // is consumed once inside VaultStore's serialized writer. If it returns
+  // false, only the held witness can be published with this snapshot.
+  Future<_AccountingCommit?> prepare(
     File vault,
     List<int> key,
     IdentityRecord identity,
@@ -355,10 +401,16 @@ final class _SyncAccounting {
       snapshot.containsKey('syncQuotaV1') ? captured ?? false : _quota,
       null,
     );
+    final capturedService = snapshot['historyServiceV1'];
+    final serviceRevision = capturedService is List
+        ? _issuedService[capturedService]
+        : null;
+    final freshService =
+        serviceRevision != null && serviceRevision > _servicePublished;
     var service = HistoryService.reconcile(
       scope,
       snapshot.containsKey('historyServiceV1')
-          ? snapshot['historyServiceV1'] ?? false
+          ? capturedService ?? false
           : _service,
       null,
     );
@@ -366,7 +418,7 @@ final class _SyncAccounting {
         service == null &&
         _marker == _UsageMarker.absent &&
         _heldThrough == null) {
-      return;
+      return null;
     }
     final freshRevision = revision != null && revision > _published;
     if (_marker.valid && !freshRevision && !identical(quota, _quota)) {
@@ -380,12 +432,20 @@ final class _SyncAccounting {
               image.generation < _marker.generation &&
               image.digest == _hash(quota, service))) {
         quota = _quota;
-        service = _service;
+        if (!freshService) service = _service;
         if (service == null) snapshot.remove('historyServiceV1');
       } else {
         quota = SyncQuota.reconcile(scope, quota, _quota);
       }
     }
+    // Service expiry belongs to the current immutable service owner.
+    // Settings writes can carry an earlier capture independently of quota.
+    if (!freshService) {
+      service = serviceRevision != null && serviceRevision <= _servicePublished
+          ? _service
+          : HistoryService.reconcile(scope, service, _service);
+    }
+    if (service == null) snapshot.remove('historyServiceV1');
     if (quota != null) snapshot['syncQuotaV1'] = quota;
     if (service != null) snapshot['historyServiceV1'] = service;
     final day = _day(quota);
@@ -396,12 +456,23 @@ final class _SyncAccounting {
         (_heldThrough != null && (day <= _heldThrough! || !freshRevision))) {
       _heldThrough ??= day < 0 ? _today() : day;
       snapshot['syncAccountingV2'] = _witness;
-      return;
+      return null;
     }
     final digest = _hash(quota, service);
     if (_digest == digest && (!enrolled || _marker.valid)) {
+      // A refund and a new reservation can return to the exact durable
+      // total. The authenticated pair already covers this live revision,
+      // so retire earlier captures even though no companion needs writing.
+      if (freshRevision) {
+        _published = revision;
+        _quota = quota;
+      }
+      if (freshService) {
+        _servicePublished = serviceRevision;
+        _service = service;
+      }
       if (_marker.valid) snapshot['syncAccountingV2'] = _witness;
-      return;
+      return null;
     }
     var marker = _UsageMarker.absent;
     if (enrolled) {
@@ -409,7 +480,7 @@ final class _SyncAccounting {
       if (generation > _UsageMarker.maximum || day < 0) {
         _heldThrough = day < 0 ? _today() : day;
         snapshot['syncAccountingV2'] = _witness;
-        return;
+        return null;
       }
       final lineage = _marker.valid
           ? _marker.lineage
@@ -418,55 +489,59 @@ final class _SyncAccounting {
             ).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
       marker = _UsageMarker(generation, day, lineage, digest);
     }
-    final bound = receipt(vault, scope);
-    final record = marker.valid
-        ? [2, scope, quota, service, marker.encode(scope)]
-        : [1, scope, quota, service];
-    try {
-      final present = await Future.wait([
-        file.exists(),
-        if (marker.valid) bound.exists(),
-      ]);
-      if (_marker.valid &&
-          _heldThrough == null &&
-          !_rewrite &&
-          present.contains(false)) {
-        _heldThrough = max(day, _marker.day);
-        snapshot['syncAccountingV2'] = _witness;
-        return;
+    final evidence = marker.valid ? marker.encode(scope) : null;
+    if (evidence != null) snapshot['syncAccountingV2'] = evidence;
+    return () async {
+      final bound = receipt(vault, scope);
+      final record = evidence != null
+          ? [2, scope, quota, service, evidence]
+          : [1, scope, quota, service];
+      try {
+        final present = await Future.wait([
+          file.exists(),
+          if (evidence != null) bound.exists(),
+        ]);
+        if (_marker.valid &&
+            _heldThrough == null &&
+            !_rewrite &&
+            present.contains(false)) {
+          _heldThrough = max(day, _marker.day);
+          return false;
+        }
+        if (!present.first) await _checkCapacity(file.parent, scope);
+        if (evidence != null && !present.last) {
+          await _checkCapacity(bound.parent, scope);
+        }
+        // Stage both files together. Never publish a receipt for a checkpoint
+        // whose durable write did not finish.
+        await Future.wait([
+          _stage(file, key, scope, record),
+          if (evidence != null) _stage(bound, key, '$scope/receipt', evidence),
+        ]);
+        await _publish(file);
+        if (evidence != null) await _publish(bound);
+      } catch (error) {
+        if (error is! IOException && error is! StateError) rethrow;
+        _digest = null;
+        // A companion storage fault must not prevent ordinary vault writes,
+        // including while an idle profile first acquires its file allowance.
+        // The live owner rechecks this hold before any metered handoff.
+        _heldThrough = day < 0 ? _today() : day;
+        return false;
       }
-      if (!present.first) await _checkCapacity(file.parent, scope);
-      if (marker.valid && !present.last) {
-        await _checkCapacity(bound.parent, scope);
+      _marker = marker;
+      _rewrite = false;
+      _invalidPrimary = false;
+      _digest = digest;
+      _quota = quota;
+      _service = service;
+      _heldThrough = null;
+      if (revision != null) _published = max(_published, revision);
+      if (serviceRevision != null) {
+        _servicePublished = max(_servicePublished, serviceRevision);
       }
-      // Stage both files together. Never publish a receipt for a checkpoint
-      // whose durable write did not finish.
-      await Future.wait([
-        _stage(file, key, scope, record),
-        if (marker.valid)
-          _stage(bound, key, '$scope/receipt', marker.encode(scope)),
-      ]);
-      await _publish(file);
-      if (marker.valid) await _publish(bound);
-    } catch (error) {
-      if (error is! IOException && error is! StateError) rethrow;
-      _digest = null;
-      // A companion storage fault must not prevent ordinary vault writes,
-      // including while an idle profile first acquires its file allowance.
-      // The live owner rechecks this hold before any metered handoff.
-      _heldThrough = day < 0 ? _today() : day;
-      snapshot['syncAccountingV2'] = _witness;
-      return;
-    }
-    _marker = marker;
-    _rewrite = false;
-    _invalidPrimary = false;
-    _digest = digest;
-    _quota = quota;
-    _service = service;
-    _heldThrough = null;
-    if (revision != null) _published = max(_published, revision);
-    if (marker.valid) snapshot['syncAccountingV2'] = _witness;
+      return true;
+    };
   }
 
   Future<void> _stage(
@@ -486,12 +561,13 @@ final class _SyncAccounting {
       final box = await VaultCipher.platform
           .forSyncAccounting(domain)
           .encrypt(clear, key: key, nonce: nonce);
-      final encoded = Uint8List.fromList([
-        ..._header,
-        ...nonce,
-        ...box.mac.bytes,
-        ...box.cipherText,
-      ]);
+      final tag = _header.length + nonce.length;
+      final body = tag + box.mac.bytes.length;
+      final encoded = Uint8List(body + box.cipherText.length)
+        ..setAll(0, _header)
+        ..setAll(_header.length, nonce)
+        ..setAll(tag, box.mac.bytes)
+        ..setAll(body, box.cipherText);
       await VaultStore._writeBytesFlushed(File('${file.path}.tmp'), encoded);
     } finally {
       clear.fillRange(0, clear.length, 0);

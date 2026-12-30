@@ -57,7 +57,9 @@ class Rig {
       pingSockets: (local) async {
         pingSocketsOpened++;
         if (heldBind != null) await heldBind!.future;
-        return me.bind(local);
+        final socket = me.bind(local);
+        lastBound = socket;
+        return socket;
       },
       buildPing: () async {
         if (heldPayload != null) await heldPayload!.future;
@@ -124,6 +126,7 @@ class Rig {
   Completer<void>? heldBind;
   Completer<void>? heldPayload;
   Completer<void>? heldNetwork;
+  StrictSocket? lastBound;
   int pingsSeenByPeer = 0;
   int pingSocketsOpened = 0;
   int beaconsFed = 0;
@@ -554,6 +557,108 @@ void main() {
       hold.complete();
       await settle(tester);
       expect(rig.probes, hasLength(1));
+      rig.links.dispose();
+    });
+
+    testWidgets('a stalled bind leaves the next cable event free to retry', (
+      tester,
+    ) async {
+      final old = rig.heldBind = Completer<void>();
+      await rig.links.onLinksChanged();
+      await tester.pump(const Duration(seconds: 30));
+      expect(rig.pingSocketsOpened, 1, reason: 'no polling after timeout');
+      final retry = rig.heldBind = Completer<void>();
+      await rig.links.onLinksChanged();
+      expect(rig.pingSocketsOpened, 2);
+      old.complete();
+      await settle(tester);
+      expect(rig.me.openSockets, 0);
+      expect(rig.pingsSeenByPeer, 0);
+      await rig.links.pingNow();
+      expect(rig.pingSocketsOpened, 2, reason: 'the retry still owns the bind');
+      retry.complete();
+      await settle(tester);
+      expect(rig.me.openSockets, 1);
+      expect(rig.pingsSeenByPeer, 2);
+      expect(rig.probes, hasLength(1));
+      rig.links.dispose();
+    });
+
+    testWidgets(
+      'a stalled listing retires file proofs and releases the watcher',
+      (tester) async {
+        await rig.links.onLinksChanged();
+        await settle(tester);
+        final probe = rig.probes.single;
+        expect(
+          rig.links.onProbeReply(
+            probe.$3,
+            probe.$1,
+            replyPorts: const LinkPorts(direct: 6767, binary: 1),
+          ),
+          isTrue,
+        );
+        final old = rig.heldList = Completer<List<RawInterface>>();
+        rig.links.note(LinkEventSource.monitor);
+        await settle(tester);
+        expect(rig.links.isFreshFileEndpoint(probe.$1, probe.$2, 6767), isTrue);
+        rig.heldList = null;
+        for (var i = 0; i < 50; i++) {
+          rig.links.note(LinkEventSource.monitor);
+        }
+        await tester.pump(const Duration(seconds: 5));
+        expect(rig.dropped, hasLength(1));
+        expect(
+          rig.links.isFreshFileEndpoint(probe.$1, probe.$2, 6767),
+          isFalse,
+        );
+        await settle(tester);
+        expect(rig.interfaces.calls, 2);
+        expect(rig.links.links, hasLength(1));
+        expect(
+          rig.probes,
+          hasLength(2),
+          reason: 'the new link must prove itself',
+        );
+        old.complete(const []);
+        await settle(tester);
+        expect(rig.links.links, hasLength(1));
+        expect(rig.links.probesInFlight, 1);
+        expect(rig.dropped, hasLength(1));
+        rig.links.dispose();
+      },
+    );
+
+    testWidgets(
+      'reset releases a stalled listing without a platform response',
+      (tester) async {
+        final old = rig.heldList = Completer<List<RawInterface>>();
+        var released = false;
+        unawaited(rig.links.onLinksChanged().then((_) => released = true));
+        rig.links.reset();
+        await tester.pump();
+        expect(released, isTrue);
+        old.completeError(StateError('retired platform listing'));
+        await tester.pump();
+        expect(rig.links.links, isEmpty);
+        expect(rig.pingSocketsOpened, 0);
+        rig.links.dispose();
+      },
+    );
+
+    testWidgets('early socket completion permits a fresh cable ping', (
+      tester,
+    ) async {
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      expect(rig.me.openSockets, 1);
+      rig.lastBound!.close();
+      await tester.pump();
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      expect(rig.pingSocketsOpened, 2);
+      expect(rig.me.openSockets, 1);
+      expect(rig.pingsSeenByPeer, 4);
       rig.links.dispose();
     });
 

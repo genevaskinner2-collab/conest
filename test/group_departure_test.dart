@@ -118,7 +118,7 @@ void main() {
   });
 
   test('M29 limits never discard a late denial or split a grant', () {
-    for (final length in [1024, 1025]) {
+    for (final length in [1024, 1025, 2048, 4097]) {
       final rows = List.filled(length, _facts(direct: true));
       GroupDeparturePlan run() =>
           GroupDepartureCore.plan(rows, sibling: true, suspended: true);
@@ -126,6 +126,48 @@ void main() {
       rows.last = _facts();
       expect(run().verdict, GroupDepartureVerdict.deny);
     }
+  });
+
+  test('M29 one provisional decision covers a long suspended grant', () {
+    final provisional = _facts(eligible: 1);
+    final rows = List.filled(3073, provisional);
+    GroupDeparturePlan run() =>
+        GroupDepartureCore.plan(rows, sibling: true, suspended: true);
+    expect(run().verdict, GroupDepartureVerdict.checkProvisional);
+    // Both the first and the final batches remain provisional.
+    rows[1024] = _facts(repaired: true);
+    rows[2047] = _facts(direct: true, left: 1);
+    expect(run().selected, [1024, 2047]);
+    rows[1023] = _facts(direct: true);
+    rows[2048] = _facts(repaired: true);
+    rows.last = _facts(direct: true);
+    final expected = _expected(rows, true, true);
+    expect(run().selected, expected.selected);
+    expect(run().verdict, expected.verdict);
+    for (final index in [0, 1023, 1024, 2048, 3072]) {
+      final saved = rows[index];
+      for (final invalid in [_facts(), _facts(eligible: 0x10000)]) {
+        rows[index] = invalid;
+        final result = run();
+        expect(result.verdict, GroupDepartureVerdict.deny);
+        expect(result.selected, isEmpty);
+      }
+      rows[index] = saved;
+    }
+  });
+
+  test('M29 inactive transitions cannot split ordinary grants', () {
+    final inactive = _facts(eligible: 0, automatic: 0, revoked: false);
+    final rows = List.filled(2049, inactive);
+    GroupDeparturePlan run() =>
+        GroupDepartureCore.plan(rows, sibling: false, suspended: false);
+    expect(run().verdict, GroupDepartureVerdict.checkSelected);
+    expect(run().selected, isEmpty);
+    rows[0] = _facts(direct: true, automatic: 0, revoked: false);
+    rows.last = _facts(repaired: true, automatic: 0, revoked: false);
+    expect(run().selected, [0, 2048]);
+    rows[1024] = _facts(automatic: 0, revoked: false);
+    expect(run().verdict, GroupDepartureVerdict.deny);
   });
 
   test('M29 1500 grants agree with direct parent enumeration', () {

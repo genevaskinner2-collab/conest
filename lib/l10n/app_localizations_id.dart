@@ -7573,4 +7573,11 @@ class AppLocalizationsId extends AppLocalizations {
   @override
   String get devicesSyncHistoryAccounting =>
       'Sinkronisasi riwayat otomatis menunggu kuota data yang terverifikasi. Anda dapat menggunakan jaringan tanpa kuota.';
+
+  @override
+  String get telegramRelayPaused => 'Pilihan relai Telegram sebelumnya dijeda.';
+
+  @override
+  String get telegramRelayReview =>
+      'Pilih percakapan yang akan direlai dari akun ini. Menyimpan akan mengganti pilihan sebelumnya, termasuk percakapan yang tidak tersedia di sini.';
 }

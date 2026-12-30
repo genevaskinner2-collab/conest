@@ -5,10 +5,12 @@ export 'conversation_lobby_wire.dart'
 export 'conversation_compose_plan.dart'
     show ComposeAction, ComposeStep, composeAction;
 export 'conversation_timeline.dart' show HistoryTimeline;
+export 'conversation_import.dart' show HistoryImport;
 export 'conversation_join_plan.dart'
     show JoinDevice, joinDevice, deletionOriginBinding, retainDeletionOrigin;
 export 'conversation_clock.dart'
-    show ReadClock, adjustReadClock, LegacyTransfer, legacyControl, suppressLegacyControl;
+    show ReadClock, adjustReadClock, LegacyTransfer, legacyControl,
+        suppressLegacyControl, restoreConversationRows;
 export 'conversation_deletion_plan.dart' show DirectDeletion, planDirectDeletion;
 export 'conversation_group_projection.dart'
     show LiveGroupAction, planLiveGroupCopy, VerifiedGroupOrder;
@@ -16,6 +18,7 @@ export 'conversation_mutation.dart' show HistoryMutation, HistoryChange, History
 export 'conversation_plain_matrix.dart' show PlainMatrixAction, PlainMatrixStage, plainMatrixAction;
 export 'conversation_read.dart'
     show ReadSelection, selectRead, ReadBoundary, readBoundary;
+export 'conversation_ordered_read.dart' show selectOrderedRead;
 export 'conversation_reaction.dart'
     show ReactionAction, reactionChange, PendingReactions;
 export 'conversation_revision.dart' show BodyRevision;
@@ -28,7 +31,13 @@ export 'conversation_admission.dart'
         DeliveredFact,
         deliveredBatch;
 export 'conversation_receipts.dart'
-    show ReceiptState, ReceiptScope, receiptScope, conversationTransition, aggregateConversation;
+    show
+        ReceiptState,
+        ReceiptScope,
+        receiptScope,
+        conversationTransition,
+        aggregateConversation,
+        selectReceiptReads;
 export 'conversation_preview.dart'
     show ConversationFact, ConversationOrder, projectConversation, advanceConversation;
 
@@ -115,6 +124,14 @@ final class HistoryIndex<T extends Object> {
     return -1;
   }
 
+  /// True only when this exact immutable source has a complete table.
+  /// A first match beyond the indexed prefix cannot prove uniqueness.
+  /// This check never reads a row, allocates a table or warms a prefix.
+  bool hasCompleteOrdinals(List<T> rows) =>
+      rows.length >= _minRows &&
+      rows.length <= _maxEntries &&
+      _tables[rows]?.through == rows.length;
+
   /// Returns a unique ordinal, -1 if absent, or null if an ordinary scan
   /// is required. Complete the same bounded prefix used for first matches.
   /// A tail hit recorded before this pass is not a second occurrence.
@@ -171,8 +188,10 @@ final class HistoryIndex<T extends Object> {
 
   /// The controller has proved a pure append into its new immutable list.
   /// Detach the old table so rolling the snapshot back cannot see new ids.
-  void appended(List<T> previous, List<T> next) {
-    if (next.length == previous.length + 1) _transfer(previous, next);
+  void appended(List<T> previous, List<T> next, {int count = 1}) {
+    if (count > 0 && next.length == previous.length + count) {
+      _transfer(previous, next);
+    }
   }
 
   void _transfer(List<T> previous, List<T> next) {
@@ -215,6 +234,25 @@ final class HistoryDeliveryCounts<T extends Object> {
   Expando<({int pending, int awaiting})> _counts = Expando();
 
   void clear() => _counts = Expando();
+
+  /// A completed direct chat can skip rebuilding its retry index. Never
+  /// perform a speculative scan when the delivery counters are cold.
+  bool knownSettled(List<T> rows) => _counts[rows]?.awaiting == 0;
+
+  /// Carry a warm count across an exact append by visiting only its page.
+  void appendedBatch(List<T> previous, List<T> next, List<T> page) {
+    final old = _counts[previous];
+    if (old == null ||
+        page.isEmpty ||
+        previous.length + page.length != next.length) {
+      return;
+    }
+    final added = forRows(page, immutable: false);
+    _counts[next] = (
+      pending: old.pending + added.pending,
+      awaiting: old.awaiting + added.awaiting,
+    );
+  }
 
   ({int pending, int awaiting}) forRows(
     List<T> rows, {

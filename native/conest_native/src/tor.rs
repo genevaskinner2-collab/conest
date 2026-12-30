@@ -44,7 +44,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     runtime::Runtime,
     sync::{Mutex as AsyncMutex, Notify},
-    task::{AbortHandle, JoinHandle, JoinSet},
+    task::{AbortHandle, JoinSet},
     time::timeout,
 };
 use tor_cell::relaycell::msg::Connected;
@@ -98,21 +98,56 @@ const MAX_QUEUED_FRAME_BYTES: usize = 32 << 20;
 static RUNTIME: LazyLock<Runtime> =
     LazyLock::new(|| Runtime::new().expect("create Conest Tor Tokio runtime"));
 
-/// Queued events, each marked whether it is a received frame.
+/// Replies must outlive a stop so callers can finish. Progress and incoming
+/// frames only belong to the service that emitted them.
+enum Event {
+    Reply(String),
+    Progress(u64, String),
+    Frame(u64, String),
+}
+
+#[derive(Default)]
 struct Events {
-    queue: VecDeque<(String, bool)>,
+    queue: VecDeque<Event>,
     frame_bytes: usize,
 }
 
-static EVENTS: LazyLock<(Mutex<Events>, Condvar)> = LazyLock::new(|| {
-    (
-        Mutex::new(Events {
-            queue: VecDeque::new(),
-            frame_bytes: 0,
-        }),
-        Condvar::new(),
-    )
-});
+impl Events {
+    fn push(&mut self, event: Event, generation: u64) -> bool {
+        match &event {
+            Event::Frame(owner, _) | Event::Progress(owner, _) if *owner != generation => {
+                return false;
+            }
+            Event::Frame(_, data) => {
+                if data.len() > MAX_QUEUED_FRAME_BYTES - self.frame_bytes {
+                    return false;
+                }
+                self.frame_bytes += data.len();
+            }
+            _ => {}
+        }
+        self.queue.push_back(event);
+        true
+    }
+
+    fn pop(&mut self) -> Option<String> {
+        match self.queue.pop_front()? {
+            Event::Frame(_, data) => {
+                self.frame_bytes -= data.len();
+                Some(data)
+            }
+            Event::Reply(data) | Event::Progress(_, data) => Some(data),
+        }
+    }
+
+    fn retire(&mut self) {
+        self.queue.retain(|event| matches!(event, Event::Reply(_)));
+        self.frame_bytes = 0;
+    }
+}
+
+static EVENTS: LazyLock<(Mutex<Events>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(Events::default()), Condvar::new()));
 static STATE: LazyLock<Mutex<Option<TorState>>> = LazyLock::new(|| Mutex::new(None));
 
 /// One start at a time; `stop` bumps the generation and wakes a start in
@@ -137,33 +172,26 @@ struct TorState {
     client: Arc<TorClient<PreferredRuntime>>,
     service: Arc<RunningOnionService>,
     address: String,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: JoinSet<()>,
 }
 
-fn push_event(value: Value) {
+fn push_event(event: Event) {
     let (events, ready) = &*EVENTS;
-    if let Ok(mut events) = events.lock() {
-        events.queue.push_back((value.to_string(), false));
+    if let Ok(mut events) = events.lock()
+        && events.push(event, GENERATION.load(Ordering::SeqCst))
+    {
         ready.notify_one();
     }
 }
 
 /// Queues a received frame unless too many bytes already wait for Dart.
-fn push_frame(frame: &[u8]) {
+fn push_frame(generation: u64, frame: &[u8]) {
     let event = json!({
         "type": "frame",
         "data": base64::engine::general_purpose::STANDARD.encode(frame),
     })
     .to_string();
-    let (events, ready) = &*EVENTS;
-    if let Ok(mut events) = events.lock() {
-        if events.frame_bytes + event.len() > MAX_QUEUED_FRAME_BYTES {
-            return;
-        }
-        events.frame_bytes += event.len();
-        events.queue.push_back((event, true));
-        ready.notify_one();
-    }
+    push_event(Event::Frame(generation, event));
 }
 
 /// Waits up to `timeout` for the next event (JSON).
@@ -173,26 +201,36 @@ pub fn next_event(timeout: Duration) -> Option<String> {
     let (mut guard, _) = ready
         .wait_timeout_while(guard, timeout, |events| events.queue.is_empty())
         .ok()?;
-    let (event, frame) = guard.queue.pop_front()?;
-    if frame {
-        guard.frame_bytes = guard.frame_bytes.saturating_sub(event.len());
-    }
-    Some(event)
+    guard.pop()
 }
 
 /// Queues one command; its outcome arrives as a `result` event carrying the
 /// command's `requestId`.
 pub fn call(request: Value) -> Result<()> {
+    let generation = GENERATION.load(Ordering::SeqCst);
     let op = request["op"]
         .as_str()
         .context("missing Tor operation")?
         .to_owned();
     let request_id = request["requestId"].as_str().unwrap_or_default().to_owned();
+    queue(op.clone(), request_id, async move {
+        run(&op, &request, generation).await
+    });
+    Ok(())
+}
+
+/// Bind queued work to the service that accepted the command. A stop may
+/// otherwise run before the first poll of a queued start, proxy or send.
+fn queue(
+    op: String,
+    request_id: String,
+    work: impl Future<Output = Result<Value>> + Send + 'static,
+) {
     install_crypto_provider();
     RUNTIME.spawn(async move {
         // A panic still answers the command instead of leaving it to time
         // out.
-        let outcome = match AssertUnwindSafe(run(&op, &request)).catch_unwind().await {
+        let outcome = match AssertUnwindSafe(work).catch_unwind().await {
             Ok(outcome) => outcome,
             Err(panic) => Err(anyhow!(
                 "Tor {op} failed: {}",
@@ -203,7 +241,7 @@ pub fn call(request: Value) -> Result<()> {
                     .unwrap_or("internal error")
             )),
         };
-        push_event(match outcome {
+        let response = match outcome {
             Ok(value) => {
                 json!({"type": "result", "requestId": request_id, "ok": true, "value": value})
             }
@@ -213,9 +251,58 @@ pub fn call(request: Value) -> Result<()> {
                 "ok": false,
                 "error": format!("{error:#}"),
             }),
-        });
+        };
+        push_event(Event::Reply(response.to_string()));
     });
-    Ok(())
+}
+
+const REQUEST_ID_BYTES: usize = 24;
+const ONION_BYTES: usize = 62;
+const SEND_HEADER: usize = REQUEST_ID_BYTES + ONION_BYTES;
+
+fn owned_frame(input: &[u8]) -> Option<(String, String, Vec<u8>)> {
+    if input.len() <= SEND_HEADER || input.len() > SEND_HEADER + MAX_FRAME {
+        return None;
+    }
+    let (id, rest) = input.split_at(REQUEST_ID_BYTES);
+    let (onion, data) = rest.split_at(ONION_BYTES);
+    if !id.iter().all(u8::is_ascii_hexdigit)
+        || !onion.ends_with(b".onion")
+        || !onion[..56]
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(byte))
+    {
+        return None;
+    }
+    Some((
+        std::str::from_utf8(id).ok()?.to_owned(),
+        std::str::from_utf8(onion).ok()?.to_owned(),
+        data.to_vec(),
+    ))
+}
+
+/// Queue one raw send using the existing request ID and result queue. No
+/// Dart pointer crosses the asynchronous boundary. False means no handoff.
+///
+/// # Safety
+/// The caller supplies `len` readable bytes for this call only. The first
+/// 24 are the ASCII request ID, the next 62 the destination onion host.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_tor_send_frame_v1(input: *const u8, len: usize) -> bool {
+    if input.is_null() || len <= SEND_HEADER || len > SEND_HEADER + MAX_FRAME {
+        return false;
+    }
+    std::panic::catch_unwind(|| {
+        let generation = GENERATION.load(Ordering::SeqCst);
+        // SAFETY: The caller holds this bounded range alive until return.
+        let input = unsafe { std::slice::from_raw_parts(input, len) };
+        let Some((id, onion, data)) = owned_frame(input) else {
+            return false;
+        };
+        queue("send".to_owned(), id, send_frame(onion, data, generation));
+        true
+    })
+    .unwrap_or(false)
 }
 
 /// Arti builds its TLS settings from rustls's process-wide provider, which
@@ -229,15 +316,15 @@ fn install_crypto_provider() {
     });
 }
 
-async fn run(op: &str, request: &Value) -> Result<Value> {
+async fn run(op: &str, request: &Value, generation: u64) -> Result<Value> {
     match op {
-        "start" => start(request).await,
+        "start" => start(request, generation).await,
         "stop" => {
-            stop().await;
+            stop(generation).await;
             Ok(Value::Null)
         }
-        "send" => send(request).await,
-        "proxy" => web_proxy(request).await,
+        "send" => send(request, generation).await,
+        "proxy" => web_proxy(request, generation).await,
         "status" => Ok(json!({
             "running": STATE.lock().map(|state| state.is_some()).unwrap_or(false),
         })),
@@ -247,17 +334,13 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
 
 /// Opens (or returns) the local web entrance for this app's own requests,
 /// answering only the given user name and password. Tor must be running.
-async fn web_proxy(request: &Value) -> Result<Value> {
+async fn web_proxy(request: &Value, generation: u64) -> Result<Value> {
     let user = request["user"].as_str().context("missing user")?.to_owned();
     let password = request["password"]
         .as_str()
         .context("missing password")?
         .to_owned();
-    let (client, generation) = {
-        let state = STATE.lock().map_err(|_| anyhow!("Tor state poisoned"))?;
-        let running = state.as_ref().context("Tor is not running")?;
-        (running.client.clone(), GENERATION.load(Ordering::SeqCst))
-    };
+    let client = session_client(generation)?;
     let _single = WEB_PROXY_START.lock().await;
     {
         let state = STATE.lock().map_err(|_| anyhow!("Tor state poisoned"))?;
@@ -292,6 +375,14 @@ async fn web_proxy(request: &Value) -> Result<Value> {
     Ok(json!({"port": port}))
 }
 
+fn session_client(generation: u64) -> Result<Arc<TorClient<PreferredRuntime>>> {
+    let state = STATE.lock().map_err(|_| anyhow!("Tor state poisoned"))?;
+    if GENERATION.load(Ordering::SeqCst) != generation {
+        bail!("Tor was stopped");
+    }
+    Ok(state.as_ref().context("Tor is not running")?.client.clone())
+}
+
 /// The running service's address, unless `stop` came after `generation`.
 /// `stop` changes the generation under the same lock.
 fn running_address(generation: u64) -> Result<Option<String>> {
@@ -317,8 +408,7 @@ async fn unless_stopped<T>(generation: u64, work: impl Future<Output = T>) -> Re
 
 /// Bootstraps Tor (through bridges when given) and launches the onion
 /// service; answers with its address.
-async fn start(request: &Value) -> Result<Value> {
-    let generation = GENERATION.load(Ordering::SeqCst);
+async fn start(request: &Value, generation: u64) -> Result<Value> {
     let _single = START.lock().await;
     if let Some(address) = running_address(generation)? {
         return Ok(json!({"address": address}));
@@ -362,27 +452,25 @@ async fn start(request: &Value) -> Result<Value> {
         .create_unbootstrapped_async()
         .await
         .context("create Tor client")?;
+    // Dropping the set also aborts partially started workers on any error
+    // between bootstrap and installation of the service.
+    let mut tasks = JoinSet::new();
     let mut progress = client.bootstrap_events();
-    let progress_task = RUNTIME.spawn(async move {
+    tasks.spawn(async move {
         while let Some(status) = progress.next().await {
-            push_event(json!({
+            let update = json!({
                 "type": "bootstrap",
                 "fraction": status.as_frac(),
                 "ready": status.ready_for_traffic(),
                 "detail": status.to_string(),
-            }));
+            });
+            push_event(Event::Progress(generation, update.to_string()));
         }
     });
-    let bootstrapped = unless_stopped(generation, timeout(BOOTSTRAP, client.bootstrap())).await;
-    let bootstrapped = match bootstrapped {
-        Ok(Ok(result)) => result.context("connect to Tor"),
-        Ok(Err(_)) => Err(anyhow!("Tor did not connect within four minutes")),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = bootstrapped {
-        progress_task.abort();
-        return Err(error);
-    }
+    unless_stopped(generation, timeout(BOOTSTRAP, client.bootstrap()))
+        .await?
+        .map_err(|_| anyhow!("Tor did not connect within four minutes"))?
+        .context("connect to Tor")?;
 
     let nickname = request["nickname"].as_str().unwrap_or("conest");
     let mut service_config = OnionServiceConfigBuilder::default();
@@ -402,18 +490,12 @@ async fn start(request: &Value) -> Result<Value> {
     let (service, requests) = loop {
         match client.launch_onion_service(service_config.clone()) {
             Ok(Some(launched)) => break launched,
-            Ok(None) => {
-                progress_task.abort();
-                bail!("onion services are disabled");
-            }
+            Ok(None) => bail!("onion services are disabled"),
             Err(_) if attempt < 10 => {
                 attempt += 1;
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                unless_stopped(generation, tokio::time::sleep(Duration::from_millis(500))).await?;
             }
-            Err(error) => {
-                progress_task.abort();
-                return Err(error).context("launch onion service");
-            }
+            Err(error) => return Err(error).context("launch onion service"),
         }
     };
     let address = service
@@ -421,22 +503,19 @@ async fn start(request: &Value) -> Result<Value> {
         .ok_or_else(|| anyhow!("the onion service has no address yet"))?
         .display_unredacted()
         .to_string();
-    let accept_task = RUNTIME.spawn(accept_streams(requests));
+    tasks.spawn(accept_streams(requests, generation));
     {
         // Checked and installed under the lock `stop` changes the
         // generation under, so a stop cannot slip in between.
         let mut state = STATE.lock().map_err(|_| anyhow!("Tor state poisoned"))?;
         if GENERATION.load(Ordering::SeqCst) != generation {
-            drop(state);
-            accept_task.abort();
-            progress_task.abort();
             bail!("Tor was stopped");
         }
         *state = Some(TorState {
             client,
             service,
             address: address.clone(),
-            tasks: vec![progress_task, accept_task],
+            tasks,
         });
     }
     Ok(json!({"address": address}))
@@ -449,7 +528,10 @@ type Readers = Arc<Mutex<HashMap<u64, (Instant, AbortHandle)>>>;
 /// Serves streams contacts open to the onion service. When all slots are
 /// taken, the stream quiet the longest makes room, so streams that send
 /// nothing cannot keep contacts out for long.
-async fn accept_streams(requests: impl futures_util::Stream<Item = RendRequest> + Send) {
+async fn accept_streams(
+    requests: impl futures_util::Stream<Item = RendRequest> + Send,
+    generation: u64,
+) {
     let mut streams = std::pin::pin!(handle_rend_requests(requests));
     let active: Readers = Arc::new(Mutex::new(HashMap::new()));
     // Owned here: aborting this task drops the set and every reader.
@@ -480,7 +562,7 @@ async fn accept_streams(requests: impl futures_util::Stream<Item = RendRequest> 
         let tracker = active.clone();
         let handle = readers.spawn(async move {
             if let Ok(stream) = stream_request.accept(Connected::new_empty()).await {
-                read_frames(stream, || {
+                read_frames(stream, generation, || {
                     if let Ok(mut map) = tracker.lock() {
                         if let Some(entry) = map.get_mut(&id) {
                             entry.0 = Instant::now();
@@ -498,32 +580,33 @@ async fn accept_streams(requests: impl futures_util::Stream<Item = RendRequest> 
 }
 
 /// Stops the onion service and Tor; a start in progress gives up.
-async fn stop() {
-    // The generation changes under the state lock (see `running_address`
-    // and the install in `start`).
-    let (state, retired) = match STATE.lock() {
-        Ok(mut state) => {
-            let retired = GENERATION.fetch_add(1, Ordering::SeqCst);
-            (state.take(), retired)
+async fn stop(retired: u64) {
+    // Change generation atomically with both installation and event
+    // admission. A second queued stop cannot retire a restarted service.
+    let state = {
+        let mut state = STATE.lock().unwrap_or_else(|error| error.into_inner());
+        if GENERATION.load(Ordering::SeqCst) != retired {
+            return;
         }
-        Err(_) => {
-            let retired = GENERATION.fetch_add(1, Ordering::SeqCst);
-            (None, retired)
+        let mut events = EVENTS.0.lock().unwrap_or_else(|error| error.into_inner());
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+        events.retire();
+        drop(events);
+        // Wake only the retiring service's operations. A new start must
+        // pass the state lock before it can register for cancellation.
+        CANCEL.notify_waiters();
+        if let Ok(mut outgoing) = OUTGOING.lock() {
+            outgoing.clear();
         }
+        state.take()
     };
-    CANCEL.notify_waiters();
-    if let Ok(mut outgoing) = OUTGOING.lock() {
-        outgoing.clear();
-    }
     if let Ok(mut web) = WEB_PROXY.lock()
         && web.as_ref().is_some_and(|(owner, _)| *owner == retired)
     {
         web.take();
     }
     let Some(state) = state else { return };
-    for task in state.tasks {
-        task.abort();
-    }
+    drop(state.tasks);
     let mut status = state.service.status_events();
     drop(state.service);
     drop(state.client);
@@ -542,7 +625,7 @@ async fn stop() {
 /// Reads length-prefixed frames from an incoming stream until it ends,
 /// idles or misbehaves; [heard] runs after each frame. A new stream must
 /// deliver its first frame quickly; after that it may idle longer.
-async fn read_frames(mut stream: DataStream, heard: impl Fn()) {
+async fn read_frames(mut stream: DataStream, generation: u64, heard: impl Fn()) {
     let mut idle = FIRST_FRAME;
     loop {
         let mut header = [0u8; 4];
@@ -571,7 +654,7 @@ async fn read_frames(mut stream: DataStream, heard: impl Fn()) {
         .await;
         match read {
             Ok(Ok(())) => {
-                push_frame(&frame);
+                push_frame(generation, &frame);
                 heard();
                 idle = INCOMING_IDLE;
             }
@@ -582,7 +665,7 @@ async fn read_frames(mut stream: DataStream, heard: impl Fn()) {
 
 /// Sends one frame to the onion service `onion` (a `.onion` host), within
 /// [`SEND`] overall; `stop` ends it.
-async fn send(request: &Value) -> Result<Value> {
+async fn send(request: &Value, generation: u64) -> Result<Value> {
     let onion = request["onion"]
         .as_str()
         .context("missing onion")?
@@ -594,17 +677,14 @@ async fn send(request: &Value) -> Result<Value> {
     let data = base64::engine::general_purpose::STANDARD
         .decode(request["data"].as_str().context("missing data")?)?;
     anyhow::ensure!(!data.is_empty() && data.len() <= MAX_FRAME, "frame size");
-    let (client, generation) = {
-        let state = STATE.lock().map_err(|_| anyhow!("Tor state poisoned"))?;
-        let client = state
-            .as_ref()
-            .map(|state| state.client.clone())
-            .ok_or_else(|| anyhow!("Tor is not running"))?;
-        (client, GENERATION.load(Ordering::SeqCst))
-    };
+    send_frame(onion, data, generation).await
+}
+
+async fn send_frame(onion: String, data: Vec<u8>, generation: u64) -> Result<Value> {
+    let client = session_client(generation)?;
     match timeout(
         SEND,
-        unless_stopped(generation, deliver(client, onion, data)),
+        unless_stopped(generation, deliver(client, onion, data, generation)),
     )
     .await
     {
@@ -618,9 +698,13 @@ async fn deliver(
     client: Arc<TorClient<PreferredRuntime>>,
     onion: String,
     data: Vec<u8>,
+    generation: u64,
 ) -> Result<Value> {
     let slot = {
         let mut outgoing = OUTGOING.lock().map_err(|_| anyhow!("Tor state poisoned"))?;
+        if GENERATION.load(Ordering::SeqCst) != generation {
+            bail!("Tor was stopped");
+        }
         // Forget streams idle too long, but never a slot some send holds
         // or is about to lock.
         outgoing.retain(|host, slot| {
@@ -677,4 +761,121 @@ async fn deliver(
         }
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+
+    // Both bridge tests use the process-wide queue consumed by next_event.
+    static TEST_EVENTS: Mutex<()> = Mutex::new(());
+
+    fn packet(size: usize) -> Vec<u8> {
+        let mut bytes = format!("{}{}.onion", "01ab".repeat(6), "q".repeat(56)).into_bytes();
+        bytes.resize(SEND_HEADER + size, 255);
+        bytes
+    }
+
+    #[test]
+    fn native_handoff_takes_one_bounded_private_frame() {
+        for size in [1, MAX_FRAME] {
+            let mut input = packet(size);
+            let (id, host, data) = owned_frame(&input).unwrap();
+            input.fill(0);
+            assert_eq!(id, "01ab".repeat(6));
+            assert_eq!(host, format!("{}.onion", "q".repeat(56)));
+            assert_eq!(data.len(), size);
+            assert!(data.iter().all(|byte| *byte == 255));
+        }
+        for size in [0, MAX_FRAME + 1] {
+            assert!(owned_frame(&packet(size)).is_none());
+        }
+        for index in [0, REQUEST_ID_BYTES - 1, REQUEST_ID_BYTES, SEND_HEADER - 1] {
+            let mut input = packet(1);
+            input[index] = b'!';
+            // SAFETY: Input is a live owned test vector.
+            assert!(!unsafe { conest_tor_send_frame_v1(input.as_ptr(), input.len()) });
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_commands_cannot_borrow_the_next_service() {
+        let stale = GENERATION.load(Ordering::SeqCst).wrapping_sub(1);
+        let request = json!({
+            "onion": format!("{}.onion", "q".repeat(56)), "data": "AQ==",
+            "user": "fixture", "password": "fixture"
+        });
+        for op in ["start", "proxy", "send"] {
+            assert_eq!(
+                run(op, &request, stale).await.unwrap_err().to_string(),
+                "Tor was stopped"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_retires_queued_and_late_frames_but_preserves_pending_replies() {
+        let _guard = TEST_EVENTS.lock().unwrap();
+        let generation = GENERATION.load(Ordering::SeqCst);
+        let frame = [1, 2, 3];
+        push_event(Event::Progress(generation, "old".into()));
+        push_event(Event::Reply("first".into()));
+        push_frame(generation, &frame);
+        push_event(Event::Reply("second".into()));
+        assert!(EVENTS.0.lock().unwrap().frame_bytes > 0);
+
+        RUNTIME.block_on(stop(generation));
+        assert_eq!(EVENTS.0.lock().unwrap().frame_bytes, 0);
+        let current = GENERATION.load(Ordering::SeqCst);
+        assert_eq!(current, generation.wrapping_add(1));
+        push_frame(generation, &frame);
+        push_event(Event::Progress(generation, "too late".into()));
+        push_frame(current, &frame);
+        RUNTIME.block_on(stop(generation));
+        assert_eq!(GENERATION.load(Ordering::SeqCst), current);
+        assert_eq!(next_event(Duration::ZERO).as_deref(), Some("first"));
+        assert_eq!(next_event(Duration::ZERO).as_deref(), Some("second"));
+        let event: Value = serde_json::from_str(&next_event(Duration::ZERO).unwrap()).unwrap();
+        assert_eq!(event, json!({"type": "frame", "data": "AQID"}));
+        assert_eq!(EVENTS.0.lock().unwrap().frame_bytes, 0);
+        assert!(next_event(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn queue_budget_rejects_an_extra_frame_and_keeps_replies() {
+        let mut events = Events {
+            frame_bytes: MAX_QUEUED_FRAME_BYTES - 1,
+            ..Events::default()
+        };
+        assert!(events.push(Event::Frame(1, "a".into()), 1));
+        assert!(!events.push(Event::Frame(1, "b".into()), 1));
+        assert!(events.push(Event::Reply("reply".into()), 1));
+        assert_eq!(events.pop().as_deref(), Some("a"));
+        assert_eq!(events.frame_bytes, MAX_QUEUED_FRAME_BYTES - 1);
+        events.retire();
+        assert_eq!(events.pop().as_deref(), Some("reply"));
+        assert_eq!(events.frame_bytes, 0);
+    }
+
+    #[test]
+    fn raw_and_legacy_sends_report_the_same_stopped_service() {
+        let _guard = TEST_EVENTS.lock().unwrap();
+        assert!(STATE.lock().unwrap().is_none());
+        let input = packet(3);
+        // SAFETY: The whole packet stays alive through the synchronous copy.
+        assert!(unsafe { conest_tor_send_frame_v1(input.as_ptr(), input.len()) });
+        let reply = || -> Value {
+            serde_json::from_str(&next_event(Duration::from_secs(3)).unwrap()).unwrap()
+        };
+        let raw = reply();
+        assert_eq!(raw["requestId"], "01ab".repeat(6));
+        assert_eq!(raw["ok"], false);
+        assert_eq!(raw["error"], "Tor is not running");
+        call(json!({
+            "op": "send", "requestId": "01ab".repeat(6),
+            "onion": format!("{}.onion", "q".repeat(56)), "data": "////"
+        }))
+        .unwrap();
+        assert_eq!(raw, reply());
+    }
 }

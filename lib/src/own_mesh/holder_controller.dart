@@ -228,15 +228,18 @@ extension _PrivateHolderRouting on MessengerController {
     } catch (_) {
       return true;
     }
-    final size = utf8.encode(jsonEncode(innerJson)).length;
+    final frame = _forwards.frame(
+      inner,
+      from: sender.deviceId,
+      to: to,
+      hintsEmpty: rawHints.isEmpty,
+      received: innerJson,
+    );
     final me = _requireIdentity();
     // A contact may only have its own messages carried, and only messages.
-    if (inner.senderDeviceId != sender.deviceId ||
-        inner.senderAccountId != sender.accountId ||
-        inner.recipientDeviceId != to ||
-        to == sender.deviceId ||
-        !MessengerController._forwardableKinds.contains(inner.kind) ||
-        size > MessengerController._maxForwardEnvelopeBytes) {
+    if (frame == null ||
+        frame.reply ||
+        inner.senderAccountId != sender.accountId) {
       appendDebugLog('Refused a malformed forward from ${sender.alias}.');
       return true;
     }
@@ -255,7 +258,7 @@ extension _PrivateHolderRouting on MessengerController {
         hints: _sanitizedForwardHints(rawHints),
         receivedAt: _now(),
       ),
-      size: size,
+      size: frame.bytes,
       permit: permitted,
     );
   }
@@ -276,6 +279,7 @@ extension _PrivateHolderRouting on MessengerController {
       reply ? entry.toDeviceId : entry.fromDeviceId,
     );
     if (sender == null || reply != (size == null)) return false;
+    if (reply && !owner.accepts(entry, reply: true)) return false;
     final allowed = permit ?? _forwardPermission(sender, reply: reply);
     if (allowed == null) return false;
     final pair = reply ? _carriedAtForReply(entry.envelope) : null;
@@ -378,7 +382,9 @@ extension _PrivateHolderRouting on MessengerController {
     }
     if (!current()) return false;
     if (withdrawn) {
-      await _saveSnapshotSilently(notify: false);
+      // Publication spent the turn. Persist the rebased queue without
+      // the cancelled row even if a failed cleanup needs a later flush.
+      await _saveSnapshotSilently(notify: false, retryOnFlush: true);
       return true;
     }
     if (!_snapshot.pendingForwards.contains(entry)) return true;
@@ -584,8 +590,7 @@ extension _PrivateHolderRouting on MessengerController {
     // Both paths must nevertheless carry the same sealed bytes.
     Future<(RelayEnvelope, Map<String, dynamic>)?> prepare() async {
       const limit = MessengerController._maxForwardEnvelopeBytes;
-      if (envelope.lazy != null &&
-          utf8.encode(jsonEncode(envelope.toJson())).length > limit) {
+      if (envelope.lazy != null && _forwards.wireSize(envelope) > limit) {
         return null;
       }
       final sealed = await envelope.sealed();
@@ -603,7 +608,7 @@ extension _PrivateHolderRouting on MessengerController {
         return null;
       }
       final inner = sealed.toJson();
-      return utf8.encode(jsonEncode(inner)).length <= limit
+      return _forwards.wireSize(sealed, inner) <= limit
           ? (sealed, inner)
           : null;
     }

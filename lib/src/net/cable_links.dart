@@ -149,6 +149,43 @@ class _PendingProbe {
   final Object? contactAuthority;
 }
 
+/// Dart's interface and UDP APIs cannot cancel a platform request. Release
+/// the watcher or the bind slot anyway, and dispose any socket arriving
+/// after its owner has gone. This wait never schedules a retry by itself.
+final class _DiscoveryCall<T extends Object> {
+  final _done = Completer<T?>();
+  Timer? _timer;
+
+  Future<T?> wait(Future<T> operation, {void Function(T)? onLate}) {
+    if (!_done.isCompleted) {
+      _timer = Timer(const Duration(seconds: 5), cancel);
+    }
+    unawaited(
+      operation.then<void>(
+        (value) {
+          if (_done.isCompleted) {
+            onLate?.call(value);
+            return;
+          }
+          _timer?.cancel();
+          _done.complete(value);
+        },
+        onError: (Object error, StackTrace stack) {
+          if (_done.isCompleted) return;
+          _timer?.cancel();
+          _done.completeError(error, stack);
+        },
+      ),
+    );
+    return _done.future;
+  }
+
+  void cancel() {
+    _timer?.cancel();
+    if (!_done.isCompleted) _done.complete(null);
+  }
+}
+
 /// Finding contacts on cables and tethering links, with no router and no
 /// internet.
 ///
@@ -329,14 +366,14 @@ class CableLinks {
   // Independent turns: a relist supersedes an earlier listing but the same
   // interface can continue to receive answers until its ping window closes.
   Object _lifetime = Object();
-  Object? _listing;
+  _DiscoveryCall<List<LinkInterface>>? _listing;
   bool _listed = false;
   bool _listingChanged = false;
   Object? _networkNotified;
   Map<int, LinkInterface> _links = {};
 
   final Map<int, String> _pingedAddresses = {};
-  final Map<int, LinkInterface> _binding = {};
+  final _binding = <int, _DiscoveryCall<PingSocket>>{};
   final Map<int, PingSocket> _openPings = {};
   final Map<int, StreamSubscription<PingDatagram>> _pingSubscriptions = {};
   final Map<int, Timer> _pingTimers = {};
@@ -389,10 +426,15 @@ class CableLinks {
   /// Lists the links again: pings the new ones, forgets those that went.
   Future<void> onLinksChanged() async {
     if (_disposed || !_enabled()) return;
-    final turn = _listing = Object();
+    _listing?.cancel();
+    final turn = _listing = _DiscoveryCall<List<LinkInterface>>();
     final notified = _networkNotified;
     bool current() => !_disposed && identical(_listing, turn) && _enabled();
-    final listed = await listLinkInterfaces(source: _source);
+    // A timed-out listing is as uncertain as an OS enumeration failure.
+    // Revoke prior proofs until a new event confirms the link is present.
+    final listed =
+        await turn.wait(listLinkInterfaces(source: _source)) ??
+        const <LinkInterface>[];
     if (!current()) return;
     final initial = !_listed;
     _listed = true;
@@ -464,7 +506,9 @@ class CableLinks {
         removed.isNotEmpty;
     _pingedAddresses.removeWhere((index, _) => !retained.contains(index));
     if (retained.length < previous.length) {
-      _binding.removeWhere((index, _) => !retained.contains(index));
+      for (final index in _binding.keys.toList()) {
+        if (!retained.contains(index)) _binding.remove(index)?.cancel();
+      }
       _retireProbes((probe) => !retained.contains(probe.link.index));
       _waiting.removeWhere((row) => !retained.contains(row.entry.ifIndex));
       if (_waiting.isEmpty) _cancelDrainTimer();
@@ -536,20 +580,30 @@ class CableLinks {
         _enabled();
     if (!active() ||
         _openPings.containsKey(link.index) ||
-        identical(_binding[link.index], link)) {
+        _binding.containsKey(link.index)) {
       return;
     }
-    _binding[link.index] = link;
+    final turn = _binding[link.index] = _DiscoveryCall<PingSocket>();
     final PingSocket socket;
     try {
-      socket = await _pingSockets(link.v4.first);
+      final bound = await turn.wait(
+        _pingSockets(link.v4.first),
+        onLate: (socket) => socket.close(),
+      );
+      if (bound == null) {
+        if (identical(_binding[link.index], turn)) {
+          _pingedAddresses.remove(link.index);
+        }
+        return;
+      }
+      socket = bound;
     } catch (error) {
       if (!active()) return;
       _pingedAddresses.remove(link.index);
       log?.call('Ping on ${link.name} not sent: $error');
       return;
     } finally {
-      if (identical(_binding[link.index], link)) _binding.remove(link.index);
+      if (identical(_binding[link.index], turn)) _binding.remove(link.index);
     }
     if (!active() || _openPings.containsKey(link.index)) {
       if (!identical(_openPings[link.index], socket)) socket.close();
@@ -558,23 +612,38 @@ class CableLinks {
     _openPings[link.index] = socket;
     bool current() => active() && identical(_openPings[link.index], socket);
     var sent = false;
+    void finish({required bool interrupted}) {
+      if (!identical(_openPings[link.index], socket)) return;
+      if (!sent || interrupted) _pingedAddresses.remove(link.index);
+      _closePing(link.index);
+    }
+
     try {
-      _pingSubscriptions[link.index] = socket.datagrams.listen((datagram) {
-        if (!current()) return;
-        try {
-          _feedBeacon(
-            Datagram(datagram.$1, InternetAddress(datagram.$2), datagram.$3),
-            link.index,
-          );
-        } catch (_) {
-          // A datagram that cannot be read is dropped like any beacon junk.
-        }
-      }, onError: (_) {});
-      _pingTimers[link.index] = Timer(_pingListens, () {
-        if (!identical(_openPings[link.index], socket)) return;
-        if (!sent) _pingedAddresses.remove(link.index);
-        _closePing(link.index);
-      });
+      final subscription = socket.datagrams.listen(
+        (datagram) {
+          if (!current()) return;
+          try {
+            _feedBeacon(
+              Datagram(datagram.$1, InternetAddress(datagram.$2), datagram.$3),
+              link.index,
+            );
+          } catch (_) {
+            // A datagram that cannot be read is dropped like any beacon junk.
+          }
+        },
+        onError: (_) {},
+        onDone: () => finish(interrupted: true),
+      );
+      if (!current()) {
+        unawaited(subscription.cancel());
+        finish(interrupted: true);
+        return;
+      }
+      _pingSubscriptions[link.index] = subscription;
+      _pingTimers[link.index] = Timer(
+        _pingListens,
+        () => finish(interrupted: false),
+      );
       socket.broadcastEnabled = true;
       final payloads = await _buildPing();
       for (final target in _broadcastTargets(link)) {
@@ -590,22 +659,19 @@ class CableLinks {
       }
       // The local relay can still be starting. An empty payload or an
       // entirely failed send must not suppress the next real link event.
-      if (!sent && current()) {
-        _pingedAddresses.remove(link.index);
-        _closePing(link.index);
-      }
+      if (!sent) finish(interrupted: true);
     } catch (error) {
       if (!current()) return;
-      _pingedAddresses.remove(link.index);
-      _closePing(link.index);
+      finish(interrupted: true);
       log?.call('Ping on ${link.name} not sent: $error');
     }
   }
 
   void _closePing(int ifIndex) {
     _pingTimers.remove(ifIndex)?.cancel();
+    final socket = _openPings.remove(ifIndex);
     unawaited(_pingSubscriptions.remove(ifIndex)?.cancel());
-    _openPings.remove(ifIndex)?.close();
+    socket?.close();
   }
 
   List<String> _broadcastTargets(LinkInterface link) {
@@ -1367,12 +1433,16 @@ class CableLinks {
 
   void _clear() {
     _lifetime = Object();
+    _listing?.cancel();
     _listing = null;
     _listed = false;
     _listingChanged = false;
     _networkNotified = null;
     ipv6?.clear();
     _links = {};
+    for (final turn in _binding.values) {
+      turn.cancel();
+    }
     _binding.clear();
     _cancelDrainTimer();
     for (final index in _openPings.keys.toList()) {

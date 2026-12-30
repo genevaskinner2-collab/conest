@@ -1,15 +1,22 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../../attachment_block_worker.dart';
 import '../../matrix_media.dart';
 import '../../matrix_timeline.dart' show MatrixItemKind;
+import '../../verified_cache_file.dart';
+import '../attachment_block_header.dart';
+import '../attachment_policy.dart';
 import 'email_object_io.dart';
 import 'provider.dart';
 import 'provider_coordinator.dart';
 import 'provider_digest.dart';
 import 'xmpp_slot_owner.dart';
 import 'xmpp_slot_read.dart';
+
+part 'xmpp_blocks.dart';
 
 enum ProviderProgress { pending, cancelled, received }
 
@@ -22,6 +29,8 @@ typedef _VerifiedRead =
     Future<Uint8List?> Function(_ReadAttempt attempt, bool Function() current);
 
 final class _ReadAttempt {
+  _ReadAttempt(this.parts);
+  final List<({int length, String digest})>? parts;
   final stop = Completer<void>();
   void Function()? abort;
 
@@ -177,8 +186,12 @@ final class RetainedProviderSource {
             identical(object, descriptor) && url == slot && current(),
       );
       attempt.abort = io.cancel;
-      Future<Uint8List?> issue() =>
-          io.fetch(slot, descriptor: descriptor, advertisedLimit: owner.limit);
+      Future<Uint8List?> issue() => io.fetch(
+        slot,
+        descriptor: descriptor,
+        advertisedLimit: owner.limit,
+        parts: attempt.parts,
+      );
       return pace == null ? issue() : pace(issue, attempt.stop.future);
     },
   );
@@ -303,11 +316,13 @@ final class ProviderSession {
 
   /// Call cancel on revocation. A provider that ignores cancellation cannot
   /// publish bytes or record a receipt after the session is retired.
-  Future<Uint8List?> fetch() async {
+  Future<Uint8List?> fetch() => _fetch(null);
+
+  Future<Uint8List?> _fetch(List<({int length, String digest})>? parts) async {
     if (_progress != ProviderProgress.pending || _reading != null) return null;
     // Claim the read before consulting policy. A synchronous check can
     // cancel this session or try to schedule the same object again.
-    final attempt = _reading = _ReadAttempt();
+    final attempt = _reading = _ReadAttempt(parts);
     final stop = attempt.stop;
     bool current() => !stop.isCompleted && _allowed && !stop.isCompleted;
     Timer? timer;

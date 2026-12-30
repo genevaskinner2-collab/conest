@@ -506,6 +506,107 @@ pub fn dialogs(keys: &[i64], targets: Option<&[u8]>, indices: &mut [u32]) -> Opt
     Some(DialogOrder { count, ties })
 }
 
+/// A retry must reuse the failed TDLib message exactly. Each nine-word row
+/// carries chat, message, sender, date, edit, reply, file, size and flags.
+/// The last three words are the explicit reply chat, required Stars and
+/// retry conditions. Text, file names and paths never enter this policy.
+pub fn retry(input: &[i64; 21]) -> bool {
+    let &[chat, id, sender, date, edit, reply, file, size, flags, ..] = input;
+    let fresh_size = input[16];
+    let reply_chat = input[18];
+    // Bits 0-2 are outgoing, failed, scheduled. The remaining flags bind
+    // visibility, expiration, caption placement and the sender's type.
+    input[..7] == input[9..16]
+        && flags == input[17]
+        && flags & !511 == 0
+        && flags & 7 == 3
+        && chat != 0
+        && (-MAX_USER..=MAX_USER).contains(&chat)
+        && (1..=MAX_USER).contains(&id)
+        && sender != 0
+        && (-MAX_USER..=MAX_USER).contains(&sender)
+        && (sender > 0 || flags & 256 != 0)
+        && (0..=i32::MAX as i64).contains(&date)
+        && (0..=i32::MAX as i64).contains(&edit)
+        && (0..=MAX_USER).contains(&reply)
+        && (reply_chat == 0 || (reply_chat == chat && reply > 0))
+        && (0..=i32::MAX as i64).contains(&file)
+        && size >= 0
+        && fresh_size >= 0
+        && (file != 0 || fresh_size == 0)
+        && (size == 0 || size == fresh_size)
+        && input[19] == 0
+        // Only can_retry is set. Changing sender, replacing a quote,
+        // dropping a reply and waiting all require a different decision.
+        && input[20] == 1
+}
+
+/// Main, archive and the 64 folders supported by this client.
+pub const MAX_POSITIONS: usize = 66;
+
+/// Reconcile a complete list snapshot (new chat, last message, draft) or a
+/// single position change. Rows contain list (-1 archive, 0 main, >0 folder),
+/// TDLib order and pin. Output selects stale prior rows to remove, followed
+/// by changed incoming rows to publish, in their original order.
+pub fn positions(
+    prior: &[[i64; 3]],
+    next: &[[i64; 3]],
+    replace: bool,
+    out: &mut [u8],
+) -> Option<usize> {
+    fn index(rows: &[[i64; 3]]) -> Option<[u8; MAX_POSITIONS]> {
+        let mut keys = [0; MAX_POSITIONS];
+        let active = keys.get_mut(..rows.len())?;
+        for (i, &[list, _, pin]) in rows.iter().enumerate() {
+            if !(-1..=i64::from(i32::MAX)).contains(&list) || !matches!(pin, 0 | 1) {
+                return None;
+            }
+            active[i] = i as u8;
+        }
+        let key = |&i: &u8| rows[i as usize][0];
+        active.sort_unstable_by_key(key);
+        if active.windows(2).any(|p| key(&p[0]) == key(&p[1])) {
+            return None;
+        }
+        Some(keys)
+    }
+
+    fn find(rows: &[[i64; 3]], keys: &[u8], list: i64) -> Option<[i64; 3]> {
+        let i = keys[..rows.len()]
+            .binary_search_by_key(&list, |&i| rows[i as usize][0])
+            .ok()?;
+        Some(rows[keys[i] as usize])
+    }
+
+    if (!replace && next.len() != 1) || out.len() < prior.len() + next.len() {
+        return None;
+    }
+    let before = index(prior)?;
+    let after = index(next)?;
+    let mut count = 0;
+    for (i, &[list, _, _]) in prior.iter().enumerate() {
+        let remove = find(next, &after, list).map_or(replace, |row| row[1] == 0);
+        if remove {
+            out[count] = i as u8;
+            count += 1;
+        }
+    }
+    for (i, &row) in next.iter().enumerate() {
+        if row[1] == 0 {
+            continue;
+        }
+        let old = find(prior, &before, row[0]);
+        if !replace && prior.len() == MAX_POSITIONS && old.is_none() {
+            return None;
+        }
+        if old != Some(row) {
+            out[count] = (prior.len() + i) as u8;
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
 /// Retain and restore only a plain composer that has never been submitted.
 /// Each endpoint is actor, chat, destination kind and destination identity.
 /// The host attests to the same selected database and uninterrupted login;
@@ -680,6 +781,90 @@ pub fn delivery(
         (0, 0..=1) | (1, 1) => Sent,
         _ => Invalid,
     }
+}
+
+/// Reconcile a preview (0), send confirmation (1) or send failure (2).
+/// State is incoming, sent, pending or failed. The adapter reports which
+/// local copies are pending (cache 1, preview 2), an existing sent row (4),
+/// a conflicting final ID (8), and scheduled delivery (16).
+/// Output bits accept the event, retire the cached temporary row, retire
+/// its preview, and publish the final row. Early replies can settle the
+/// composer without requiring a matching row to have arrived first.
+pub fn message_update(
+    kind: u8,
+    destination: i64,
+    chat: i64,
+    id: i64,
+    local_id: i64,
+    state: u8,
+    context: u8,
+) -> u8 {
+    if chat != destination
+        || chat == 0
+        || !(-MAX_USER..=MAX_USER).contains(&chat)
+        || !(1..=MAX_USER).contains(&id)
+        || state > 3
+        || context > 31
+    {
+        return 0;
+    }
+    if kind == 0 {
+        return u8::from(local_id == 0 && context == 0);
+    }
+    if !(1..=MAX_USER).contains(&local_id)
+        || !matches!((kind, state), (1, 1) | (2, 1 | 3))
+        || (kind == 1 && context & 8 != 0)
+    {
+        return 0;
+    }
+    if context & 16 != 0 {
+        return 1;
+    }
+    // A repeat may retire a local pending copy, but it cannot overwrite
+    // edits already applied to the confirmed message or relay it again.
+    let publish = kind == 1 && context & 4 == 0;
+    1 | ((context & 3) << 1) | (u8::from(publish) << 3)
+}
+
+pub const DELETION_BATCH: usize = 512;
+
+/// One portion of a permanent TDLib deletion. Negative row IDs are outgoing.
+/// Mark rows for retention (0), removal (1), or text-free notice (2). The
+/// preview may follow the new tail (3) only when it was in the live window.
+pub fn deletions(
+    rows: &[i64],
+    removed: &mut [i64],
+    preview: i64,
+    notices: bool,
+    actions: &mut [u8],
+) -> Option<u8> {
+    if rows.len() > HISTORY_WINDOW
+        || !(1..=DELETION_BATCH).contains(&removed.len())
+        || actions.len() < rows.len()
+    {
+        return None;
+    }
+    removed.sort_unstable();
+    let action = |row: i64| {
+        if row == 0
+            || !(-MAX_USER..=MAX_USER).contains(&row)
+            || removed.binary_search(&row.abs()).is_err()
+        {
+            0
+        } else if notices && row > 0 {
+            2
+        } else {
+            1
+        }
+    };
+    let mut last = action(preview);
+    for (&row, slot) in rows.iter().zip(actions) {
+        *slot = action(row);
+        if *slot != 0 && row.unsigned_abs() == preview.unsigned_abs() {
+            last = 3;
+        }
+    }
+    Some(last)
 }
 
 /// Evaluate Telegram content movement at the time of use. Input flags
@@ -1749,15 +1934,49 @@ pub fn waveform(input: &[u8], output: &mut [u8]) -> Option<usize> {
 }
 
 const DOCUMENT_BYTES: i64 = 512 << 20;
+const DOWNLOAD_RESERVE: i64 = 128 << 20;
+pub const MAX_TRANSFERS: usize = 2000;
+
+/// One document into this login's files directory. A pending transfer
+/// contributes its full size until TDLib reports the bytes already on disk.
+/// The caller supplies one row per distinct active or pending file ID.
+pub fn download_budget(
+    file: i64,
+    bytes: i64,
+    free: i64,
+    total: i64,
+    reserve: bool,
+    transfers: &[[i64; 3]],
+) -> bool {
+    let ids = 1..=i32::MAX as i64;
+    if !ids.contains(&file)
+        || !(1..=DOCUMENT_BYTES).contains(&bytes)
+        || !(bytes..=total).contains(&free)
+        || transfers.len() >= MAX_TRANSFERS
+    {
+        return false;
+    }
+    let mut left = free - bytes;
+    for &[id, size, done] in transfers {
+        if id == file || !ids.contains(&id) || size <= 0 || !(0..=size).contains(&done) {
+            return false;
+        }
+        let remaining = size - done;
+        if remaining > left {
+            return false;
+        }
+        left -= remaining;
+    }
+    left >= DOWNLOAD_RESERVE && (!reserve || left >= total / 10 + i64::from(total % 10 != 0))
+}
 
 /// Admit one Android read-only viewing copy. Only a fixed suffix from the
 /// message name crosses this boundary. Cache usage includes prior grants.
 pub fn document(extension: &[u8], bytes: i64, occupied: i64, count: i64, free: i64) -> bool {
-    const RESERVE: i64 = 128 << 20;
     (0..8).contains(&count)
         && (1..=DOCUMENT_BYTES).contains(&bytes)
         && (0..=DOCUMENT_BYTES - bytes).contains(&occupied)
-        && free >= bytes + RESERVE
+        && free >= bytes + DOWNLOAD_RESERVE
         && view_suffix(extension)
 }
 
@@ -1952,6 +2171,55 @@ mod dialog_tests {
         assert_eq!(page(0, &[[-9, 9, 7], [-9, 9, 7]]), None);
         assert_eq!(page(7, &[]), None);
         assert_eq!(discussion(-9, i64::MAX, 0, &[]), None);
+    }
+
+    #[test]
+    fn downloads_budget_outstanding_bytes_and_the_exact_volume_reserve() {
+        let floor = 128 << 20;
+        let total = 1024 << 20;
+        let active = [[1, 200, 150], [2, 50, 0]];
+        let fits = |free, rows: &[[i64; 3]]| download_budget(3, 20, free, total, true, rows);
+        assert!(fits(floor + 120, &active));
+        assert!(!fits(floor + 119, &active));
+        assert!(fits(floor + 20, &[]));
+        assert!(!fits(floor + 19, &[]));
+        let volume = 20 * floor + 1;
+        assert!(download_budget(3, 1, 2 * floor + 2, volume, true, &[]));
+        assert!(!download_budget(3, 1, 2 * floor + 1, volume, true, &[]));
+        assert!(download_budget(3, 1, floor + 1, volume, false, &[]));
+        assert!(!download_budget(3, 1, floor, volume, false, &[]));
+        for row in [
+            [3, 1, 0],
+            [0, 1, 0],
+            [1, 0, 0],
+            [1, 1, -1],
+            [1, 1, 2],
+            [1, i64::MAX, 0],
+            [1, i64::MIN, 0],
+        ] {
+            assert!(!fits(total, &[row]));
+        }
+        assert!(!fits(total + 1, &[]));
+        assert!(!fits(i64::MIN, &[]));
+        assert!(!fits(total, &[[1, 1, 1]; MAX_TRANSFERS]));
+        assert!(download_budget(
+            3,
+            DOCUMENT_BYTES,
+            i64::MAX,
+            i64::MAX,
+            true,
+            &[]
+        ));
+        assert!(!download_budget(
+            3,
+            DOCUMENT_BYTES + 1,
+            total,
+            total,
+            false,
+            &[]
+        ));
+        assert!(!download_budget(0, 1, total, total, true, &[]));
+        assert!(!download_budget(3, 0, total, total, true, &[]));
     }
 
     #[test]
@@ -2602,6 +2870,71 @@ mod dialog_tests {
     }
 
     #[test]
+    fn retry_binds_sender_reply_and_content_without_local_download_state() {
+        let row = [9, 4, 3, 10, 0, 7, 42, 100, 3];
+        let mut input = [0; 21];
+        input[..9].copy_from_slice(&row);
+        input[9..18].copy_from_slice(&row);
+        input[18] = 9;
+        input[20] = 1;
+        assert!(retry(&input));
+        for i in 0..input.len() {
+            let mut other = input;
+            other[i] += 1;
+            assert!(!retry(&other));
+        }
+        for blocked in [0, 2, 3, 5, 9, 17, -1] {
+            let mut other = input;
+            other[20] = blocked;
+            assert!(!retry(&other));
+        }
+        for mask in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512] {
+            let mut other = input;
+            other[17] ^= mask;
+            assert!(!retry(&other));
+        }
+        input[7] = 0;
+        assert!(retry(&input)); // previously unknown file size
+        input[2] = -3;
+        input[11] = -3;
+        assert!(!retry(&input));
+        input[8] |= 256;
+        input[17] |= 256;
+        assert!(retry(&input));
+        input[5] = 0;
+        input[14] = 0;
+        assert!(!retry(&input));
+        input[18] = 0;
+        assert!(retry(&input));
+    }
+
+    #[test]
+    fn positions_replace_snapshots_and_apply_only_changed_membership() {
+        let current = [[7, 90, 1], [0, 100, 1], [8, 3, 0]];
+        let update = [[8, 3, 0], [7, 90, 0], [-1, i64::MAX, 1]];
+        let mut out = [0; MAX_POSITIONS * 2];
+        assert_eq!(positions(&current, &update, true, &mut out), Some(3));
+        assert_eq!(&out[..3], &[1, 4, 5]);
+        assert_eq!(positions(&current, &update[..1], false, &mut out), Some(0));
+        assert_eq!(positions(&current, &[[7, 0, 1]], false, &mut out), Some(1));
+        assert_eq!(out[0], 0);
+        assert_eq!(positions(&current, &[], true, &mut out), Some(3));
+        assert_eq!(&out[..3], &[0, 1, 2]);
+        assert_eq!(positions(&current, &[], false, &mut out), None);
+        assert_eq!(positions(&current, &update, false, &mut out), None);
+        assert_eq!(positions(&current, &update, true, &mut out[..2]), None);
+        assert_eq!(positions(&current, &[update[0]; 2], true, &mut out), None);
+        for bad in [[-2, 1, 0], [1 << 31, 1, 0], [0, 2, 2]] {
+            assert_eq!(positions(&current, &[bad], true, &mut out), None);
+        }
+        let full = std::array::from_fn::<_, MAX_POSITIONS, _>(|i| [i as i64, 1, 0]);
+        assert_eq!(positions(&full, &[[-1, 1, 0]], false, &mut out), None);
+        let other = full.map(|[id, _, _]| [id + 100, 2, 1]);
+        assert_eq!(positions(&full, &other, true, &mut out), Some(out.len()));
+        assert!(out.iter().enumerate().all(|(i, &p)| i == p as usize));
+    }
+
+    #[test]
     fn paused_drafts_require_a_direct_uninterrupted_resume_in_both_slots() {
         let row = [12, -400, 4, 91, 12, -400, 4, 91, 20_000, 3];
         assert!(draft_resume(&row));
@@ -2880,6 +3213,79 @@ mod dialog_tests {
         assert_eq!(delivery(0, 0, 12, true, 0, 1), Invalid);
         assert_eq!(delivery(2, 2, 0, true, 0, 1), Invalid);
         assert_eq!(delivery(2, 2, 12, false, 0, 1), Invalid);
+    }
+
+    #[test]
+    fn message_updates_bind_chat_and_preserve_existing_final_rows() {
+        let plan = |kind, state, context| message_update(kind, -8, -8, 41, 52, state, context);
+        assert_eq!(plan(1, 1, 0), 9);
+        assert_eq!(plan(1, 1, 3), 15);
+        assert_eq!(plan(1, 1, 7), 7);
+        assert_eq!(plan(1, 1, 4), 1);
+        assert_eq!(plan(1, 1, 8), 0);
+        assert_eq!(plan(1, 1, 19), 1);
+        assert_eq!(plan(2, 3, 1), 3);
+        assert_eq!(plan(2, 1, 2), 5);
+        assert_eq!(plan(2, 1, 0), 1);
+        assert_eq!(plan(2, 2, 3), 0);
+        assert_eq!(plan(1, 3, 3), 0);
+        assert_eq!(plan(1, 0, 0), 0);
+        assert_eq!(plan(3, 1, 3), 0);
+        assert_eq!(plan(1, 1, 32), 0);
+        assert_eq!(message_update(0, -8, -8, 41, 0, 0, 0), 1);
+        assert_eq!(message_update(0, -8, -8, 41, 0, 0, 16), 0);
+        assert_eq!(message_update(0, -8, 8, 41, 0, 0, 0), 0);
+        assert_eq!(message_update(1, -8, 8, 41, 52, 1, 0), 0);
+        for bad in [0, -1, MAX_USER + 1, i64::MIN, i64::MAX] {
+            assert_eq!(message_update(1, 8, 8, bad, 52, 1, 0), 0);
+            assert_eq!(message_update(2, 8, 8, 41, bad, 3, 0), 0);
+        }
+    }
+
+    #[test]
+    fn deletions_cover_the_window_and_preserve_unseen_preview_boundaries() {
+        let rows: Vec<_> = (1..=HISTORY_WINDOW as i64)
+            .map(|id| if id % 2 == 0 { -id } else { id })
+            .collect();
+        let mut removed: Vec<_> = (1..=DELETION_BATCH as i64).rev().collect();
+        let mut actions = [0; HISTORY_WINDOW];
+        assert_eq!(
+            deletions(&rows, &mut removed, -400, true, &mut actions),
+            Some(3)
+        );
+        assert!(actions.chunks_exact(2).all(|pair| pair == [2, 1]));
+        assert_eq!(
+            deletions(&rows, &mut removed, 450, true, &mut actions),
+            Some(2)
+        );
+        assert_eq!(
+            deletions(&rows, &mut removed, -450, true, &mut actions),
+            Some(1)
+        );
+        assert_eq!(
+            deletions(&rows, &mut removed, 513, false, &mut actions),
+            Some(0)
+        );
+        assert_eq!(actions, [1; HISTORY_WINDOW]);
+        assert_eq!(
+            deletions(
+                &[i64::MIN, 0, MAX_USER + 1, 3],
+                &mut [0, -3, 3, 3],
+                i64::MIN,
+                true,
+                &mut actions
+            ),
+            Some(0)
+        );
+        assert_eq!(&actions[..4], &[0, 0, 0, 2]);
+        assert_eq!(deletions(&[], &mut [4], 4, false, &mut []), Some(1));
+        assert_eq!(deletions(&rows, &mut [], 0, false, &mut actions), None);
+        assert_eq!(
+            deletions(&rows, &mut [4], 4, false, &mut actions[..1]),
+            None
+        );
+        removed.push(42);
+        assert_eq!(deletions(&rows, &mut removed, 0, false, &mut actions), None);
     }
 
     #[test]

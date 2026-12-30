@@ -39,6 +39,7 @@ final class XmppSlotRead {
     Uri slot, {
     required ProviderDescriptor descriptor,
     required int advertisedLimit,
+    List<({int length, String digest})>? parts,
   }) async {
     if (_started || _stop.isCompleted) return null;
     _started = true;
@@ -67,7 +68,7 @@ final class XmppSlotRead {
     try {
       if (!authorized()) return null;
       final bytes = await Future.any<Uint8List?>([
-        _read(slot, descriptor, authorized),
+        _read(slot, descriptor, authorized, parts),
         _stop.future.then((_) => null),
       ]);
       return bytes != null && authorized() ? bytes : null;
@@ -87,6 +88,7 @@ final class XmppSlotRead {
     Uri slot,
     ProviderDescriptor descriptor,
     bool Function() authorized,
+    List<({int length, String digest})>? parts,
   ) async {
     final client = _client = _newClient();
     if (_stop.isCompleted) return null;
@@ -113,6 +115,14 @@ final class XmppSlotRead {
     }
     if (!authorized() || offset != length) return null;
     _close();
+    if (parts != null) {
+      final valid = await ProviderDigest.matchesPieces(
+        bytes,
+        descriptor.digest,
+        parts,
+      );
+      return valid ? bytes : null;
+    }
     final hash = length <= ProviderDigest.inlineLimit
         ? ProviderDigest.name(bytes)
         : await ProviderDigest.onWorker(bytes);

@@ -182,7 +182,7 @@ extension _ConversationTrace on MessengerController {
           : chat.kind == ConversationKind.group && chat.id == group.groupId,
     );
     if (index < 0) return;
-    _applyReceiptRows(index, original.id, (row, _) {
+    _applyReceiptRows(index, original.id, (row) {
       if (!identical(row, original)) return row;
       _carrySendingTextRow(original, updated);
       return updated;

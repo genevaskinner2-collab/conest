@@ -714,9 +714,13 @@ final class DiscordAccount {
     try {
       await _run((_) async {
         if (!identical(_choice, choice)) return;
-        final target = await _posting!.choose(current, open);
-        if (!identical(_choice, choice) ||
-            !_postCurrent(owner, current, null)) {
+        final gateway = _posting!;
+        final target = await gateway.choose(current, open);
+        if (!_postCurrent(owner, current, null)) return;
+        if (!identical(_choice, choice)) {
+          // A route may close after the gateway delivered its result but
+          // before this continuation runs. Clear only its local credential.
+          await gateway.forget(current, target);
           return;
         }
         if (target.server(current) == null) throw DiscordPostingError.consent;
@@ -762,6 +766,52 @@ final class DiscordAccount {
     ]);
   }
 
+  bool get canReadPostReactions =>
+      canPostToChannel && _posting?.supportsPostReactions == true;
+
+  Future<List<DiscordPostReaction>?> readPostReactions(
+    Object owner,
+    DiscordDirectory current,
+    DiscordPostTarget target,
+    DiscordPostReceipt post,
+  ) async {
+    if (!canReadPostReactions) return null;
+    return _usePost(owner, current, target, post, (gateway, active) async {
+      final result = await gateway.reactions(current, target, post);
+      return active() ? result : null;
+    });
+  }
+
+  void _forgetPost(DiscordPostReceipt post) {
+    _sentPosts = List.unmodifiable(
+      _sentPosts.where((item) => !identical(item, post)),
+    );
+  }
+
+  Future<T?> _usePost<T>(
+    Object owner,
+    DiscordDirectory current,
+    DiscordPostTarget target,
+    DiscordPostReceipt post,
+    Future<T?> Function(DiscordChannelGateway gateway, bool Function() active)
+    use,
+  ) async {
+    bool active() =>
+        _postCurrent(owner, current, target) && _sentPosts.contains(post);
+    if (post.revision == null || !active()) return null;
+    return _run<T?>((_) async {
+      if (!active()) return null;
+      try {
+        return await use(_posting!, active);
+      } on DiscordPostingError catch (issue) {
+        if (issue == DiscordPostingError.postChanged && active()) {
+          _forgetPost(post);
+        }
+        rethrow;
+      }
+    });
+  }
+
   Future<bool> editChannelPost(
     Object owner,
     DiscordDirectory current,
@@ -784,44 +834,31 @@ final class DiscordAccount {
     DiscordPostReceipt post,
     String? replacement,
   ) async {
-    bool active() =>
-        _postCurrent(owner, current, target) && _sentPosts.contains(post);
-    if (!active() ||
-        post.revision == null ||
-        replacement != null &&
-            (replacement == post.text ||
-                replacement.trim().isEmpty ||
-                replacement.length > 2000)) {
+    if (replacement != null &&
+        (replacement == post.text ||
+            replacement.trim().isEmpty ||
+            replacement.length > 2000)) {
       return false;
     }
-    void forget() {
-      _sentPosts = List.unmodifiable(
-        _sentPosts.where((item) => !identical(item, post)),
-      );
-    }
-
-    return await _run((_) async {
-          if (!active()) return false;
-          try {
-            if (replacement == null) {
-              await _posting!.deletePost(current, target, post);
-              if (!active()) return false;
-              forget();
-            } else {
-              final receipt = await _posting!.editPost(
-                current,
-                target,
-                post,
-                replacement,
-              );
-              if (!active() || receipt.id != post.id) return false;
-              _recordPost(receipt);
-            }
-            return true;
-          } on DiscordPostingError catch (issue) {
-            if (issue == DiscordPostingError.postChanged && active()) forget();
-            rethrow;
+    return await _usePost<bool>(owner, current, target, post, (
+          gateway,
+          active,
+        ) async {
+          if (replacement == null) {
+            await gateway.deletePost(current, target, post);
+            if (!active()) return false;
+            _forgetPost(post);
+          } else {
+            final receipt = await gateway.editPost(
+              current,
+              target,
+              post,
+              replacement,
+            );
+            if (!active() || receipt.id != post.id) return false;
+            _recordPost(receipt);
           }
+          return true;
         }) ??
         false;
   }
@@ -830,14 +867,32 @@ final class DiscordAccount {
     Object owner,
     DiscordDirectory current,
     DiscordPostTarget target,
-  ) async {
+  ) => _closeChannel(owner, current, target, removeFromDiscord: true);
+
+  Future<bool> disconnectChannel(
+    Object owner,
+    DiscordDirectory current,
+    DiscordPostTarget target,
+  ) => _closeChannel(owner, current, target, removeFromDiscord: false);
+
+  Future<bool> _closeChannel(
+    Object owner,
+    DiscordDirectory current,
+    DiscordPostTarget target, {
+    required bool removeFromDiscord,
+  }) async {
     if (!_postCurrent(owner, current, target)) return false;
     return await _run((_) async {
-          await _posting!.remove(current, target);
+          if (!_postCurrent(owner, current, target)) return false;
+          if (removeFromDiscord) {
+            await _posting!.remove(current, target);
+          } else {
+            await _posting!.forget(current, target);
+          }
           if (!_postCurrent(owner, current, target)) return false;
           _postTarget = null;
           return true;
-        }) ??
+        }, localDisconnect: !removeFromDiscord) ??
         false;
   }
 
@@ -999,13 +1054,14 @@ final class DiscordAccount {
   };
 
   Future<T?> _run<T>(
-    Future<T> Function(DiscordConnection client) action,
-  ) async {
+    Future<T> Function(DiscordConnection client) action, {
+    bool localDisconnect = false,
+  }) async {
     final client = _active;
     final owner = _selection;
     if (_disposed ||
         _busy ||
-        _retryAt != null ||
+        _retryAt != null && !localDisconnect ||
         client == null ||
         !canConnect()) {
       return null;

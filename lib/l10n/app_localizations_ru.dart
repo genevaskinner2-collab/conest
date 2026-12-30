@@ -7713,4 +7713,12 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get devicesSyncHistoryAccounting =>
       'Для автоматической синхронизации истории нужно подтвердить доступный лимит трафика. Можно использовать сеть без тарификации.';
+
+  @override
+  String get telegramRelayPaused =>
+      'Прежние настройки ретрансляции Telegram приостановлены.';
+
+  @override
+  String get telegramRelayReview =>
+      'Выберите чаты для передачи с этого аккаунта. Сохранение заменит прежний выбор, включая недоступные здесь чаты.';
 }

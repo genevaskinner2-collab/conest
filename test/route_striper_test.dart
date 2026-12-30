@@ -9,6 +9,60 @@ class _Path {
 }
 
 void main() {
+  for (final retire in [false, true]) {
+    test(
+      'a route reset in the final check blocks the first handoff (retire=$retire)',
+      () async {
+        final routes = RouteStriper<String>();
+        final sent = <String>[];
+        final result = await routes.sendBlock(
+          ['lan'],
+          bytes: 1024,
+          send: (route) async {
+            sent.add(route);
+            return true;
+          },
+          stillActive: () {
+            routes.resetRoutes(retirePending: retire);
+            return true;
+          },
+          hedgesAllowed: () => false,
+          isCancellation: (_) => false,
+        );
+        expect(sent, isEmpty);
+        expect(result, isFalse);
+        expect(routes.inFlightOn('lan'), 0);
+      },
+    );
+  }
+
+  test(
+    'a reset during fallback selection never starts the retired route',
+    () async {
+      final routes = RouteStriper<String>();
+      final sent = <String>[];
+      final result = await routes.sendBlock(
+        ['lan', 'iroh'],
+        bytes: 1024,
+        send: (route) async {
+          sent.add(route);
+          return route != 'lan';
+        },
+        stillActive: () {
+          if (sent.isNotEmpty && routes.inFlightOn('lan') == 0) {
+            routes.resetRoutes(retirePending: true);
+          }
+          return true;
+        },
+        hedgesAllowed: () => false,
+        isCancellation: (_) => false,
+      );
+      expect(sent, ['lan']);
+      expect(result, isFalse);
+      expect(routes.inFlightOn('iroh'), 0);
+    },
+  );
+
   test('a verified arrival retires only older route failure evidence', () {
     final at = DateTime.utc(2026);
     final routes = RouteStriper<String>(now: () => at);
@@ -119,6 +173,31 @@ void main() {
       }
     },
   );
+
+  test('idle eviction and reset retire only the old path timing', () {
+    var now = DateTime.utc(2026);
+    final routes = RouteStriper<String>(now: () => now);
+    final lan = routes.begin('lan', 1024);
+    final other = routes.begin('iroh', 1024);
+    now = now.add(const Duration(seconds: 5));
+    routes.succeeded(lan);
+    now = now.add(const Duration(seconds: 2));
+    routes.succeeded(other);
+    final draining = routes.begin('iroh', 1024);
+    routes.forgetIdle('lan');
+    routes.forgetIdle('iroh');
+    expect(routes.hedgeDelay('lan'), const Duration(seconds: 3));
+    expect(routes.hedgeDelay('iroh'), const Duration(seconds: 14));
+    routes.resetRoutes();
+    now = now.add(const Duration(seconds: 20));
+    routes.succeeded(draining);
+    expect(routes.hedgeDelay('iroh'), const Duration(seconds: 3));
+    final fresh = routes.begin('iroh', 1024);
+    now = now.add(const Duration(seconds: 3));
+    routes.succeeded(fresh);
+    expect(routes.hedgeDelay('iroh'), const Duration(seconds: 6));
+    routes.resetRoutes();
+  });
 
   test('blocks are shared about as the two paths\' speeds are', () {
     var now = DateTime.utc(2026);

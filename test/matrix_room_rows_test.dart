@@ -33,6 +33,7 @@ class _Client extends MatrixClientService {
 
   _History history = _History();
   final reads = <String>[];
+  bool failRead = false;
 
   @override
   MatrixTimeline timeline(String roomId) => history;
@@ -44,8 +45,10 @@ class _Client extends MatrixClientService {
   bool hasOlder(String roomId) => false;
 
   @override
-  Future<void> markRead(String roomId, String eventId) async =>
-      reads.add(eventId);
+  Future<void> markRead(String roomId, String eventId) async {
+    reads.add(eventId);
+    if (failRead) throw StateError('offline');
+  }
 
   void changed() => notifyListeners();
 }
@@ -92,7 +95,94 @@ Future<void> _show(WidgetTester tester, _Client client) async {
 ScrollPosition _scroll(WidgetTester tester) =>
     tester.widget<ListView>(find.byType(ListView)).controller!.position;
 
+Finder _readingRow(WidgetTester tester) {
+  final anchor = tester
+      .widgetList<CourierRoomBubble>(find.byType(CourierRoomBubble))
+      .firstWhere((bubble) {
+        final top = tester.getTopLeft(find.byWidget(bubble)).dy;
+        return top > 130 && top < 400;
+      });
+  return find.byWidgetPredicate(
+    (w) => w is CourierRoomBubble && w.time == anchor.time,
+  );
+}
+
 void main() {
+  testWidgets('Matrix room retries a failed receipt on unchanged sync', (
+    tester,
+  ) async {
+    final client = await _client();
+    client.history.appendAll([_event(1)]);
+    client.failRead = true;
+    await _show(tester, client);
+    expect(client.reads, ['e1']);
+    client.failRead = false;
+    client.changed();
+    await tester.pumpAndSettle();
+    client.changed();
+    await tester.pumpAndSettle();
+    expect(client.reads, ['e1', 'e1']);
+  });
+
+  testWidgets('Matrix room ignores unrelated sync and keeps live reactions', (
+    tester,
+  ) async {
+    final client = await _client();
+    client.history.appendAll([for (var i = 1; i <= 4096; i++) _event(i)]);
+    await _show(tester, client);
+    final bubbles = find.byType(CourierRoomBubble);
+    final before = tester.widgetList<CourierRoomBubble>(bubbles).toList();
+    expect(before, isNotEmpty);
+    for (var i = 0; i < 10; i++) {
+      client.changed();
+      await tester.pump();
+    }
+    expect(tester.widgetList<CourierRoomBubble>(bubbles), before);
+    client.history.appendAll([
+      {
+        'event_id': 'reaction',
+        'type': 'm.reaction',
+        'sender': '@chris:test',
+        'content': {
+          'm.relates_to': {'event_id': 'e4096', 'key': '👍'},
+        },
+      },
+    ]);
+    client.changed();
+    await tester.pumpAndSettle();
+    expect(find.text('👍 1'), findsOneWidget);
+    client.history.appendAll([
+      {'event_id': 'remove', 'type': 'm.room.redaction', 'redacts': 'reaction'},
+    ]);
+    client.changed();
+    await tester.pumpAndSettle();
+    expect(find.text('👍 1'), findsNothing);
+    expect(client.reads, ['e4096']);
+    expect(client.history.copies, 0);
+  });
+
+  testWidgets('Matrix room holds expanded joins across incoming messages', (
+    tester,
+  ) async {
+    final client = await _client();
+    client.showMembershipEvents = true;
+    client.history.appendAll([
+      _event(1, member: 'A'),
+      _event(2, member: 'B'),
+      _event(3, member: 'C'),
+    ]);
+    await _show(tester, client);
+    await tester.tap(find.text('A joined, B joined and 1 more'));
+    await tester.pumpAndSettle();
+    for (var i = 4; i <= 5; i++) {
+      client.history.appendAll([_event(i)]);
+      client.changed();
+      await tester.pumpAndSettle();
+      expect(find.text('A joined\nB joined\nC joined'), findsOneWidget);
+    }
+    expect(client.reads, ['e3', 'e4', 'e5']);
+  });
+
   for (final retire in ['redaction', 'gap', 'latest']) {
     testWidgets('Matrix search jumps directly into history until $retire', (
       tester,
@@ -173,14 +263,8 @@ void main() {
       expect(client.reads, ['e4096']);
       _scroll(tester).jumpTo(500);
       await tester.pumpAndSettle();
-      final bubbles = find.byType(CourierRoomBubble);
-      final anchor = tester.widgetList<CourierRoomBubble>(bubbles).firstWhere((
-        b,
-      ) {
-        final top = tester.getTopLeft(find.byWidget(b)).dy;
-        return top > 130 && top < 400;
-      });
-      final position = tester.getTopLeft(find.byWidget(anchor));
+      final sameEvent = _readingRow(tester);
+      final position = tester.getTopLeft(sameEvent);
       for (var i = 0; i < 3; i++) {
         client.changed();
         await tester.pump();
@@ -189,20 +273,62 @@ void main() {
       client.changed();
       await tester.pumpAndSettle();
       expect(_scroll(tester).pixels, 500);
-      final sameEvent = find.byWidgetPredicate(
-        (w) => w is CourierRoomBubble && w.time == anchor.time,
-      );
       expect(tester.getTopLeft(sameEvent), position);
       client.history.appendAll([_event(4097)]);
       client.changed();
       await tester.pumpAndSettle();
       expect(client.reads, ['e4096']);
+      expect(tester.getTopLeft(sameEvent), position);
       _scroll(tester).jumpTo(0);
       await tester.pumpAndSettle();
       expect(client.reads, ['e4096', 'e4097']);
       expect(client.history.copies, 0);
     },
   );
+
+  for (final count in [1, 200]) {
+    testWidgets(
+      'Matrix keeps the reading position for live batches of $count',
+      (tester) async {
+        final client = await _client();
+        client.history.appendAll([for (var i = 1; i <= 4096; i++) _event(i)]);
+        await _show(tester, client);
+        _scroll(tester).jumpTo(500);
+        await tester.pumpAndSettle();
+        final row = _readingRow(tester);
+        final top = tester.getTopLeft(row);
+        final latest = find.byKey(const ValueKey('matrix-live-latest'));
+        expect(latest, findsNothing);
+        for (var n = 0; n < 2; n++) {
+          if (n == 1) {
+            client.history.prependPage([
+              for (var i = 0; i > -50; i--) _event(i),
+            ]);
+          }
+          client.history.appendAll([
+            for (var i = 1; i <= count; i++)
+              _event(4096 + n * count + i, text: 'New\nMessage'),
+          ]);
+          client.changed();
+          await tester.pumpAndSettle();
+          expect(tester.getTopLeft(row), top);
+          expect(latest.hitTestable(), findsOneWidget);
+          expect(client.reads, ['e4096']);
+        }
+        if (count == 1) {
+          _scroll(tester).jumpTo(0);
+        } else {
+          await tester.tap(latest);
+        }
+        await tester.pumpAndSettle();
+        expect(latest, findsNothing);
+        expect(_scroll(tester).extentBefore, 0);
+        expect(find.text('New\nMessage ${4096 + 2 * count}'), findsOneWidget);
+        expect(client.reads, ['e4096', 'e${4096 + 2 * count}']);
+        expect(client.history.copies, 0);
+      },
+    );
+  }
 
   testWidgets(
     'Matrix room rows reset the scroll position for gaps and new clients',
@@ -215,13 +341,26 @@ void main() {
       await _show(tester, client);
       _scroll(tester).jumpTo(500);
       await tester.pumpAndSettle();
+      client.history.appendAll([_event(100, text: 'First')]);
+      client.changed();
+      await tester.pumpAndSettle();
+      final latest = find.byKey(const ValueKey('matrix-live-latest'));
+      final oldLatest = tester.widget<IconButton>(latest).onPressed!;
       client.history = page('After gap');
       client.changed();
       await tester.pumpAndSettle();
+      expect(latest, findsNothing);
       expect(_scroll(tester).pixels, 0);
       expect(find.text('After gap 99'), findsOneWidget);
       _scroll(tester).jumpTo(500);
       await tester.pumpAndSettle();
+      client.history.appendAll([_event(100, text: 'After gap')]);
+      client.changed();
+      await tester.pumpAndSettle();
+      oldLatest();
+      await tester.pumpAndSettle();
+      expect(_scroll(tester).pixels, 500);
+      expect(latest, findsOneWidget);
       final other = await _client()
         ..history = page('Other');
       await _show(tester, other);

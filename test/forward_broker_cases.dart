@@ -213,10 +213,12 @@ class _ForwardFixture {
   Future<void> request({
     bool iroh = false,
     bool onlyFirst = false,
+    String recipient = target,
     Map<String, dynamic>? hints,
     MessageRoute? route,
     String? claimedAccount,
     String messageId = 'held-forward',
+    void Function(Map<String, dynamic>)? editInner,
   }) async {
     final me = client.identity!;
     final peer = client.ownDevices.isEmpty
@@ -229,12 +231,14 @@ class _ForwardFixture {
       conversationId: 'c',
       senderAccountId: claimedAccount ?? me.accountId,
       senderDeviceId: me.deviceId,
-      recipientDeviceId: target,
+      recipientDeviceId: recipient,
       createdAt: now,
       nonceBase64: base64Encode(Uint8List(12)),
       ciphertextBase64: base64Encode(Uint8List(4)),
       macBase64: base64Encode(Uint8List(16)),
     );
+    final request = inner.toJson();
+    editInner?.call(request);
     final envelope = await crypto.encryptPayloadEnvelope(
       kind: 'forward_request',
       messageId: 'fwd-${++sequence}',
@@ -246,8 +250,8 @@ class _ForwardFixture {
       createdAt: now,
       plaintext: jsonEncode({
         'v': 1,
-        'to': target,
-        'envelope': inner.toJson(),
+        'to': recipient,
+        'envelope': request,
         'hints':
             hints ??
             {
@@ -312,6 +316,122 @@ class _ForwardFixture {
 void registerForwardBrokerCases() {
   registerM45LocalSessionCases();
   group('forward broker', () {
+    void fill(Map<String, dynamic> inner, int size) {
+      inner['conversationId'] = 'чат-📍';
+      inner['ciphertextBase64'] = '';
+      final remaining = size - utf8.encode(jsonEncode(inner)).length;
+      inner['ciphertextBase64'] = 'A' * remaining;
+      expect(utf8.encode(jsonEncode(inner)), hasLength(size));
+    }
+
+    test(
+      'M45 a sparse request cannot queue a larger normalized frame',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(vault: vault);
+        f.unblock();
+        const limit = 64 * 1024;
+        Future<void> sparse(int size) => f.request(
+          route: MessageRoute.conestRelay,
+          onlyFirst: true,
+          editInner: (inner) {
+            fill(inner, size);
+            inner.removeWhere((_, value) => value == null);
+            expect(utf8.encode(jsonEncode(inner)).length, lessThan(limit));
+          },
+        );
+        await sparse(limit + 1);
+        await f.holder.flushPendingChanges();
+        expect(f.holder.pendingForwardsForTesting, isEmpty);
+        expect(f.attempts, isEmpty);
+        expect(vault._snapshot.forwardUsage, isNull);
+        await sparse(limit);
+        await _waitForIroh(() => f.attempts.isNotEmpty);
+        await f.holder.flushPendingChanges();
+        expect(f.attempts, [_ForwardFixture.first]);
+        final sender = f.client.identity!.deviceId;
+        expect(vault._snapshot.forwardUsage!.usageOf(sender), (1, limit));
+      },
+    );
+
+    test('M45 ignored request fields cannot reduce the sender debit', () async {
+      final vault = _MemoryVaultStore();
+      final f = _ForwardFixture();
+      await f.start(vault: vault);
+      f.unblock();
+      const limit = 64 * 1024;
+      Future<void> extended(int size) => f.request(
+        route: MessageRoute.conestRelay,
+        onlyFirst: true,
+        editInner: (inner) {
+          inner['extra'] = '旧' * 24;
+          fill(inner, size);
+        },
+      );
+      await extended(limit + 1);
+      await f.holder.flushPendingChanges();
+      expect(f.holder.pendingForwardsForTesting, isEmpty);
+      expect(f.attempts, isEmpty);
+      expect(vault._snapshot.forwardUsage, isNull);
+      await extended(limit);
+      await _waitForIroh(() => f.attempts.isNotEmpty);
+      await f.holder.flushPendingChanges();
+      final stored = vault._snapshot.pendingForwards.single;
+      expect(stored.envelope.toJson(), isNot(contains('extra')));
+      final sender = f.client.identity!.deviceId;
+      expect(vault._snapshot.forwardUsage!.usageOf(sender), (1, limit));
+    });
+
+    test(
+      'M45 restored requests and replies honor the encoded byte limit',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(vault: vault);
+        f.unblock();
+        await f.request(onlyFirst: true);
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+        );
+        await f.holder.flushPendingChanges();
+        final request = f.holder.pendingForwardsForTesting.single;
+        final reply = f.savedReply('reply');
+        final usage = vault._snapshot.forwardUsage;
+        PendingForward sized(PendingForward original, int size) {
+          final row = original.toJson();
+          final inner = row['envelope'] as Map<String, dynamic>;
+          inner['messageId'] = '${inner['messageId']}-$size';
+          fill(inner, size);
+          return PendingForward.tryFromJson(row)!;
+        }
+
+        const limit = 64 * 1024;
+        final parked = [sized(request, limit + 1), sized(reply, limit + 1)];
+        final due = [sized(request, limit), sized(reply, limit)];
+        vault._snapshot = vault._snapshot.copyWith(
+          pendingForwards: [...parked, ...due],
+        );
+        await f.holder.initialize(requireUnlock: true);
+        await f.holder.pollNow();
+        f.now = f.now.add(const Duration(seconds: 30));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(
+          () => !due.any(f.holder.pendingForwardsForTesting.contains),
+        );
+        await f.holder.flushPendingChanges();
+        expect(f.attempts, [_ForwardFixture.first, _ForwardFixture.first]);
+        expect(f.holder.pendingForwardsForTesting, [
+          ...parked.map(same),
+          isA<PendingForward>().having((r) => r.attempts, 'attempts', 2),
+        ]);
+        expect(vault._snapshot.forwardUsage, same(usage));
+        f.now = f.now.add(const Duration(days: 8));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(() => f.holder.pendingForwardsForTesting.isEmpty);
+      },
+    );
+
     test(
       'link grants cannot import private holder choices or own peers',
       () async {
@@ -660,6 +780,191 @@ void registerForwardBrokerCases() {
         await Future<void>.delayed(Duration.zero);
         expect(f.attempts, [_ForwardFixture.first, _ForwardFixture.first]);
         expect(f.holder.pendingForwardsForTesting.single.attempts, 2);
+      },
+    );
+
+    test(
+      'M45 a new confirmation time cannot inherit queued forwarding work',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(vault: vault);
+        f.unblock();
+        await f.request(onlyFirst: true);
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+        );
+        await f.holder.flushPendingChanges();
+        final held = vault._snapshot;
+        final peer = held.contacts.single;
+        final usage = held.forwardUsage!.usageOf(peer.deviceId);
+        final proof = held.pendingForwards.single.ownerBinding;
+        final reply = PendingForward.tryFromJson({
+          ...f.savedReply('paired-reply').toJson(),
+          'ownerBinding': proof,
+        })!;
+        Future<void> reload(ContactRecord contact) async {
+          final updated = held.copyWith(
+            contacts: [contact],
+            pendingForwards: [...held.pendingForwards, reply],
+          );
+          vault._snapshot = VaultSnapshot.fromJson(
+            jsonDecode(jsonEncode(updated.toJson())),
+          );
+          await f.holder.initialize(requireUnlock: true);
+          await f.holder.pollNow();
+          await f.holder.retryUnacknowledgedMessagesNow();
+          await Future<void>.delayed(Duration.zero);
+        }
+
+        f.now = f.now.add(const Duration(minutes: 20));
+        for (final change in [-1, 1]) {
+          final replacement = ContactRecord.fromJson({
+            ...peer.toJson(),
+            'trustedAt': peer.trustedAt
+                .add(Duration(seconds: change))
+                .toIso8601String(),
+          });
+          expect(replacement.pairingRequestId, peer.pairingRequestId);
+          await reload(replacement);
+          expect(f.attempts, [_ForwardFixture.first]);
+          final rows = f.holder.pendingForwardsForTesting;
+          expect(rows, hasLength(2));
+          for (final row in rows) {
+            expect(row.ownerBinding, proof);
+            expect(row.attempts, 1);
+          }
+          await f.holder.flushPendingChanges();
+          expect(vault._snapshot.forwardUsage!.usageOf(peer.deviceId), usage);
+        }
+        await reload(peer.copyWith(alias: 'Display only'));
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 2,
+        );
+        expect(f.attempts, [_ForwardFixture.first, _ForwardFixture.first]);
+      },
+    );
+
+    test(
+      'M45 a reconfirmed destination cannot inherit a pending request',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(vault: vault);
+        f.unblock();
+        final remote = await _createController(
+          relayClient: f.relay,
+          displayName: 'Destination',
+          nowProvider: () => f.now,
+          transportRegistryFactory: f.network.registry,
+        );
+        addTearDown(remote.dispose);
+        await _pairControllers(f.holder, remote);
+        final destination = remote.identity!.deviceId;
+        f.network.blockedPairs.add((
+          f.holder.identity!.irohEndpointId!,
+          remote.identity!.irohEndpointId!,
+        ));
+        f.relay.shouldFailStore = (_, _, _, target, _) => target == destination;
+        await f.request(recipient: destination, onlyFirst: true);
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+        );
+        await f.holder.flushPendingChanges();
+        final prior = vault._snapshot;
+        final previous = prior.contacts.singleWhere(
+          (contact) => contact.deviceId == destination,
+        );
+        final fresh = ContactRecord.fromJson({
+          ...previous.toJson(),
+          'trustedAt': previous.trustedAt
+              .add(const Duration(seconds: 1))
+              .toIso8601String(),
+        });
+        vault._snapshot = prior.copyWith(
+          contacts: [
+            for (final contact in prior.contacts)
+              contact.deviceId == destination ? fresh : contact,
+          ],
+        );
+        await f.holder.initialize(requireUnlock: true);
+        await f.holder.pollNow();
+        f.now = f.now.add(const Duration(minutes: 20));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await Future<void>.delayed(Duration.zero);
+        expect(f.holder.pendingForwardsForTesting.single.attempts, 1);
+        await f.holder.flushPendingChanges();
+        vault._snapshot = vault._snapshot.copyWith(contacts: prior.contacts);
+        await f.holder.initialize(requireUnlock: true);
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 2,
+        );
+      },
+    );
+
+    test(
+      'M45 an original owner proof survives upgrade with its queue untouched',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(vault: vault);
+        f.unblock();
+        await f.request(onlyFirst: true);
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+        );
+        await f.holder.flushPendingChanges();
+        final held = vault._snapshot;
+        final me = held.identity!;
+        final peer = held.contacts.single;
+        final row = held.pendingForwards.single;
+        final legacy = hashes.sha256
+            .convert(
+              utf8.encode(
+                jsonEncode([
+                  'forward-owner-v1',
+                  me.accountId,
+                  me.accountKeyPublicBase64,
+                  me.deviceId,
+                  me.publicKeyBase64,
+                  me.signingPublicKeyBase64,
+                  null,
+                  [
+                    peer.deviceId,
+                    peer.accountId,
+                    peer.publicKeyBase64,
+                    peer.signingPublicKeyBase64,
+                    peer.pairingRequestId,
+                    peer.revivedAt?.microsecondsSinceEpoch,
+                    peer.ownDevice,
+                  ],
+                  [row.toDeviceId],
+                ]),
+              ),
+            )
+            .toString();
+        final prior = PendingForward.tryFromJson({
+          ...row.toJson(),
+          'ownerBinding': legacy,
+        })!;
+        vault._snapshot = held.copyWith(pendingForwards: [prior]);
+        await f.holder.initialize(requireUnlock: true);
+        await f.holder.pollNow();
+        expect(f.holder.pendingForwardsForTesting.single.ownerBinding, legacy);
+        f.now = f.now.add(const Duration(minutes: 20));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 2,
+        );
+        await f.holder.flushPendingChanges();
+        final saved = vault._snapshot;
+        expect(saved.pendingForwards.single.ownerBinding, legacy);
+        expect(
+          saved.forwardUsage!.usageOf(peer.deviceId),
+          held.forwardUsage!.usageOf(peer.deviceId),
+        );
+        expect(f.attempts, [_ForwardFixture.first, _ForwardFixture.first]);
       },
     );
 
@@ -1270,6 +1575,63 @@ void registerForwardBrokerCases() {
         expect(local.emailCarrierConfig?.lastUid, 92);
         expect(local.limiterForTesting(kind), same(budget));
         expect(budget.isResting, isTrue);
+      },
+    );
+
+    test(
+      'M45 the same mailbox updates its server quota without losing its wait',
+      () async {
+        const kind = TransportKind.deltaChat;
+        const address = 'local@normal.test';
+        final server = await FakeMailServer.start();
+        addTearDown(server.close);
+        server.passwords[address] = 'one';
+        final vault = _MemoryVaultStore();
+        final local = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Local',
+          vaultStore: vault,
+          mailConnector: server.connect,
+        );
+        addTearDown(local.dispose);
+        await local.enableOwnEmailCarrier(
+          mail: address,
+          password: 'one',
+          imapHost: 'normal.test',
+          smtpHost: 'normal.test',
+          chatmail: true,
+        );
+        await local.flushPendingChanges();
+        final channel = local.emailChannel!;
+        final limiter = local.limiterForTesting(kind)!;
+        expect(limiter.budget.window, const Duration(minutes: 1));
+        await limiter.acquire();
+        final charged = limiter.usedShare * limiter.budget.quota!;
+        expect(charged, greaterThan(0));
+        local.noteServerSlowDownForTesting(kind, const Duration(minutes: 2));
+        vault._snapshot = vault._snapshot.copyWith(
+          carrierAccounts: {
+            ...vault._snapshot.carrierAccounts,
+            kind.name: {
+              ...vault._snapshot.carrierAccounts[kind.name]!,
+              'chatmail': false,
+            },
+          },
+        );
+        await local.initialize();
+        expect(local.emailChannel, isNot(same(channel)));
+        expect(local.emailCarrierConfig?.chatmail, isFalse);
+        expect(local.limiterForTesting(kind), same(limiter));
+        expect(local.carrierTransport(kind)!.limiter, same(limiter));
+        expect(limiter.budget.window, const Duration(hours: 1));
+        expect(limiter.budget.quota, 150);
+        expect(limiter.budget.burst, 10);
+        expect(
+          local.emailChannel!.currentSendSpacing,
+          const Duration(milliseconds: 1200),
+        );
+        expect(limiter.usedShare, closeTo(charged / 150, 0.000001));
+        expect(limiter.restRemaining, greaterThan(const Duration(minutes: 1)));
       },
     );
 

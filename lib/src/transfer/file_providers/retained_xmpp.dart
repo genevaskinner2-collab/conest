@@ -80,10 +80,17 @@ final class _XmppCopyAccess implements ProviderAccess {
 
 /// An unaccepted GET reference. The transfer journal never holds the URL.
 final class _XmppCopyNotice {
-  _XmppCopyNotice(this.state, this.source, this.descriptor, this.current);
+  _XmppCopyNotice(
+    this.state,
+    this.source,
+    this.descriptor,
+    this.current,
+    this.packed,
+  );
   final _InboundAttachmentState state;
   final RetainedProviderSource source;
   final ProviderDescriptor descriptor;
+  final XmppBlockRead? packed;
   final bool Function() current;
   late final Timer expires;
 
@@ -101,6 +108,7 @@ extension RetainedXmppCopies on MessengerController {
   static final _reviews = Expando<RetainedXmppReview>();
   static final _notices = Expando<Map<String, _XmppCopyNotice>>();
   static final _attempted = Expando<bool>();
+  static final _activePack = Expando<XmppBlockRead>();
 
   /// Both directions use the already selected chat resource. The carrier
   /// instance owns the shared account budget. A separate chat login is
@@ -123,18 +131,18 @@ extension RetainedXmppCopies on MessengerController {
         owner.ownedBy(chat);
   }
 
+  int _xmppSealedLength(AttachmentDescriptor file) => file.chunkCount == 1
+      ? AttachmentPolicy.retainedPieceBytes(
+          file.sizeBytes,
+          file.chunkSize,
+          file.chunkCount,
+          0,
+        )
+      : XmppBlocks.wireBytes(file.sizeBytes, file.chunkSize, file.chunkCount);
+
   bool _xmppCopyFile(AttachmentDescriptor file, XmppSlotOwner owner) {
-    if (file.protocolVersion != 2 ||
-        file.chunkCount != 1 ||
-        file.chunkHashes.isNotEmpty) {
-      return false;
-    }
-    final length = AttachmentPolicy.retainedPieceBytes(
-      file.sizeBytes,
-      file.chunkSize,
-      file.chunkCount,
-      0,
-    );
+    if (file.protocolVersion != 2 || file.chunkHashes.isNotEmpty) return false;
+    final length = _xmppSealedLength(file);
     return length > 0 && length <= owner.limit;
   }
 
@@ -186,6 +194,10 @@ extension RetainedXmppCopies on MessengerController {
         !state.relayCopyAnnounced &&
         !_outboundDebugAttachmentTests.containsKey(file.id) &&
         _isActiveOutbound(state.peerDeviceId, file.id) &&
+        (file.chunkCount == 1 ||
+            (state.sourceKind == TransferSourceKind.privateSpool &&
+                !state.promoted &&
+                p.isAbsolute(state.sourcePath))) &&
         _xmppCopyFile(file, owner) &&
         peer != null &&
         !peer.ownDevice &&
@@ -206,7 +218,10 @@ extension RetainedXmppCopies on MessengerController {
       return false;
     }
     final notice = _notices[this]?[id];
-    if (notice != null) return notice.available;
+    if (notice != null) {
+      return notice.available &&
+          (notice.packed == null || _activePack[this] == null);
+    }
     final state = _outboundAttachments[id];
     if (state == null || _attempted[state] == true) return false;
     final owner = _xmppCopyOwner();
@@ -263,6 +278,44 @@ extension RetainedXmppCopies on MessengerController {
     return review;
   }
 
+  Future<({Uint8List bytes, String digest, List<List<Object>>? hashes})?>
+  _prepareXmppCopy(
+    _OutboundAttachmentState state,
+    bool Function() current,
+  ) async {
+    final file = state.descriptor;
+    if (file.chunkCount == 1) {
+      final prepared = await _prepareRetainedBlock(state);
+      if (prepared == null) return null;
+      return (
+        bytes: prepared.block.ciphertext,
+        digest: prepared.digest,
+        hashes: null,
+      );
+    }
+    // The local file must still match the whole-file hash in the offer.
+    // Never open a newly selected path or grant access to another file.
+    final source = await VerifiedCacheFile.open(
+      file: File(state.sourcePath),
+      size: file.sizeBytes,
+      block: file.chunkSize,
+      expectedHash: base64Decode(file.fileHashBase64),
+      worker: _attachmentBlockWorker,
+      allowed: current,
+    );
+    if (source == null) return null;
+    try {
+      return await XmppBlocks.prepare(
+        file: source,
+        worker: _attachmentBlockWorker,
+        key: base64Decode(file.encryptionKeyBase64),
+        header: state.blockHeader,
+      );
+    } finally {
+      await source.close();
+    }
+  }
+
   Future<bool> _submitXmppCopy(
     _OutboundAttachmentState state,
     XmppSlotOwner owner,
@@ -278,7 +331,7 @@ extension RetainedXmppCopies on MessengerController {
       owner.resource,
     );
     final window = ProviderCoordinator.plan(
-      sealedBytes: file.sizeBytes + 16,
+      sealedBytes: _xmppSealedLength(file),
       remainingMs: _lifetime.inMilliseconds,
     );
     if (claims == null || window == null) return false;
@@ -287,20 +340,15 @@ extension RetainedXmppCopies on MessengerController {
       review.cancel,
     );
     unawaited(review._stop.future.then((_) => deadline.cancel()));
-    final block = await _readOutboundAttachmentBlock(state, 0);
-    if (!current() ||
-        base64Encode(block.hash) != file.fileHashBase64 ||
-        block.ciphertext.length != file.sizeBytes + 16) {
-      return false;
-    }
-    final digest = await PieceAttempt.digest(block.ciphertext);
-    if (!current()) return false;
+    final prepared = await _prepareXmppCopy(state, current);
+    if (prepared == null || !current()) return false;
+    final (:bytes, :digest, :hashes) = prepared;
     final descriptor = ProviderDescriptor(
       providerId: 'xmpp',
       transferId: file.id,
-      objectId: _object,
+      objectId: hashes == null ? _object : XmppBlocks.object,
       recipientId: state.peerDeviceId,
-      length: block.ciphertext.length,
+      length: bytes.length,
       digest: digest,
       expiresAtMs: _now().add(_lifetime).millisecondsSinceEpoch,
     );
@@ -351,10 +399,10 @@ extension RetainedXmppCopies on MessengerController {
     final slot = await turn.withAccountTurn((check) {
       check();
       _attempted[state] = true;
-      return request.submit(block.ciphertext);
+      return request.submit(bytes);
     });
     if (slot == null || !permitted()) return false;
-    return _announceXmppCopy(state, descriptor, slot, permitted);
+    return _announceXmppCopy(state, descriptor, slot, permitted, hashes);
   }
 
   Future<bool> _announceXmppCopy(
@@ -362,6 +410,7 @@ extension RetainedXmppCopies on MessengerController {
     ProviderDescriptor descriptor,
     Uri slot,
     bool Function() permitted,
+    List<List<Object>>? hashes,
   ) async {
     final me = _requireIdentity();
     final peer = _contactByDeviceId(state.peerDeviceId);
@@ -378,7 +427,7 @@ extension RetainedXmppCopies on MessengerController {
       recipientDeviceId: peer.deviceId,
       contact: peer,
       plaintext: jsonEncode({
-        'retainedXmppV1': {
+        (hashes == null ? 'retainedXmppV1' : 'retainedXmppV2'): {
           'transfer': descriptor.transferId,
           'object': descriptor.objectId,
           'message': state.messageId,
@@ -387,6 +436,7 @@ extension RetainedXmppCopies on MessengerController {
           'digest': descriptor.digest,
           'expiresAtMs': descriptor.expiresAtMs,
           'url': slot.toString(),
+          'pieces': ?hashes,
         },
       }),
     );
@@ -406,9 +456,13 @@ extension RetainedXmppCopies on MessengerController {
 
   /// Only called from the authenticated attachment dispatcher. Neither a
   /// persisted message nor an untrusted public URL can create a notice.
-  void _stageRetainedXmpp(ContactRecord sender, Map<String, dynamic> data) {
-    if (data.length != 8 ||
-        data['object'] != _object ||
+  void _stageRetainedXmpp(
+    ContactRecord sender,
+    Map<String, dynamic> data, {
+    bool packed = false,
+  }) {
+    if (data.length != (packed ? 9 : 8) ||
+        data['object'] != (packed ? XmppBlocks.object : _object) ||
         data['transfer'] is! String ||
         data['message'] is! String ||
         data['recipient'] is! String ||
@@ -425,6 +479,10 @@ extension RetainedXmppCopies on MessengerController {
     final currentPeer = _contactByDeviceId(sender.deviceId);
     if (state == null ||
         owner == null ||
+        !state.awaitingAcceptance ||
+        state.accepted ||
+        state.retainedProvider != null ||
+        _acceptingIncomingAttachmentIds.contains(id) ||
         sender.ownDevice ||
         !_retainedContactAllowed(sender) ||
         currentPeer == null ||
@@ -435,8 +493,9 @@ extension RetainedXmppCopies on MessengerController {
         state.fromOwnDevice ||
         state.automaticAdmission ||
         state.debugTest != null ||
+        packed != (state.descriptor.chunkCount > 1) ||
         !_xmppCopyFile(state.descriptor, owner) ||
-        data['length'] != state.descriptor.sizeBytes + 16 ||
+        data['length'] != _xmppSealedLength(state.descriptor) ||
         url.length > 8192 ||
         url.contains(RegExp(r'[\x00-\x20\x7f]'))) {
       return;
@@ -456,7 +515,7 @@ extension RetainedXmppCopies on MessengerController {
       descriptor = ProviderDescriptor(
         providerId: 'xmpp',
         transferId: id,
-        objectId: _object,
+        objectId: packed ? XmppBlocks.object : _object,
         recipientId: data['recipient'] as String,
         length: data['length'] as int,
         digest: data['digest'] as String,
@@ -482,6 +541,12 @@ extension RetainedXmppCopies on MessengerController {
         message.attachment?.id != id) {
       return;
     }
+    // Drop duplicate notices and enforce the per-profile cap before
+    // decoding a hash list or allocating per-position sessions.
+    final notices = _notices[this] ??= {};
+    if (notices[id]?.available == true) return;
+    _reviewXmppCopies();
+    if (notices.length >= 16 || notices.containsKey(id)) return;
     bool current() {
       final peer = _contactByDeviceId(sender.deviceId);
       return identical(profile, _contactApprovalGeneration) &&
@@ -519,15 +584,23 @@ extension RetainedXmppCopies on MessengerController {
         });
       },
     );
-    final notice = _XmppCopyNotice(state, source, descriptor, current);
-    _reviewXmppCopies();
-    final notices = _notices[this] ??= {};
-    if (!notice.available ||
-        notices.length >= 16 ||
-        notices.containsKey(id) ||
-        _acceptingIncomingAttachmentIds.contains(id)) {
-      return;
-    }
+    final file = state.descriptor;
+    final blocks = packed
+        ? XmppBlockRead.bind(
+            descriptor: descriptor,
+            source: source,
+            access: _XmppCopyAccess(descriptor, current),
+            fileHash: file.fileHashBase64,
+            size: file.sizeBytes,
+            block: file.chunkSize,
+            count: file.chunkCount,
+            hashes: data['pieces'],
+            nowMs: () => _now().millisecondsSinceEpoch,
+          )
+        : null;
+    if (packed && blocks == null) return;
+    final notice = _XmppCopyNotice(state, source, descriptor, current, blocks);
+    if (!notice.available) return;
     notices[id] = notice;
     notice.expires = Timer(Duration(milliseconds: remaining), () {
       if (identical(notices[id], notice)) {
@@ -549,14 +622,45 @@ extension RetainedXmppCopies on MessengerController {
     if (!current() || _acceptingIncomingAttachmentIds.contains(id)) {
       return false;
     }
-    final revoke = offerRetainedProvider(
-      senderDeviceId: state.peerDeviceId,
-      messageId: state.messageId,
-      descriptor: notice.descriptor,
-      source: notice.source,
-      access: _XmppCopyAccess(notice.descriptor, notice.current),
-    );
+    final blocks = notice.packed;
+    if (blocks != null && _activePack[this] != null) return false;
+    Timer? expiry;
+    final revoke = blocks == null
+        ? offerRetainedProvider(
+            senderDeviceId: state.peerDeviceId,
+            messageId: state.messageId,
+            descriptor: notice.descriptor,
+            source: notice.source,
+            access: _XmppCopyAccess(notice.descriptor, notice.current),
+          )
+        : _offerRetainedPieces(
+            senderDeviceId: state.peerDeviceId,
+            messageId: state.messageId,
+            pieces: blocks.pieces,
+            access: blocks,
+            authenticatesPiece: blocks.authenticatesPosition,
+            release: () {
+              expiry?.cancel();
+              if (identical(_activePack[this], blocks)) {
+                _activePack[this] = null;
+                if (!_disposed) _scheduleTransferVisualUpdate();
+              }
+              blocks.cancel();
+            },
+          );
     if (revoke == null) return false;
+    if (blocks != null) {
+      // One in-memory packed object per controller, regardless of how
+      // many notices have arrived. Pausing closes it through offer.cancel.
+      _activePack[this] = blocks;
+      expiry = Timer(
+        Duration(
+          milliseconds:
+              notice.descriptor.expiresAtMs - _now().millisecondsSinceEpoch,
+        ),
+        revoke,
+      );
+    }
     review._withdraw = revoke;
     _notices[this]?.remove(id);
     notice.expires.cancel();

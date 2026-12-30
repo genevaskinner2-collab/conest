@@ -16,22 +16,26 @@ class _Writer {
   bool fail = false;
   Future<void> Function()? beforeWrite;
 
-  Future<void> save({bool debounce = false, bool staged = false}) =>
-      queue.request(
-        debounce: debounce,
-        staged: staged,
-        notify: false,
-        write: () async {
-          writes++;
-          final captured = value;
-          await beforeWrite?.call();
-          if (fail) throw StateError('Storage unavailable.');
-          saved = captured;
-        },
-        committed: () => committed++,
-        changed: () => notifications++,
-        delayedFailure: (_) => failures++,
-      );
+  Future<void> save({
+    bool debounce = false,
+    bool staged = false,
+    bool retryOnFlush = false,
+  }) => queue.request(
+    debounce: debounce,
+    staged: staged,
+    notify: false,
+    retryOnFlush: retryOnFlush,
+    write: () async {
+      writes++;
+      final captured = value;
+      await beforeWrite?.call();
+      if (fail) throw StateError('Storage unavailable.');
+      saved = captured;
+    },
+    committed: () => committed++,
+    changed: () => notifications++,
+    delayedFailure: (_) => failures++,
+  );
 }
 
 void main() {
@@ -88,6 +92,71 @@ void main() {
       await writer.save();
       expect(writer.saved, 'retry');
       expect(writer.queue.needsWrite(), isFalse);
+    },
+  );
+
+  test(
+    'an explicit retained change retries the latest snapshot on flush',
+    () async {
+      final writer = _Writer(const Duration(days: 1));
+      addTearDown(writer.queue.retire);
+      writer.fail = true;
+      await expectLater(writer.save(), throwsStateError);
+      expect(writer.queue.needsWrite(), isFalse);
+      await expectLater(
+        writer.save(staged: true, retryOnFlush: true),
+        throwsStateError,
+      );
+      expect(writer.queue.needsWrite(), isFalse);
+      writer.value = 'membership and outgoing tickets';
+      await expectLater(writer.save(retryOnFlush: true), throwsStateError);
+      expect(writer.queue.pending, isFalse);
+      expect(writer.queue.needsWrite(), isTrue);
+      expect(writer.failures, 0);
+      await expectLater(writer.save(), throwsStateError);
+      expect(writer.queue.needsWrite(), isTrue);
+      writer.fail = false;
+      // Committing a staged transaction cannot cover the retained state.
+      await writer.save(staged: true);
+      expect(writer.queue.needsWrite(), isTrue);
+      writer.value = 'latest membership and remaining tickets';
+      await writer.save();
+      expect(writer.saved, writer.value);
+      expect(writer.queue.needsWrite(), isFalse);
+    },
+  );
+
+  test(
+    'late retained failures cannot revive retired or covered writes',
+    () async {
+      for (final retire in [false, true]) {
+        final writer = _Writer(Duration.zero);
+        addTearDown(writer.queue.retire);
+        final entered = Completer<void>();
+        final release = Completer<void>();
+        writer.beforeWrite = () async {
+          writer.beforeWrite = null;
+          entered.complete();
+          await release.future;
+          throw StateError('Original reservation failed.');
+        };
+        final failed = expectLater(
+          writer.save(retryOnFlush: true),
+          throwsStateError,
+        );
+        await entered.future;
+        if (retire) {
+          writer.queue.retire();
+        } else {
+          writer.value = 'superseding snapshot';
+          await writer.save();
+        }
+        release.complete();
+        await failed;
+        expect(writer.queue.needsWrite(), isFalse);
+        expect(writer.committed, retire ? 0 : 1);
+        expect(writer.saved, retire ? '' : writer.value);
+      }
     },
   );
 

@@ -15,6 +15,8 @@ typedef _Scope = int Function(int, int);
 typedef _DeliveryNative =
     Int64 Function(Pointer<Uint8>, UintPtr, Int64, Int32, Int32);
 typedef _Delivery = int Function(Pointer<Uint8>, int, int, int, int);
+typedef _ReadRowsNative = Int32 Function(Pointer<Uint16>, UintPtr, Uint8);
+typedef _ReadRows = int Function(Pointer<Uint16>, int, int);
 
 typedef _Bindings = ({
   _Transition transition,
@@ -22,6 +24,7 @@ typedef _Bindings = ({
   _Delivery delivery,
   _Scope? scope,
   _Trace? trace,
+  _ReadRows? readRows,
 });
 
 const _batch = 512;
@@ -69,7 +72,30 @@ _Bindings? _load() {
             trace(4, 3, 10, 10) != -1)) {
       throw StateError('Route evidence ABI mismatch.');
     }
+    const readName = 'conest_conversation_read_rows_v1';
+    final readRows = library.providesSymbol(readName)
+        ? library.lookupFunction<_ReadRowsNative, _ReadRows>(
+            readName,
+            isLeaf: true,
+          )
+        : null;
+    if (readRows != null) {
+      final page = malloc<Uint16>(6);
+      try {
+        page.asTypedList(6).setAll(0, [11, 0, 40, 56, 75, 107]);
+        if (readRows(page, 6, 1) != 3 ||
+            page[0] != 0 ||
+            page[1] != 2 ||
+            page[2] != 5 ||
+            readRows(nullptr, 1, 0) != -1) {
+          throw StateError('Read receipt page ABI mismatch.');
+        }
+      } finally {
+        malloc.free(page);
+      }
+    }
     final calls = (
+      readRows: readRows,
       trace: trace,
       scope: scope,
       transition: library.lookupFunction<_TransitionNative, _Transition>(
@@ -153,6 +179,78 @@ ReceiptScope receiptScope(
 
 /// Stable wire order, independent of the UI enum's declaration order.
 enum ReceiptState { pending, local, relayed, delivered, read, canceled, failed }
+
+typedef ReceiptReadFact = ({
+  ReceiptState state,
+  bool target,
+  bool later,
+  bool file,
+});
+bool get nativeReadRowsAvailable => _bindings?.readRows != null;
+
+/// A null fact denotes an inbound row or absent group recipient.
+/// Return source ordinals, preserving duplicates and storage order.
+List<int> selectReceiptReads<T>(
+  List<T> rows, {
+  required bool group,
+  required ReceiptReadFact? Function(T) facts,
+}) {
+  final slots = <int>[];
+  if (rows.isEmpty) return slots;
+  final call = _bindings?.readRows;
+  if (call == null) {
+    // Older images expose only the per-row transition.
+    for (var i = 0; i < rows.length; i++) {
+      final fact = facts(rows[i]);
+      if (fact == null || (fact.later && (!group || !fact.target))) continue;
+      final next = conversationTransition(
+        fact.state,
+        ReceiptState.read,
+        through: !group,
+        group: group,
+        other: !fact.target,
+        file: fact.file,
+      );
+      if (next != null) slots.add(i);
+    }
+    return slots;
+  }
+  final length = rows.length;
+  final capacity = length.clamp(1, _batch);
+  final buffer = malloc<Uint16>(capacity);
+  try {
+    final words = buffer.asTypedList(capacity);
+    for (var start = 0; start < length; start += capacity) {
+      final size = (length - start).clamp(1, capacity);
+      for (var i = 0; i < size; i++) {
+        final fact = facts(rows[start + i]);
+        words[i] = fact == null
+            ? 0
+            : fact.state.index |
+                  8 |
+                  (fact.file ? 16 : 0) |
+                  (fact.target ? 32 : 0) |
+                  (fact.later ? 64 : 0);
+      }
+      final count = call(buffer, size, group ? 1 : 0);
+      if (count < 0 || count > size) {
+        throw StateError('Invalid read receipt page size.');
+      }
+      var previous = -1;
+      for (var i = 0; i < count; i++) {
+        final slot = words[i];
+        if (slot <= previous || slot >= size) {
+          throw StateError('Invalid read receipt ordinal.');
+        }
+        previous = slot;
+        slots.add(start + slot);
+      }
+    }
+    return slots;
+  } finally {
+    malloc.free(buffer);
+  }
+}
 
 /// Null retains the old row, including its transport details.
 ReceiptState? conversationTransition(

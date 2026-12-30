@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' show Random;
 
+import 'package:conest/src/limits/network_budgets.dart';
 import 'package:conest/src/limits/network_limiter.dart';
 import 'package:conest/src/own_mesh/mesh_owner.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +13,208 @@ class _Pushback implements ServerSlowDown {
 }
 
 void main() {
+  group('M45 mailbox changes', () {
+    final ordinary = NetworkBudgets.email();
+    final chatmail = NetworkBudgets.email(chatmail: true);
+    final start = DateTime.utc(2026, 12, 30);
+    late DateTime now;
+    late LimiterBook book;
+    NetworkLimiter bind(LimiterBudget policy) =>
+        book.forAccount('local', policy, retainFor: ordinary);
+
+    setUp(() {
+      now = start;
+      book = LimiterBook(now: () => now);
+      addTearDown(book.close);
+    });
+
+    test('an expired minute still counts in the hourly window', () async {
+      final turns = bind(chatmail);
+      for (var sent = 0; sent < 175; sent++) {
+        await turns.acquire(maxWait: Duration.zero);
+        now = now.add(const Duration(seconds: 2));
+      }
+      now = start.add(const Duration(seconds: 500));
+      expect(turns.usedShare, 0);
+      expect(turns.hasQuotaDebt, isTrue);
+      expect(bind(ordinary), same(turns));
+      expect(turns.usedShare, 1);
+      // The newest 150 sends began at t=50, so the first frees at 3650.
+      expect(turns.projectedWait, const Duration(seconds: 3150));
+      expect(turns.projectedWaitFor(2), const Duration(seconds: 3152));
+      expect(bind(chatmail).usedShare, 0);
+      now = start.add(const Duration(seconds: 3650));
+      expect(bind(ordinary).usedShare, 149 / 150);
+      await turns.acquire(maxWait: Duration.zero);
+      expect(turns.usedShare, 1);
+      now = now.add(const Duration(hours: 1));
+      expect(turns.hasQuotaDebt, isFalse);
+    });
+
+    test('repeated switches cannot refill a burst early', () async {
+      final turns = bind(chatmail);
+      for (var sent = 0; sent < 10; sent++) {
+        await turns.acquire(maxWait: Duration.zero);
+      }
+      expect(bind(ordinary).projectedWait, ordinary.gap);
+      expect(bind(chatmail).projectedWait, chatmail.gap);
+      now = now.add(const Duration(milliseconds: 600));
+      expect(bind(ordinary).projectedWait, const Duration(milliseconds: 600));
+      expect(bind(chatmail).usedShare, 10 / 50);
+      expect(bind(ordinary).usedShare, 10 / 150);
+    });
+
+    test('a partial older charge keeps its original expiry', () async {
+      final turns = bind(ordinary);
+      await turns.acquire(cost: 45, maxWait: Duration.zero);
+      now = now.add(const Duration(seconds: 1));
+      await turns.acquire(cost: 15, maxWait: Duration.zero);
+      expect(bind(chatmail).usedShare, 1);
+      expect(turns.projectedWait, const Duration(seconds: 59));
+      now = start.add(const Duration(minutes: 1));
+      expect(turns.usedShare, 15 / 50);
+      expect(bind(ordinary).usedShare, 60 / 150);
+      expect(bind(chatmail).usedShare, 15 / 50);
+    });
+
+    test('a conflicting history bound cannot replace a live limiter', () async {
+      final turns = bind(chatmail);
+      await turns.acquire(maxWait: Duration.zero);
+      expect(
+        () => book.forAccount('local', chatmail, retainFor: chatmail),
+        throwsStateError,
+      );
+      expect(() => bind(ordinary.copyWith(quota: 151)), throwsArgumentError);
+      expect(book.peek('local'), same(turns));
+      expect(turns.budget, same(chatmail));
+      expect(bind(ordinary).usedShare, 1 / 150);
+    });
+
+    test('the tighter pace releases a queued turn past its deadline', () async {
+      final turns = bind(chatmail);
+      for (var sent = 0; sent < 20; sent++) {
+        await turns.acquire(maxWait: Duration.zero);
+      }
+      final queued = turns.acquire(maxWait: const Duration(milliseconds: 600));
+      expect(turns.queueLength, 1);
+      final refused = expectLater(
+        queued,
+        throwsA(
+          isA<LimiterRefused>()
+              .having((e) => e.reason, 'reason', LimiterRefusal.wouldWait)
+              .having((e) => e.retryIn, 'retryIn', ordinary.gap),
+        ),
+      );
+      expect(bind(ordinary).queueLength, 0);
+      await refused;
+      expect(turns.usedShare, 20 / 150);
+    });
+
+    test('a late wait belongs only to its issuing mailbox', () async {
+      final turns = bind(ordinary);
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final sent = turns.run<void>(() async {
+        entered.complete();
+        await release.future;
+        throw _Pushback();
+      });
+      await entered.future;
+      expect(bind(chatmail).hasOutstandingTurns, isTrue);
+      final other = book.forAccount('other', chatmail, retainFor: ordinary);
+      final failed = expectLater(sent, throwsA(isA<_Pushback>()));
+      release.complete();
+      await failed;
+      expect(other.isResting, isFalse);
+      expect(bind(ordinary).restRemaining, const Duration(seconds: 10));
+      expect(bind(chatmail).restRemaining, const Duration(seconds: 10));
+      expect(turns.projectedWait, const Duration(milliseconds: 10500));
+      expect(turns.usedShare, 1 / 50);
+    });
+
+    test('a slower policy cannot erase an unnamed server penalty', () {
+      final turns = bind(chatmail)..pushedBack();
+      expect(turns.currentGap, const Duration(seconds: 1));
+      expect(bind(ordinary).currentGap, ordinary.gap);
+      expect(turns.isThrottled, isTrue);
+      expect(bind(chatmail).currentGap, const Duration(seconds: 1));
+      turns.succeeded();
+      expect(turns.currentGap, const Duration(milliseconds: 750));
+    });
+
+    test('a backward clock correction does not duplicate or refund', () async {
+      final turns = bind(chatmail);
+      await turns.acquire(maxWait: Duration.zero);
+      now = now.subtract(const Duration(minutes: 5));
+      expect(bind(ordinary).usedShare, 1 / 150);
+      await turns.acquire(maxWait: Duration.zero);
+      expect(bind(chatmail).usedShare, 2 / 50);
+      now = now.add(const Duration(minutes: 1));
+      expect(turns.usedShare, 0);
+      expect(bind(ordinary).usedShare, 2 / 150);
+      now = now.add(const Duration(minutes: 59));
+      expect(turns.hasQuotaDebt, isFalse);
+    });
+  });
+
+  test('M45 mailbox quota changes retain turns across both windows', () {
+    final mode = Platform.environment['CONEST_MESH_QUOTA_CHANGE_NATIVE'];
+    if (mode != null) expect(MeshOwner.isQuotaChangeNative, mode == '1');
+    final random = Random(7745);
+    for (var trial = 0; trial < 1200; trial++) {
+      final window = trial.isEven ? 60 : 3600;
+      final quota = trial.isEven ? 50 : 150;
+      final burst = trial.isEven ? 20 : 10;
+      final gap = random.nextInt(90) + 1;
+      final available = random.nextInt(81) / 4;
+      final rows = <(int, int)>[];
+      var age = 0;
+      final count = random.nextInt(151);
+      for (var i = 0; i < count; i++) {
+        age += random.nextInt(64);
+        rows.add((age, random.nextInt(3) + 1));
+      }
+      final ordered = rows.reversed.toList();
+      var credit = burst.toDouble();
+      var spent = 0;
+      for (final (at, cost) in ordered) {
+        credit = (credit + (age - at) / gap).clamp(-150, burst).toDouble() - 1;
+        if (at < window) spent += cost;
+        age = at;
+      }
+      credit = (credit + age / gap).clamp(0, burst).toDouble();
+      final result = MeshOwner.quotaChange(
+        rows: ordered,
+        gap: gap,
+        burst: burst,
+        quota: quota,
+        window: window,
+        tokens: available,
+      );
+      expect(result.spent, spent.clamp(0, quota));
+      expect(result.tokens, closeTo(credit.clamp(0, available), 1e-10));
+      expect(result.tokens, lessThanOrEqualTo(available));
+    }
+    for (final malformed in <List<(int, int)>>[
+      [(1, 1), (2, 1)],
+      [(-1, 1)],
+      [(1, 0)],
+      List.filled(MeshOwner.maxProjection + 1, (0, 1)),
+    ]) {
+      expect(
+        () => MeshOwner.quotaChange(
+          rows: malformed,
+          gap: 20,
+          burst: 3,
+          quota: 4,
+          window: 100,
+          tokens: 2,
+        ),
+        throwsStateError,
+      );
+    }
+  });
+
   test('M45 turn delay uses bounded relative times and preserves a rest', () {
     final mode = Platform.environment['CONEST_MESH_TURN_NATIVE'];
     if (mode != null) expect(MeshOwner.isTurnNative, mode == '1');

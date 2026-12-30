@@ -63,35 +63,25 @@ final class _TelegramNotifications {
     if (id == null || id == 0 || chat == null) return;
     final prior = _shown[id];
     final removed = update['removed_notification_ids'];
-    // A truncated removal group cannot preserve a previously actionable
-    // notice. Keep its ordering watermark for any additions in this batch.
-    if (prior != null &&
-        prior.group == group &&
-        removed is List &&
-        removed.length > TelegramNotices.capacity) {
-      _remove(prior);
-    }
     final total = tdDecimalInt(update['total_count']);
     final added = update['added_notifications'];
     final sameGroup = prior != null && prior.group == group;
-    final numbers = <int>[
-      if (added is List)
-        for (final item in added.take(TelegramNotices.capacity))
-          item is Map && item['@type'] == 'notification'
-              ? tdDecimalInt(item['id']) ?? 0
-              : 0,
-    ];
-    final plan = _replay
-        .observe(group, sameGroup ? prior.notification : 0, numbers, [
-          if (removed is List)
-            for (final item in removed.take(TelegramNotices.capacity))
-              tdDecimalInt(item) ?? 0,
-        ]);
+    int number(Object? item) => item is Map && item['@type'] == 'notification'
+        ? tdDecimalInt(item['id']) ?? 0
+        : 0;
+    final plan = _replay.observe(
+      group,
+      sameGroup ? prior.notification : 0,
+      added is List ? added.map(number) : const [],
+      removed is List
+          ? removed.map((item) => tdDecimalInt(item) ?? 0)
+          : const [],
+    );
     if (sameGroup && (total == 0 || plan.retire)) _remove(prior);
     final index = plan.index;
     if (index == null || total == null || total <= 0 || added is! List) return;
     final selected = added[index] as Map;
-    final latest = numbers[index];
+    final latest = number(selected);
     if (!service.notificationsEnabled ||
         !(service.notificationsAllowed?.call() ?? true) ||
         _pending >= _capacity) {

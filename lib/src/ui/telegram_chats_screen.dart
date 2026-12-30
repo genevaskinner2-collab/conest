@@ -3301,6 +3301,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
                     child: Text(l10n.telegramExport),
                   ),
                 if (_service.bridgeAvailable &&
+                    !_service.relayReviewPending &&
                     chat.kind != TgChatKind.saved &&
                     (chat.supportsExport || on))
                   CheckedPopupMenuItem(
@@ -3308,6 +3309,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
                     value: () {
                       if (!current() ||
                           !_service.bridgeAvailable ||
+                          _service.relayReviewPending ||
                           (!chat.supportsExport && !on) ||
                           !identical(bridge, _service.bridge) ||
                           !identical(revision, bridge.chatRevision) ||

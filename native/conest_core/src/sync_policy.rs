@@ -199,6 +199,159 @@ impl Pace {
     }
 }
 
+/// Sibling receipts describe a copy of an outbound row. The original
+/// device alone announces a completed file. A receiving sibling may
+/// consume that proof only for the same file, sender and destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkedReceipt {
+    Announce,
+    Delivered,
+    Read,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i64)]
+pub enum ReceiptUpdate {
+    Ignore,
+    Announce,
+    Deliver,
+    Read,
+    DeliverAndRead,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LinkedRow {
+    pub outbound: bool,
+    pub deleted: bool,
+    pub exact: bool,
+    pub completion: bool,
+    pub local_origin: bool,
+    pub sibling_origin: bool,
+    pub recipient: bool,
+    pub shared: bool,
+    pub transferring: bool,
+}
+
+impl LinkedRow {
+    pub fn receipt(self, action: LinkedReceipt, state: u8) -> ReceiptUpdate {
+        use ReceiptUpdate::*;
+        // Persisted delivery order: pending/local/relayed, delivered/read,
+        // canceled/failed. A generic read may also mark preceding text.
+        if !self.outbound || self.deleted || !self.exact || state > 6 {
+            return Ignore;
+        }
+        if self.completion && (!self.recipient || self.transferring) {
+            return Ignore;
+        }
+        if action == LinkedReceipt::Announce {
+            return if self.completion && self.local_origin && matches!(state, 3 | 4) {
+                Announce
+            } else {
+                Ignore
+            };
+        }
+        if self.completion
+            && (!self.sibling_origin || self.local_origin || !self.shared || state >= 5)
+        {
+            return Ignore;
+        }
+        match (action, state) {
+            (LinkedReceipt::Delivered, 0..=2) => Deliver,
+            (LinkedReceipt::Read, 0..=2) if self.completion => DeliverAndRead,
+            (LinkedReceipt::Read, _) => Read,
+            _ => Ignore,
+        }
+    }
+}
+
+#[test]
+fn only_the_origin_announces_completed_files_and_only_a_copy_can_consume_them() {
+    use LinkedReceipt as Event;
+    use ReceiptUpdate::*;
+    let origin = LinkedRow {
+        outbound: true,
+        deleted: false,
+        exact: true,
+        completion: true,
+        local_origin: true,
+        sibling_origin: false,
+        recipient: true,
+        shared: true,
+        transferring: false,
+    };
+    let copy = LinkedRow {
+        local_origin: false,
+        sibling_origin: true,
+        ..origin
+    };
+    for state in 0..=6 {
+        assert_eq!(
+            origin.receipt(Event::Announce, state),
+            if matches!(state, 3 | 4) {
+                Announce
+            } else {
+                Ignore
+            }
+        );
+        assert_eq!(copy.receipt(Event::Announce, state), Ignore);
+        assert_eq!(origin.receipt(Event::Read, state), Ignore);
+        assert_eq!(
+            copy.receipt(Event::Delivered, state),
+            if state <= 2 { Deliver } else { Ignore }
+        );
+        assert_eq!(
+            copy.receipt(Event::Read, state),
+            match state {
+                0..=2 => DeliverAndRead,
+                3 | 4 => Read,
+                _ => Ignore,
+            }
+        );
+        let text = LinkedRow {
+            completion: false,
+            ..copy
+        };
+        assert_eq!(text.receipt(Event::Read, state), Read);
+        for rejected in [
+            LinkedRow {
+                outbound: false,
+                ..copy
+            },
+            LinkedRow {
+                deleted: true,
+                ..copy
+            },
+            LinkedRow {
+                exact: false,
+                ..copy
+            },
+            LinkedRow {
+                local_origin: true,
+                ..copy
+            },
+            LinkedRow {
+                sibling_origin: false,
+                ..copy
+            },
+            LinkedRow {
+                recipient: false,
+                ..copy
+            },
+            LinkedRow {
+                shared: false,
+                ..copy
+            },
+            LinkedRow {
+                transferring: true,
+                ..copy
+            },
+        ] {
+            assert_eq!(rejected.receipt(Event::Read, state), Ignore);
+            assert_eq!(rejected.receipt(Event::Delivered, state), Ignore);
+        }
+    }
+}
+
 /// These operations have different replacement scopes even when their
 /// transport class is the same. A batch or opaque legacy delivery cannot
 /// be replaced by an event that happens to match its first member.

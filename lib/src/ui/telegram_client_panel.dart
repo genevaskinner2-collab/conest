@@ -13,6 +13,7 @@ import '../telegram/telegram_service.dart';
 import 'route_visibility.dart';
 import 'telegram_devices.dart';
 import 'telegram_profile.dart';
+import 'telegram_relay_review.dart';
 
 typedef _LoginScope = ({
   TelegramService service,
@@ -772,7 +773,16 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
                         () => service.setNotificationsEnabled(login, on),
                       ),
               ),
-            if (login != null && service.bridgeAvailable)
+            if (login != null &&
+                service.bridgeAvailable &&
+                service.relayReviewPending)
+              TelegramRelayReviewPanel(
+                key: ObjectKey(login),
+                service: service,
+                enabled: !_busy,
+                current: () => _visible(view),
+              )
+            else if (login != null && service.bridgeAvailable)
               SwitchListTile.adaptive(
                 key: const ValueKey('telegram-relay-saved'),
                 contentPadding: EdgeInsets.zero,
@@ -784,6 +794,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
                     : (value) {
                         if (!_visible(view) ||
                             _busy ||
+                            service.relayReviewPending ||
                             !service.bridgeAvailable) {
                           return;
                         }

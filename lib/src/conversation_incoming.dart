@@ -120,6 +120,7 @@ extension _ConversationIncoming on MessengerController {
         final evidence = observe(id);
         if (!current()) return;
         if (_applyReceipt(
+          current: current,
           group: room,
           contact: contact,
           envelope: envelope,
@@ -326,6 +327,7 @@ extension _ConversationIncoming on MessengerController {
   }
 
   bool _applyReceipt({
+    required bool Function() current,
     required GroupRecord? group,
     required ContactRecord contact,
     required RelayEnvelope envelope,
@@ -341,7 +343,7 @@ extension _ConversationIncoming on MessengerController {
     final message = group == null
         ? _messageById(chatId, target)
         : _groupMessageById(group.groupId, target);
-    final current = group == null
+    final previous = group == null
         ? message?.state
         : message?.recipientStates[deviceId];
     final action = admitReceipt(
@@ -354,7 +356,7 @@ extension _ConversationIncoming on MessengerController {
       file: group == null
           ? message?.attachment != null
           : message?.groupFile != null,
-      state: current == null ? null : _receiptState(current),
+      state: previous == null ? null : _receiptState(previous),
     );
     if (action == ReceiptAction.reject) return false;
     if (action == ReceiptAction.priorOnly) {
@@ -380,10 +382,11 @@ extension _ConversationIncoming on MessengerController {
     }
     _confirmReceiptRoutes(contact, target, arrivedBy);
     // A call signal confirms its routes without writing a message trace.
-    if (action == ReceiptAction.control) return false;
+    if (action == ReceiptAction.control || !current()) return false;
     final signed = envelope.createdAt.toUtc();
     final now = _now().toUtc();
-    _recordReceipt(
+    if (!current()) return false;
+    final trace = _receiptTrace(
       deviceId,
       chatId,
       target,
@@ -394,6 +397,10 @@ extension _ConversationIncoming on MessengerController {
       arrivedBy: arrivedBy,
       group: group,
     );
+    if (!read && trace != null) {
+      _writeTrace(chatId, group, trace.original, trace.updated);
+      if (!current()) return false;
+    }
     final receiptAt = read ? signed : arrivedAt ?? signed;
     if (group != null) {
       if (!group.hasActiveMember(deviceId)) return false;
@@ -403,6 +410,7 @@ extension _ConversationIncoming on MessengerController {
         deviceId,
         read ? DeliveryState.read : DeliveryState.delivered,
         receiptAt: receiptAt,
+        readTrace: read ? trace : null,
       );
     } else {
       final before = message!.state;
@@ -412,6 +420,7 @@ extension _ConversationIncoming on MessengerController {
           target,
           reader: deviceId,
           signed: signed,
+          readTrace: trace,
         );
       } else if (_readThrough.covers(
         chatId,
@@ -426,6 +435,7 @@ extension _ConversationIncoming on MessengerController {
         _updateMessageState(chatId, target, DeliveryState.delivered);
         _clearOutboundAttempt(chatId, target);
       }
+      if (!current()) return false;
       final after = _messageById(chatId, target)?.state;
       if (after != null && after != before) {
         if (message.attachment case final attachment?) {
@@ -461,9 +471,9 @@ extension _ConversationIncoming on MessengerController {
     }
   }
 
-  /// Records on an outgoing message what a receipt from [deviceId] says:
-  /// the routes that reached them, and when they read it.
-  void _recordReceipt(
+  /// Prepare the observation without publishing it separately from a
+  /// read boundary. Both changes must refer to the same outgoing row.
+  _ReceiptTrace? _receiptTrace(
     String deviceId,
     String chatId,
     String messageId, {
@@ -477,7 +487,11 @@ extension _ConversationIncoming on MessengerController {
     final message = group == null
         ? _messageById(chatId, messageId)
         : _groupMessageById(group.groupId, messageId);
-    if (message == null || !message.outbound) return;
+    if (message == null ||
+        !message.outbound ||
+        (group != null && _groupChatHidden(group.groupId))) {
+      return null;
+    }
     final updated = _withReceiptTrace(
       message,
       deviceId,
@@ -488,9 +502,9 @@ extension _ConversationIncoming on MessengerController {
       arrivedBy: arrivedBy,
       group: group,
     );
-    if (!identical(message, updated)) {
-      _writeTrace(chatId, group, message, updated);
-    }
+    return identical(message, updated)
+        ? null
+        : (original: message, updated: updated);
   }
 
   ChatMessage _withReceiptTrace(

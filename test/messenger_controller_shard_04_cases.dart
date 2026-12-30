@@ -6240,8 +6240,13 @@ void registerMessengerControllerShard04() {
     test('held retry with another peer deletion and local $action', () async {
       final localDelete = action != 'retain';
       final relay = _FakeRelayClient();
+      var now = DateTime.now().toUtc();
       Future<MessengerController> make(String name) async {
-        final c = await _createController(relayClient: relay, displayName: name);
+        final c = await _createController(
+          relayClient: relay,
+          displayName: name,
+          nowProvider: () => now,
+        );
         addTearDown(c.dispose);
         return c;
       }
@@ -6272,6 +6277,8 @@ void registerMessengerControllerShard04() {
         if (!entered.isCompleted) entered.complete();
         return release.future;
       };
+      // The first offline send put every candidate route in backoff.
+      now = now.add(const Duration(seconds: 16));
       final retry = alice.retryUnacknowledgedMessagesNow();
       await entered.future.timeout(const Duration(seconds: 5));
       try {

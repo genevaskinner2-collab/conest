@@ -3,6 +3,7 @@
 #include <flutter/standard_method_codec.h>
 
 #include <optional>
+#include <utility>
 #if defined(CONEST_LAB_NATIVE_FRAME_OBSERVER)
 #include <cstring>
 #endif
@@ -59,6 +60,34 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
+
+  network_cost_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "dev.conest.conest/network_cost",
+          &flutter::StandardMethodCodec::GetInstance());
+  network_cost_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        if (call.method_name() == "read") {
+          // A newer transport or cost event supersedes any pending reply.
+          ReplyNetworkCost(NLM_CONNECTION_COST_UNKNOWN);
+          network_cost_reply_ = std::move(result);
+          if (!network_cost_) {
+            network_cost_ = WindowsNetworkCost::Start(GetHandle());
+          }
+          if (network_cost_) {
+            network_cost_->Read();
+          } else {
+            ReplyNetworkCost(NLM_CONNECTION_COST_UNKNOWN);
+          }
+        } else if (call.method_name() == "stop") {
+          network_cost_.reset();
+          ReplyNetworkCost(NLM_CONNECTION_COST_UNKNOWN);
+          result->Success();
+        } else {
+          result->NotImplemented();
+        }
+      });
 
   window_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
@@ -317,6 +346,13 @@ void FlutterWindow::ShowTrayMenu() {
   }
 }
 
+void FlutterWindow::ReplyNetworkCost(DWORD value) {
+  auto reply = std::move(network_cost_reply_);
+  if (reply) {
+    reply->Success(flutter::EncodableValue(static_cast<int64_t>(value)));
+  }
+}
+
 void FlutterWindow::OnDestroy() {
 #if defined(CONEST_LAB_NATIVE_FRAME_OBSERVER)
   if (lab_observer_timer_) {
@@ -327,6 +363,12 @@ void FlutterWindow::OnDestroy() {
   redraw_listener_ = redraw_pending_ = redraw_posted_ = false;
   taskbar_created_ = 0;
   SetTray(false, L"");
+  network_cost_.reset();
+  ReplyNetworkCost(NLM_CONNECTION_COST_UNKNOWN);
+  if (network_cost_channel_) {
+    network_cost_channel_->SetMethodCallHandler(nullptr);
+    network_cost_channel_ = nullptr;
+  }
   window_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -339,6 +381,24 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == WindowsNetworkCost::kMessage) {
+    if (network_cost_) {
+      DWORD value = NLM_CONNECTION_COST_UNKNOWN;
+      const auto event = network_cost_->Take(&value);
+      if (event == WindowsNetworkCost::Event::kChanged) {
+        network_cost_channel_->InvokeMethod("changed", nullptr);
+        ReplyNetworkCost(NLM_CONNECTION_COST_UNKNOWN);
+      } else if (event == WindowsNetworkCost::Event::kResult) {
+        ReplyNetworkCost(value);
+      }
+    }
+    return 0;
+  }
+  if (message == WM_POWERBROADCAST && network_cost_ &&
+      (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND)) {
+    network_cost_->Invalidate();
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

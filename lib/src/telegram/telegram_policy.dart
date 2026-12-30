@@ -27,6 +27,10 @@ typedef _DateNative = Int64 Function(Int64, Int64, Int64, Int64);
 typedef _DateCheck = int Function(int, int, int, int);
 typedef _MediaNative = Uint8 Function(Pointer<Int64>, Size);
 typedef _MediaCheck = int Function(Pointer<Int64>, int);
+typedef _BudgetNative =
+    Uint8 Function(Int64, Int64, Int64, Int64, Uint8, Pointer<Int64>, Size);
+typedef _Budget = int Function(int, int, int, int, int, Pointer<Int64>, int);
+
 typedef TelegramSelection = ({List<int> positions, bool more});
 
 /// TDLib owns the full data. The core selects rows using only numeric IDs.
@@ -294,6 +298,77 @@ abstract final class TelegramPolicy {
         fileId <= 0x7fffffff &&
         size > 0 &&
         size <= limit;
+  }
+
+  static const maxTransfers = 2000;
+  static final _budget = _loadBudget();
+  static bool get nativeBudget => _budget != null;
+
+  static _Budget? _loadBudget() {
+    const symbol = 'conest_telegram_download_budget_v1';
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_BudgetNative, _Budget>(symbol, isLeaf: true);
+  }
+
+  /// Combine a fresh sample of the files volume with outstanding transfers.
+  /// A later Android viewing copy is checked against its own cache volume.
+  static bool downloadFits(
+    TgFile file,
+    List<TgFile> transfers, {
+    required int free,
+    required int total,
+    required bool reserve,
+  }) {
+    if (transfers.length >= maxTransfers) return false;
+    final check = _budget;
+    if (check != null) {
+      int decide(Pointer<Int64> data) => check(
+        file.id,
+        file.size,
+        free,
+        total,
+        reserve ? 1 : 0,
+        data,
+        transfers.length,
+      );
+      if (transfers.isEmpty) return decide(nullptr) == 1;
+      return using((arena) {
+        final data = arena<Int64>(transfers.length * 3);
+        var index = 0;
+        for (final other in transfers) {
+          data[index++] = other.id;
+          data[index++] = other.size;
+          data[index++] = other.downloadedBytes;
+        }
+        return decide(data) == 1;
+      });
+    }
+
+    // Older native libraries have no transfer admission function.
+    bool valid(int id) => id > 0 && id <= 0x7fffffff;
+    if (!valid(file.id) ||
+        file.size <= 0 ||
+        file.size > 512 << 20 ||
+        free < file.size ||
+        free > total) {
+      return false;
+    }
+    var left = free - file.size;
+    for (final other in transfers) {
+      if (other.id == file.id ||
+          !valid(other.id) ||
+          other.size <= 0 ||
+          other.downloadedBytes < 0 ||
+          other.downloadedBytes > other.size) {
+        return false;
+      }
+      final remaining = other.size - other.downloadedBytes;
+      if (remaining > left) return false;
+      left -= remaining;
+    }
+    return left >= 128 << 20 &&
+        (!reserve || left >= total ~/ 10 + (total % 10 == 0 ? 0 : 1));
   }
 
   static final _context = _loadContext('conest_telegram_context_v1');

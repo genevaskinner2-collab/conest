@@ -720,8 +720,19 @@ enum _LinkFilter { public, activity, friends, revoked }
 
 enum _DirectoryPage { servers, access, links, checks }
 
+typedef _ServerControls = ({
+  bool busy,
+  bool waiting,
+  bool connections,
+  bool access,
+  bool checks,
+  bool invites,
+});
+
 class _DirectoryScreenState extends State<_DirectoryScreen> {
   final _query = TextEditingController();
+  // The field's horizontal offset must not overwrite the list's saved offset.
+  final _queryScroll = ScrollController(keepScrollOffset: false);
   final _linkSearch = TextEditingController();
   bool _retired = false;
 
@@ -749,6 +760,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
   DiscordServerOrder _order = DiscordServerOrder.name;
   DiscordServerGroup _group = DiscordServerGroup.any;
   Object? _lastQuery;
+  ({_ServerControls controls, ListView view})? _serverList;
   List<DiscordGuild> _rows = const [];
   DiscordPrivilege? _privilege;
   bool _switching = false;
@@ -763,12 +775,14 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
   String _linkQuery = '';
   _LinkFilter? _filter;
   List<DiscordLinkedAccount>? _accounts;
+  ({Object query, ListView view})? _linkedList;
   bool _openFailed = false;
 
   @override
   void dispose() {
     widget.view?.removeListener(_retire);
     _query.dispose();
+    _queryScroll.dispose();
     _linkSearch.dispose();
     super.dispose();
   }
@@ -998,7 +1012,9 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
         _membership = null;
         _access = null;
         _accounts = null;
+        _linkedList = null;
         _lastQuery = null;
+        _serverList = null;
         _rows = const [];
         return Scaffold(
           appBar: AppBar(title: const Text('Discord')),
@@ -1020,6 +1036,12 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
         _invite = false;
         _posting = false;
       }
+      final guild = _selected;
+      final root = guild == null && _page == _DirectoryPage.servers;
+      if (_page != _DirectoryPage.servers || _posting || _invite || _export) {
+        _serverList = null;
+      }
+      if (_accounts == null) _linkedList = null;
       if (_posting) {
         return _PostingScreen(
           key: ObjectKey(data),
@@ -1060,8 +1082,6 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           },
         );
       }
-      final guild = _selected;
-      final root = guild == null && _page == _DirectoryPage.servers;
       return PopScope(
         canPop: root || widget.initial != null,
         onPopInvokedWithResult: (popped, result) {
@@ -1179,8 +1199,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
                               open: (server, sample) =>
                                   _openChecked(data, server, sample),
                             ),
-                    _DirectoryPage.servers =>
-                      guild == null ? _list(data) : _server(guild),
+                    _DirectoryPage.servers => _servers(data, guild),
                   },
                 ),
               ],
@@ -1234,18 +1253,49 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
     ],
   );
 
-  Widget _list(DiscordDirectory data) {
-    final favorites = widget.account.favorites;
-    final query = (
-      data,
-      favorites,
-      _managed,
-      _favoritesOnly,
-      _order,
-      _group,
-      _search,
-      _privilege,
+  Widget _servers(DiscordDirectory data, DiscordGuild? guild) {
+    // Keep only the mounted viewport. Restoring a pixel offset in a list of
+    // variable-height rows would lay out every server before it on Back.
+    final list = guild == null ? _list(data) : _serverList?.view;
+    if (list == null) return _server(guild!); // Direct favorite shortcut.
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Visibility(visible: guild == null, maintainState: true, child: list),
+        if (guild != null) _server(guild),
+      ],
     );
+  }
+
+  Object get _serverQuery => (
+    widget.account.directory,
+    widget.account.favorites,
+    _managed,
+    _favoritesOnly,
+    _order,
+    _group,
+    _search,
+    _privilege,
+  );
+
+  Widget _list(DiscordDirectory data) {
+    final account = widget.account;
+    final favorites = account.favorites;
+    final query = _serverQuery;
+    final controls = (
+      busy: account.busy,
+      waiting: account.retryAt != null,
+      connections: account.canReadConnections,
+      access: account.canReviewAccess,
+      checks: account.canViewChecks,
+      invites: account.canReviewInvites,
+    );
+    // The controller also reports changes from unrelated conversations.
+    // Keep the lazy delegate and its visible rows for the same inputs.
+    final cached = _serverList;
+    if (cached != null && _lastQuery == query && cached.controls == controls) {
+      return cached.view;
+    }
     if (_lastQuery != query) {
       _rows = data.findServers(
         favorites: favorites,
@@ -1259,7 +1309,25 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
       _lastQuery = query;
     }
     final rows = _rows;
-    return ListView.builder(
+    late final ListView list;
+    bool current() =>
+        identical(_serverList?.view, list) &&
+        _visible &&
+        _selected == null &&
+        _page == _DirectoryPage.servers &&
+        !_posting &&
+        !_invite &&
+        !_export &&
+        query == _serverQuery;
+    VoidCallback? open(DiscordGuild guild) => controls.busy
+        ? null
+        : () {
+            if (current()) _details(data, guild);
+          };
+
+    list = ListView.builder(
+      key: PageStorageKey((widget.owner, 'discord-oauth-servers')),
+      primary: false,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       itemCount: rows.isEmpty ? 2 : rows.length + 1,
       itemBuilder: (context, index) {
@@ -1267,12 +1335,11 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _profile(data),
-              if (widget.account.canReadConnections)
+              _profile(context, data, controls, open),
+              if (controls.connections)
                 TextButton.icon(
                   key: const ValueKey('discord-oauth-links'),
-                  onPressed:
-                      widget.account.busy || widget.account.retryAt != null
+                  onPressed: controls.busy || controls.waiting
                       ? null
                       : () => _connections(data),
                   icon: const Icon(Icons.link),
@@ -1284,6 +1351,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
                 enableSuggestions: false,
                 autocorrect: false,
                 controller: _query,
+                scrollController: _queryScroll,
                 decoration: InputDecoration(
                   labelText: 'Find a server by name or ID',
                   prefixIcon: const Icon(Icons.search),
@@ -1291,7 +1359,10 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
                       ? _serverOptions(data)
                       : null,
                 ),
-                onChanged: (s) => setState(() => _search = s),
+                onChanged: (s) {
+                  final search = s.trim();
+                  if (search != _search) setState(() => _search = search);
+                },
               ),
               Wrap(
                 spacing: 8,
@@ -1388,14 +1459,10 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
                   isSelected: favorites.contains(guild),
                   icon: const Icon(Icons.star_outline),
                   selectedIcon: const Icon(Icons.star),
-                  onPressed: widget.account.busy
+                  onPressed: controls.busy
                       ? null
                       : () {
-                          if (!_visible ||
-                              _selected != null ||
-                              _page != _DirectoryPage.servers) {
-                            return;
-                          }
+                          if (!current()) return;
                           widget.account.setFavorite(
                             widget.owner,
                             favorites,
@@ -1404,13 +1471,20 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
                           );
                         },
                 ),
-          onTap: widget.account.busy ? null : () => _details(data, guild),
+          onTap: open(guild),
         );
       },
     );
+    _serverList = (controls: controls, view: list);
+    return list;
   }
 
-  Widget _profile(DiscordDirectory data) {
+  Widget _profile(
+    BuildContext context,
+    DiscordDirectory data,
+    _ServerControls controls,
+    VoidCallback? Function(DiscordGuild) open,
+  ) {
     final date = MaterialLocalizations.of(context).formatMediumDate;
     return ExpansionTile(
       key: PageStorageKey((widget.owner, 'discord-oauth-profile')),
@@ -1444,30 +1518,35 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           if (data.avatarPath != null) false,
           if (data.bannerPath != null) true,
         ])
-          _Picture(
+          Builder(
             key: ValueKey((data, banner)),
-            banner: banner,
-            account: widget.account,
-            owner: widget.owner,
-            directory: data,
-            visible: () =>
-                _visible &&
-                _selected == null &&
-                _page == _DirectoryPage.servers,
+            builder: (context) => Visibility.of(context)
+                ? _Picture(
+                    key: ValueKey((data, banner)),
+                    banner: banner,
+                    account: widget.account,
+                    owner: widget.owner,
+                    directory: data,
+                    visible: () =>
+                        _visible &&
+                        _selected == null &&
+                        _page == _DirectoryPage.servers,
+                  )
+                : const SizedBox.shrink(),
           ),
-        if (widget.account.canReviewAccess)
+        if (controls.access)
           TextButton.icon(
             key: const ValueKey('discord-oauth-access'),
-            onPressed: widget.account.busy || widget.account.retryAt != null
+            onPressed: controls.busy || controls.waiting
                 ? null
                 : () => _review(data),
             icon: const Icon(Icons.verified_user_outlined),
             label: const Text('Review authorized app'),
           ),
-        if (widget.account.canViewChecks)
+        if (controls.checks)
           TextButton.icon(
             key: const ValueKey('discord-member-checks'),
-            onPressed: widget.account.busy
+            onPressed: controls.busy
                 ? null
                 : () {
                     if (_visible &&
@@ -1483,7 +1562,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
         if (DiscordDirectory.features.localExport)
           TextButton.icon(
             key: const ValueKey('discord-export'),
-            onPressed: widget.account.busy
+            onPressed: controls.busy
                 ? null
                 : () {
                     if (_visible &&
@@ -1496,10 +1575,10 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
             icon: const Icon(Icons.folder_open_outlined),
             label: const Text('Browse my exported messages'),
           ),
-        if (widget.account.canReviewInvites)
+        if (controls.invites)
           TextButton.icon(
             key: const ValueKey('discord-invite'),
-            onPressed: widget.account.busy
+            onPressed: controls.busy
                 ? null
                 : () {
                     if (_visible &&
@@ -1534,7 +1613,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
             title: Text('Server tag · ${data.tag}'),
             subtitle: Text(guild.name),
             trailing: const Icon(Icons.chevron_right),
-            onTap: widget.account.busy ? null : () => _details(data, guild),
+            onTap: open(guild),
           ),
       ],
     );
@@ -1649,20 +1728,25 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
     final links = _accounts;
     if (links == null) return _retry(data, _DirectoryPage.links);
     if (links.isEmpty) return const Center(child: Text('No linked accounts.'));
-    final rows = links
-        .where(
-          (link) =>
-              link.matches(_linkQuery) &&
-              switch (_filter) {
-                _LinkFilter.public => link.onProfile == true,
-                _LinkFilter.activity => link.showActivity == true,
-                _LinkFilter.friends => link.friendSync == true,
-                _LinkFilter.revoked => link.revoked,
-                null => true,
-              },
-        )
-        .toList(growable: false);
-    return ListView.builder(
+    final query = (links, _linkQuery, _filter);
+    final cached = _linkedList;
+    if (cached != null && cached.query == query) return cached.view;
+    final rows = _linkQuery.isEmpty && _filter == null
+        ? links
+        : links
+              .where(
+                (link) =>
+                    (_linkQuery.isEmpty || link.matches(_linkQuery)) &&
+                    switch (_filter) {
+                      _LinkFilter.public => link.onProfile == true,
+                      _LinkFilter.activity => link.showActivity == true,
+                      _LinkFilter.friends => link.friendSync == true,
+                      _LinkFilter.revoked => link.revoked,
+                      null => true,
+                    },
+              )
+              .toList(growable: false);
+    final view = ListView.builder(
       key: const ValueKey('discord-oauth-linked-list'),
       padding: const EdgeInsets.all(16),
       itemCount: rows.length + 1,
@@ -1765,6 +1849,8 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
         );
       },
     );
+    _linkedList = (query: query, view: view);
+    return view;
   }
 
   String _memberStatus(DiscordMemberStatus status) => switch (status) {

@@ -12319,6 +12319,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Automatic history sync is waiting for a verified data allowance. You can use an unmetered network.'**
   String get devicesSyncHistoryAccounting;
+
+  /// Notice in explicit review of historical Telegram relay consent with no verified account owner.
+  ///
+  /// In en, this message translates to:
+  /// **'Previous Telegram relay choices are paused.'**
+  String get telegramRelayPaused;
+
+  /// Instruction to explicitly select only current account chats when reviewing historical Telegram relay consent.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose the chats to relay from this account. Saving replaces previous choices, including chats unavailable here.'**
+  String get telegramRelayReview;
 }
 
 class _AppLocalizationsDelegate

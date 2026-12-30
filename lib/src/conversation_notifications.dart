@@ -1,4 +1,5 @@
 import 'dart:ffi';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
@@ -12,16 +13,18 @@ typedef _NoticeNative = Int32 Function(Uint8, Uint8);
 typedef _Notice = int Function(int, int);
 typedef _TailNative = Int32 Function(Pointer<Int64>, UintPtr, Pointer<Int64>);
 typedef _Tail = int Function(Pointer<Int64>, int, Pointer<Int64>);
-typedef _Calls = ({_Notice notice, _Quiet quiet, _Tail tail});
+typedef _Calls = ({_Notice notice, _Quiet quiet, _Tail tail, bool tied});
 
 const _batch = 512;
 const _fields = 15;
 final _native = _load();
+bool get nativeNotificationWindowAvailable => _native?.tied ?? false;
 
 _Calls? _load() {
   const quiet = 'conest_quiet_hours_v1';
   const notice = 'conest_notification_v1';
   const tail = 'conest_notification_tail_v1';
+  const window = 'conest_notification_tail_v2';
   for (final path in conestNativeLibraryCandidates()) {
     final DynamicLibrary library;
     try {
@@ -34,13 +37,18 @@ _Calls? _load() {
         !library.providesSymbol(tail)) {
       return null;
     }
+    final tied = library.providesSymbol(window);
     final calls = (
       notice: library.lookupFunction<_NoticeNative, _Notice>(
         notice,
         isLeaf: true,
       ),
       quiet: library.lookupFunction<_QuietNative, _Quiet>(quiet, isLeaf: true),
-      tail: library.lookupFunction<_TailNative, _Tail>(tail, isLeaf: true),
+      tail: library.lookupFunction<_TailNative, _Tail>(
+        tied ? window : tail,
+        isLeaf: true,
+      ),
+      tied: tied,
     );
     final state = calloc<Int64>(_fields + 9);
     try {
@@ -55,7 +63,11 @@ _Calls? _load() {
           state[1] != 2 ||
           state[4] != 2 ||
           state[6] != 2 ||
-          state[8] != 1) {
+          state[8] != 1 ||
+          (tied &&
+              (calls.tail(rows, 1, state) != 2 ||
+                  state[0] != 4 ||
+                  state[8] != 0))) {
         throw StateError('Notification policy ABI mismatch.');
       }
     } finally {
@@ -124,54 +136,119 @@ typedef NotificationFact = ({
 });
 typedef NotificationTail<T> = ({List<T> rows, T? through});
 
+typedef _Window = ({bool group, Int64List? state, bool tied});
+// Below one immutable page a fresh native summary costs less than
+// retaining and transferring its state.
+const _indexedRows = 128;
+
+/// One profile's five-line summaries. No message, body or callback is
+/// retained. A branch borrows only a read-only copy of its proven prefix.
+final class NotificationTailIndex {
+  final _windows = Expando<_Window>();
+
+  /// The caller has published a single row after an immutable prefix.
+  void appended(List<Object?> previous, List<Object?> next) {
+    if (next.length == previous.length + 1) _inherit(previous, next);
+  }
+
+  /// Only delivery fields have changed. Resolve ordinal hits against the
+  /// new rows even when the summary is shared with another snapshot.
+  void receipted(List<Object?> previous, List<Object?> next) {
+    if (next.length == previous.length) _inherit(previous, next);
+  }
+
+  void _inherit(List<Object?> previous, List<Object?> next) {
+    if (previous.length < _indexedRows) return;
+    final prior = _windows[previous];
+    if (prior != null) _windows[next] = prior;
+  }
+}
+
 /// Keep only five inbound rows, in the same order as the visible timeline.
-/// A mixed or tied group needs the full deployed comparator.
+/// A mixed journal or a retained tie needs the full deployed comparator.
+/// Supply [index] only for immutable rows within a single profile.
 NotificationTail<T>? notificationTail<T>(
   List<T> messages,
-  NotificationFact Function(T) facts,
-) {
+  NotificationFact Function(T) facts, {
+  NotificationTailIndex? index,
+  bool group = false,
+}) {
   final native = _native;
-  if (native == null || messages.length > 0x7fffffff) return null;
-  if (messages.isEmpty) return (rows: <T>[], through: null);
-  final capacity = messages.length.clamp(1, _batch);
+  final n = messages.length;
+  if (native == null || n > 0x7fffffff) return null;
+  if (n == 0) return (rows: <T>[], through: null);
+  final windows = n < _indexedRows ? null : index?._windows;
+  final hit = windows?[messages];
+  final prior = hit != null && hit.group == group ? hit : null;
+  final held = prior?.state;
+  if (prior != null && held == null) return null;
+  final start = held?[0] ?? 0;
+  if (start == n) return prior!.tied ? null : _select(messages, held!);
+  final capacity = (n - start).clamp(1, _batch);
   final state = calloc<Int64>(_fields + capacity * 3);
   try {
+    final summary = state.asTypedList(_fields);
+    if (held != null) summary.setAll(0, held);
     final input = state + _fields;
     final words = input.asTypedList(capacity * 3);
-    var count = 0;
-    for (final message in messages) {
-      final fact = facts(message);
-      final pos = (count % capacity) * 3;
-      words[pos] = fact.created;
-      words[pos + 1] = fact.lamport ?? fact.created;
-      words[pos + 2] =
-          (fact.outbound ? 1 : 0) |
-          (fact.visible ? 2 : 0) |
-          (fact.lamport != null ? 4 : 0);
-      count++;
-      if (count < messages.length && count % capacity != 0) continue;
-      final code = native.tail(input, pos ~/ 3 + 1, state);
-      if (code == 0) return null;
-      if (code != 1 || state[0] != count) {
+    var tied = false;
+    for (var base = start; base < n; base += capacity) {
+      final count = (n - base).clamp(1, capacity);
+      for (var i = 0; i < count; i++) {
+        final fact = facts(messages[base + i]);
+        final pos = i * 3;
+        words[pos] = fact.created;
+        words[pos + 1] = fact.lamport ?? fact.created;
+        words[pos + 2] =
+            (fact.outbound ? 1 : 0) |
+            (fact.visible ? 2 : 0) |
+            (fact.lamport != null ? 4 : 0);
+      }
+      final code = native.tail(input, count, state);
+      if (code == 0) {
+        // A mixed journal remains mixed. Prior native libraries also
+        // delegate permanently after the first visible tie.
+        windows?[messages] = (group: group, state: null, tied: false);
+        return null;
+      }
+      tied = native.tied && code == 2;
+      if ((!tied && code != 1) || summary[0] != base + count) {
         throw StateError('Invalid notification summary.');
       }
     }
-    final through = state[1];
-    final used = state[4];
-    if (used < 0 ||
-        used > 5 ||
-        through < 0 ||
-        through > messages.length ||
-        (used > 0 && through == 0)) {
-      throw StateError('Invalid notification ordinals.');
-    }
-    return (
-      through: through == 0 ? null : messages[through - 1],
-      rows: [for (var i = 0; i < used; i++) messages[state[6 + i * 2] - 1]],
+    final result = tied ? null : _select(messages, summary);
+    windows?[messages] = (
+      group: group,
+      state: Int64List.fromList(summary),
+      tied: tied,
     );
+    return result;
   } finally {
     calloc.free(state);
   }
+}
+
+NotificationTail<T> _select<T>(List<T> messages, Int64List state) {
+  final through = state[1];
+  final used = state[4];
+  if (used < 0 ||
+      used > 5 ||
+      through < 0 ||
+      through > messages.length ||
+      (used > 0 && through == 0)) {
+    throw StateError('Invalid notification ordinals.');
+  }
+  final rows = <T>[];
+  for (var i = 0; i < used; i++) {
+    final ordinal = state[6 + i * 2];
+    if (ordinal <= 0 ||
+        ordinal > messages.length ||
+        (i > 0 && state[5 + i * 2] <= state[3 + i * 2])) {
+      throw StateError('Invalid notification order.');
+    }
+    rows.add(messages[ordinal - 1]);
+  }
+  return (through: through == 0 ? null : messages[through - 1], rows: rows);
 }
 
 enum NoticeRequest { unknown, mark, reply, answer, decline }

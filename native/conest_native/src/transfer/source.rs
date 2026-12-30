@@ -358,6 +358,14 @@ mod verified_tests {
     use std::io::Write;
     const BLOCK: u32 = 128 * 1024;
 
+    // Each test using open() shares the same two preparation permits. Keep
+    // other fixtures out while one case fills or inspects that budget.
+    // Individual operations within a case still use the real admission.
+    fn verification_fixture() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     struct Temporary(PathBuf);
     impl Drop for Temporary {
         fn drop(&mut self) {
@@ -408,6 +416,7 @@ mod verified_tests {
 
     #[test]
     fn verified_reader_keeps_hashes_and_exact_tail() {
+        let _turn = verification_fixture();
         let (file, bytes, hash) = fixture(BLOCK as usize + 3);
         let id = open(&file.0, bytes.len(), &hash);
         assert_ne!(id, 0);
@@ -425,6 +434,7 @@ mod verified_tests {
     }
     #[test]
     fn wrong_whole_hash_never_registers_a_readable_source() {
+        let _turn = verification_fixture();
         let (file, bytes, mut hash) = fixture(17);
         hash[0] ^= 1;
         assert_eq!(open(&file.0, bytes.len(), &hash), 0);
@@ -444,6 +454,7 @@ mod verified_tests {
     }
     #[test]
     fn changed_bytes_are_rejected_even_with_restored_modification_time() {
+        let _turn = verification_fixture();
         let (file, bytes, hash) = fixture(37);
         let id = open(&file.0, bytes.len(), &hash);
         let time = fs::metadata(&file.0).unwrap().modified().unwrap();
@@ -458,6 +469,7 @@ mod verified_tests {
     }
     #[test]
     fn truncation_and_path_replacement_close_the_read() {
+        let _turn = verification_fixture();
         let (file, bytes, hash) = fixture(37);
         let id = open(&file.0, bytes.len(), &hash);
         OpenOptions::new()
@@ -479,6 +491,7 @@ mod verified_tests {
     }
     #[test]
     fn release_and_invalid_ranges_do_not_publish_old_data() {
+        let _turn = verification_fixture();
         let (file, bytes, hash) = fixture(37);
         let id = open(&file.0, bytes.len(), &hash);
         for (index, length) in [(0, 36), (1, 37), (u32::MAX, 37)] {
@@ -494,6 +507,7 @@ mod verified_tests {
     }
     #[test]
     fn size_and_preparation_budgets_are_bounded() {
+        let _turn = verification_fixture();
         let (file, _, hash) = fixture(17);
         assert_eq!(open(&file.0, (MAX_VERIFIED_SIZE + 1) as usize, &hash), 0);
         assert_eq!(open(&file.0, 0, &hash), 0);
@@ -508,6 +522,7 @@ mod verified_tests {
     #[cfg(unix)]
     #[test]
     fn a_symbolic_cache_path_is_not_registered() {
+        let _turn = verification_fixture();
         let (file, bytes, hash) = fixture(17);
         let link = Temporary(file.0.with_extension("link"));
         std::os::unix::fs::symlink(&file.0, &link.0).unwrap();

@@ -62,6 +62,7 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
       TickerMode.valuesOf(context).enabled &&
       (WidgetsBinding.instance.lifecycleState == null ||
           WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
+  bool get _canSearch => _selected == null && _visible;
 
   @override
   void initState() {
@@ -179,7 +180,9 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
   }
 
   Future<void> _older() async {
-    if (!_visible || _loading || !widget.client.hasOlder(widget.roomId)) return;
+    if (!_canSearch || _loading || !widget.client.hasOlder(widget.roomId)) {
+      return;
+    }
     final before = _timeline;
     setState(() {
       _loading = true;
@@ -215,7 +218,7 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
         label: Text(name),
         selected: _filter == filter,
         onSelected: (chosen) {
-          if (!_visible) return;
+          if (!_canSearch) return;
           FocusScope.of(context).unfocus();
           setState(() {
             _filter = chosen ? filter : MatrixHistoryFilter.all;
@@ -254,75 +257,95 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
       );
     }
     final hit = _selected;
-    if (hit != null && hit.current(timeline)) {
-      return PopScope(
-        canPop: false,
-        onPopInvokedWithResult: (popped, _) {
-          if (!popped && _current) setState(() => _selected = null);
-        },
-        child: Scaffold(
-          appBar: AppBar(title: const Text('Message context')),
-          body: SafeArea(
-            child: ListView(
-              padding: const EdgeInsets.all(12),
-              children: [
-                for (final item in hit.context(timeline))
-                  Card(
-                    color: identical(item, hit.item)
-                        ? Theme.of(context).colorScheme.secondaryContainer
-                        : null,
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(item.sender, textDirection: TextDirection.ltr),
+    final viewing = hit != null && hit.current(timeline);
+    // Keep only the mounted search viewport while viewing a result. Back
+    // can restore the same row without laying out all earlier matches.
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Visibility(
+          visible: !viewing,
+          maintainState: true,
+          child: _matches(timeline),
+        ),
+        if (viewing) _messageContext(timeline, hit),
+      ],
+    );
+  }
+
+  Widget _messageContext(MatrixTimeline timeline, MatrixHistoryMatch hit) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped && _current && identical(hit, _selected)) {
+          setState(() => _selected = null);
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Message context')),
+        body: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.all(12),
+            children: [
+              for (final item in hit.context(timeline))
+                Card(
+                  color: identical(item, hit.item)
+                      ? Theme.of(context).colorScheme.secondaryContainer
+                      : null,
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(item.sender, textDirection: TextDirection.ltr),
+                        Text(
+                          _stamp(item),
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: 8),
+                        if (identical(item, hit.item))
+                          SelectableText(_body(item))
+                        else
                           Text(
-                            _stamp(item),
-                            style: Theme.of(context).textTheme.bodySmall,
+                            _body(item),
+                            maxLines: 3,
+                            overflow: TextOverflow.ellipsis,
                           ),
-                          const SizedBox(height: 8),
-                          if (identical(item, hit.item))
-                            SelectableText(_body(item))
-                          else
-                            Text(
-                              _body(item),
-                              maxLines: 3,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          if (identical(item, hit.item))
-                            Wrap(
-                              children: [
-                                TextButton.icon(
-                                  key: const ValueKey('matrix-history-jump'),
-                                  onPressed: () => _choose(hit, reply: false),
-                                  icon: const Icon(Icons.chat_outlined),
-                                  label: const Text('Show in room'),
+                        if (identical(item, hit.item))
+                          Wrap(
+                            children: [
+                              TextButton.icon(
+                                key: const ValueKey('matrix-history-jump'),
+                                onPressed: () => _choose(hit, reply: false),
+                                icon: const Icon(Icons.chat_outlined),
+                                label: const Text('Show in room'),
+                              ),
+                              TextButton.icon(
+                                key: const ValueKey('matrix-history-reply'),
+                                onPressed: () => _choose(hit, reply: true),
+                                icon: const Icon(Icons.reply),
+                                label: Text(
+                                  item.threadRoot == null
+                                      ? l10nOf(context).menuReply
+                                      : widget.client.supportsThreads
+                                      ? 'Reply in thread'
+                                      : 'Reply in room',
                                 ),
-                                TextButton.icon(
-                                  key: const ValueKey('matrix-history-reply'),
-                                  onPressed: () => _choose(hit, reply: true),
-                                  icon: const Icon(Icons.reply),
-                                  label: Text(
-                                    item.threadRoot == null
-                                        ? l10nOf(context).menuReply
-                                        : widget.client.supportsThreads
-                                        ? 'Reply in thread'
-                                        : 'Reply in room',
-                                  ),
-                                ),
-                              ],
-                            ),
-                        ],
-                      ),
+                              ),
+                            ],
+                          ),
+                      ],
                     ),
                   ),
-              ],
-            ),
+                ),
+            ],
           ),
         ),
-      );
-    }
+      ),
+    );
+  }
+
+  Widget _matches(MatrixTimeline timeline) {
     // A changed message invalidates the old projection. Build visible rows
     // directly from an unchanged window, even when many pages are loaded.
     final results = _results?.contentCurrent == true ? _results : null;
@@ -348,8 +371,12 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
                   labelText: 'Search messages, files or senders',
                   prefixIcon: Icon(Icons.search),
                 ),
-                onChanged: (_) => setState(() => _schedule(reset: true)),
-                onSubmitted: (_) => setState(() => _schedule(immediate: true)),
+                onChanged: (_) {
+                  if (_canSearch) setState(() => _schedule(reset: true));
+                },
+                onSubmitted: (_) {
+                  if (_canSearch) setState(() => _schedule(immediate: true));
+                },
               ),
             ),
             SingleChildScrollView(
@@ -415,10 +442,16 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
                           TextButton(
                             onPressed: _searching
                                 ? null
-                                : () => setState(() {
-                                    _limit += 80;
-                                    _schedule(immediate: true);
-                                  }),
+                                : () {
+                                    if (!_canSearch ||
+                                        !identical(results, _results)) {
+                                      return;
+                                    }
+                                    setState(() {
+                                      _limit += 80;
+                                      _schedule(immediate: true);
+                                    });
+                                  },
                             child: const Text('More matches'),
                           )
                         else if (widget.client.hasOlder(widget.roomId))
@@ -448,7 +481,7 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
                       overflow: TextOverflow.ellipsis,
                     ),
                     onTap: () {
-                      if (!_visible ||
+                      if (!_canSearch ||
                           !identical(results, _results) ||
                           !identical(timeline, _timeline) ||
                           !row.current(timeline)) {

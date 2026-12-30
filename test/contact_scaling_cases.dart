@@ -3393,6 +3393,12 @@ void _registerContactScaling() {
       expect(receiver.transferSnapshots.map((s) => s.id), [
         for (var i = 7; i >= 0; --i) 'offer$i',
       ]);
+      expect(
+        receiver.transferBadgeCount,
+        receiver.transferSnapshots
+            .where((s) => s.phase.isActive || s.phase == TransferPhase.paused)
+            .length,
+      );
       expect(history.fold<int>(0, (n, row) => n + row.reads), 0);
       await receiver.deleteMessage(
         contact: receiver.contacts.single,

@@ -128,9 +128,26 @@ final class HistoryTimeline<T extends Object> {
     ConversationFact? Function(T) facts,
     Comparator<T> compare,
   ) {
+    final order = strictOrder(rows, facts);
+    if (order != null) return order;
+    // The deployed sort is unstable on equal keys. Start from exactly
+    // the same filtered input and use the application's full comparator.
+    final visible = [
+      for (var i = 0; i < rows.length; i++)
+        if (facts(rows[i]) != null) i,
+    ]..sort((a, b) => compare(rows[a], rows[b]));
+    return Uint32List.fromList(visible);
+  }
+
+  /// A subset can reuse the native order only if its keys are distinct.
+  /// On a tie the caller must sort the entire visible timeline first.
+  static Uint32List? strictOrder<T>(
+    List<T> rows,
+    ConversationFact? Function(T) facts,
+  ) {
     final native = _timeline;
     final n = rows.length;
-    if (native != null) {
+    if (native != null && n > 0 && n <= _largest) {
       final buffer = calloc<Int64>(2 * n + ((n + 1) >> 1));
       try {
         final data = buffer.asTypedList(n * 2);
@@ -167,12 +184,6 @@ final class HistoryTimeline<T extends Object> {
         calloc.free(buffer);
       }
     }
-    // The deployed sort is unstable on equal keys. Start from exactly
-    // the same filtered input and use the application's full comparator.
-    final visible = [
-      for (var i = 0; i < n; i++)
-        if (facts(rows[i]) != null) i,
-    ]..sort((a, b) => compare(rows[a], rows[b]));
-    return Uint32List.fromList(visible);
+    return null;
   }
 }

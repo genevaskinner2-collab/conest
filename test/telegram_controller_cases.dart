@@ -4780,6 +4780,116 @@ void _telegramControllerTests() {
       await tester.pump(const Duration(seconds: 2));
     });
 
+    test('old Telegram relays cannot leave before or after a new review', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final dir = Directory.systemTemp.createTempSync('conest-tg-review-');
+      addTearDown(() => dir.delete(recursive: true));
+      final owner = await _createController(
+        relayClient: relay,
+        displayName: 'Owner',
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(owner.dispose);
+      final source = await _createController(
+        relayClient: relay,
+        displayName: 'Source',
+        transportRegistryFactory: network.registry,
+        telegramApiKeys: TelegramApiKeys.parse(
+          '424242',
+          'abcdef0123456789abcdef0123456789',
+        ),
+        telegramDirectory: () async => dir,
+        tdEngineFactory: () => FakeTdEngine(loggedIn: true)
+          ..addChat(10, 'Bob')
+          ..addChat(11, 'Alice')
+          ..addChat(1, 'Saved', userId: 1),
+      );
+      addTearDown(source.dispose);
+      await source.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+      final qr = await source.startLinkAsNewDevice();
+      await owner.startLinkFromQrCode(qr);
+      await _waitForIroh(() => source.linkCode != null && owner.linkCode != null);
+      await source.confirmLinkCode();
+      await owner.confirmLinkCode();
+      await _waitForIroh(() {
+        unawaited(owner.pollNow());
+        return source.linkState == LinkState.linked && source.ownDevices.isNotEmpty;
+      });
+      final target = owner.identity!.deviceId;
+      final service = source.telegram;
+      await service.enable();
+      await _waitForIroh(
+        () => service.client?.chats[10] != null && service.client?.bridgeLogin != null,
+      );
+      service.bridge.setChat(10, true);
+      service.saveBridge();
+      Map<String, Object?> row(int id, int chat) => {
+        'chat': '$chat',
+        'id': '$id',
+        'text': 'message $id',
+        'at': DateTime.now().toUtc().toIso8601String(),
+        if (chat == 1) 'saved': true,
+      };
+      void enqueue(int id, {int chat = 10}) => source.queueOwnSyncForTesting(target, {
+        'type': 'tgx',
+        'items': [row(id, chat)],
+      });
+      enqueue(1);
+      expect(source.queuedSyncForTesting('tgx', target), 1);
+      await service.stop();
+      // Simulate an upgrade with a queued control and no historical actor ID.
+      service.writeBridge!({'chats': [10]});
+      expect(service.bridgeSendAllowed, isFalse);
+      enqueue(2);
+      expect(source.queuedSyncForTesting('tgx', target), 1);
+      await service.start();
+      await _waitForIroh(
+        () => service.relayReviewPending && service.client?.chats[10] != null,
+      );
+      expect(source.queuedSyncForTesting('tgx', target), 0);
+      enqueue(3);
+      expect(source.queuedSyncForTesting('tgx', target), 0);
+      final review = service.reviewRelay()!;
+      expect(
+        await review.save(saved: false, selected: {review.chats.single}),
+        isTrue,
+      );
+      expect(source.queuedSyncForTesting('tgx', target), 0);
+      enqueue(4);
+      final batch = source.queuedSyncEventsForTesting('tgx', target).single;
+      expect((batch['items'] as List).single['text'], 'message 4');
+
+      List<String> queued() => [
+        for (final event in source.queuedSyncEventsForTesting('tgx', target))
+          for (final item in event['items'] as List) item['id'] as String,
+      ];
+      // Another active grant cannot authorize a disabled destination.
+      service.bridge.setChat(11, true);
+      service.bridge.savedMessages = true;
+      service.saveBridge();
+      enqueue(5, chat: 11);
+      enqueue(6, chat: 1);
+      expect(queued(), ['4', '5', '6']);
+      service.bridge.setChat(10, false);
+      service.saveBridge();
+      enqueue(7);
+      source.queueOwnSyncForTesting(target, {
+        'type': 'tgx',
+        'items': [row(8, 11), row(9, 10)],
+      });
+      expect(queued(), ['5', '6']);
+      service.bridge.setChat(10, true);
+      service.bridge.savedMessages = false;
+      service.saveBridge();
+      enqueue(10, chat: 1);
+      enqueue(11);
+      expect(queued(), ['5', '11']);
+      service.bridge.savedMessages = true;
+      service.saveBridge();
+      expect(queued(), ['5', '11']);
+    });
+
     test('Telegram bridge batches stay on the original account across a link', () async {
       final network = _InProcessIrohNetwork();
       final relay = _FakeRelayClient();

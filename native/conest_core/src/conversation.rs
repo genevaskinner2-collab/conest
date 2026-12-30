@@ -204,10 +204,10 @@ pub fn advance_preview(
 const PENDING: u8 = 0;
 const LOCAL: u8 = 1;
 const RELAYED: u8 = 2;
-const DELIVERED: u8 = 3;
-const READ: u8 = 4;
-const CANCELED: u8 = 5;
-const FAILED: u8 = 6;
+pub(crate) const DELIVERED: u8 = 3;
+pub(crate) const READ: u8 = 4;
+pub(crate) const CANCELED: u8 = 5;
+pub(crate) const FAILED: u8 = 6;
 pub const UNCHANGED: u8 = 7;
 
 const GROUP: u8 = 1;
@@ -276,6 +276,82 @@ pub fn aggregate(mask: u8) -> Option<u8> {
 pub const DELIVERY_BATCH: usize = 512;
 const OUTBOUND: u8 = 8;
 const PLAIN_MATRIX: u8 = 16;
+
+/// Select read transitions in one history page, compacting local ordinals
+/// over the fact words. Each row describes the reader's own state (7 when
+/// absent), direction, attachment, target identity and position relative
+/// to the first target's creation time. No chronological sort is assumed.
+pub fn read_rows(rows: &mut [u16], group: bool) -> Option<usize> {
+    const ATTACHED: u16 = 16;
+    const TARGET: u16 = 32;
+    const LATER: u16 = 64;
+    if !(1..=DELIVERY_BATCH).contains(&rows.len()) {
+        return None;
+    }
+    let mut count = 0;
+    for i in 0..rows.len() {
+        let fact = rows[i];
+        if fact > 127 {
+            return None;
+        }
+        let state = (fact & 7) as u8;
+        let other = fact & TARGET == 0;
+        // The group path matches the target ID first, even in an older
+        // history with repeated IDs. Direct reads always obey the cutoff.
+        if fact & u16::from(OUTBOUND) == 0
+            || state == UNCHANGED
+            || (fact & LATER != 0 && (!group || other))
+        {
+            continue;
+        }
+        let mut flags = if group { GROUP } else { THROUGH };
+        if other {
+            flags |= OTHER;
+        }
+        if fact & ATTACHED != 0 {
+            flags |= FILE;
+        }
+        if transition(state, READ, flags)? == READ {
+            rows[count] = i as u16;
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+#[cfg(test)]
+mod read_rows_tests {
+    use super::*;
+
+    #[test]
+    fn pending_files_and_unconfirmed_earlier_rows_still_need_delivery() {
+        // Delivered, pending, outbound target, pending file target,
+        // delivered file target, inbound, already read, missing recipient.
+        let mut rows = [11, 8, 40, 56, 59, 35, 44, 47];
+        assert_eq!(read_rows(&mut rows, false), Some(3));
+        assert_eq!(&rows[..3], &[0, 2, 4]);
+    }
+
+    #[test]
+    fn mixed_history_preserves_target_and_recipient_specific_rules() {
+        let mut direct = [75, 43, 107, 45, 46, 11];
+        let mut group = direct;
+        assert_eq!(read_rows(&mut direct, false), Some(2));
+        assert_eq!(&direct[..2], &[1, 5]);
+        assert_eq!(read_rows(&mut group, true), Some(5));
+        assert_eq!(&group[..5], &[1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn page_limits_and_the_highest_ordinal_are_checked() {
+        let mut rows = [11; DELIVERY_BATCH];
+        assert_eq!(read_rows(&mut rows, true), Some(DELIVERY_BATCH));
+        assert_eq!(rows.last().copied(), Some(511));
+        assert_eq!(read_rows(&mut [], false), None);
+        assert_eq!(read_rows(&mut [11; DELIVERY_BATCH + 1], false), None);
+        assert_eq!(read_rows(&mut [11, 128], true), None);
+    }
+}
 
 fn contribution(fact: u8) -> Option<(i64, i64)> {
     let state = fact & 7;
@@ -1066,14 +1142,36 @@ pub const NOTICE_STATE: usize = 15;
 pub const NOTICE_BATCH: usize = 512;
 
 pub fn notification_tail(rows: &[[i64; 3]], summary: &mut [i64; NOTICE_STATE]) -> Option<bool> {
+    notice_window(rows, summary).map(|result| result == NoticeWindow::Exact)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NoticeWindow {
+    Mixed,
+    Exact,
+    Tied,
+}
+
+/// Keep the five greatest distinct visible inbound keys. An ordinal of
+/// zero marks a tied key. Its relative order requires the full comparator,
+/// but five greater keys make the whole tie irrelevant to the preview.
+/// A mixed journal always requires the deployed order, even after appends.
+pub fn notice_window(rows: &[[i64; 3]], summary: &mut [i64; NOTICE_STATE]) -> Option<NoticeWindow> {
     let (meta, tail) = summary.split_at_mut(5);
     if rows.len() > NOTICE_BATCH
         || !(0..=i32::MAX as i64 - rows.len() as i64).contains(&meta[0])
         || !(0..=meta[0]).contains(&meta[1])
         || !(0..=2).contains(&meta[3])
         || !(0..=5).contains(&meta[4])
+        || meta[4] > meta[0]
+        || (meta[4] != 0 && (meta[1] == 0 || meta[3] == 0))
     {
         return None;
+    }
+    for i in 0..meta[4] as usize {
+        if !(0..=meta[0]).contains(&tail[2 * i + 1]) || (i > 0 && tail[2 * i] <= tail[2 * i - 2]) {
+            return None;
+        }
     }
     for &[stamp, key, flags] in rows {
         if !(0..=7).contains(&flags) {
@@ -1090,7 +1188,7 @@ pub fn notification_tail(rows: &[[i64; 3]], summary: &mut [i64; NOTICE_STATE]) -
         }
         let order = if flags & 4 != 0 { 2 } else { 1 };
         if meta[3] != 0 && meta[3] != order {
-            return Some(false);
+            return Some(NoticeWindow::Mixed);
         }
         meta[3] = order;
         if !incoming {
@@ -1100,9 +1198,9 @@ pub fn notification_tail(rows: &[[i64; 3]], summary: &mut [i64; NOTICE_STATE]) -
         if count == 5 && key < tail[0] {
             continue;
         }
-        if (0..count).any(|i| tail[2 * i] == key) {
-            // The deployed group comparator has further UTF-16 tie breaks.
-            return Some(false);
+        if let Some(i) = (0..count).find(|i| tail[2 * i] == key) {
+            tail[2 * i + 1] = 0;
+            continue;
         }
         if count == 5 {
             tail.copy_within(2.., 0);
@@ -1114,7 +1212,11 @@ pub fn notification_tail(rows: &[[i64; 3]], summary: &mut [i64; NOTICE_STATE]) -
         tail[2 * at + 1] = meta[0];
         meta[4] = (count + 1) as i64;
     }
-    Some(true)
+    Some(if (0..meta[4] as usize).any(|i| tail[2 * i + 1] == 0) {
+        NoticeWindow::Tied
+    } else {
+        NoticeWindow::Exact
+    })
 }
 
 #[cfg(test)]
@@ -1154,6 +1256,36 @@ mod notice_tests {
         assert_eq!(state, [8, 2, 9, 2, 5, 4, 4, 5, 8, 6, 5, 7, 6, 8, 1]);
         assert_eq!(notification_tail(&[[1, 7, 6]], &mut state), Some(false));
         assert_eq!(notification_tail(&[[1, 20, 2]], &mut state), Some(false));
+    }
+
+    #[test]
+    fn retired_ties_allow_incremental_selection_again() {
+        use NoticeWindow::*;
+        let mut state = [0; NOTICE_STATE];
+        let tied = [[10, 0, 6], [18, 0, 6], [19, 0, 6], [19, 0, 6]];
+        assert_eq!(notice_window(&tied, &mut state), Some(Tied));
+        assert_eq!(&state[..7], &[4, 3, 19, 2, 1, 0, 0]);
+        let tail = [[9, 4, 6], [8, 2, 6], [2, 1, 6], [7, 3, 6], [4, 9, 7]];
+        assert_eq!(notice_window(&tail, &mut state), Some(Tied));
+        let mut branch = state;
+        assert_eq!(notice_window(&[[20, 9, 3]], &mut branch), Some(Mixed));
+        assert_eq!(notice_window(&[[7, 5, 6]], &mut state), Some(Exact));
+        assert_eq!(state, [10, 3, 19, 2, 5, 1, 7, 2, 6, 3, 8, 4, 5, 5, 10]);
+        assert_eq!(notice_window(&[[23, 0, 6]], &mut state), Some(Exact));
+        assert_eq!(&state[..3], &[11, 11, 23]);
+        assert_eq!(notice_window(&[[5, 1, 6]], &mut state), Some(Tied));
+    }
+
+    #[test]
+    fn notification_continuations_validate_retained_ordinals_and_keys() {
+        let mut state = [0; NOTICE_STATE];
+        let rows = [[0, 0, 2], [1, 1, 2]];
+        assert_eq!(notice_window(&rows, &mut state), Some(NoticeWindow::Exact));
+        for (i, broken) in [(0, 1), (1, 0), (3, 0), (4, 6), (6, -1), (7, 0), (8, 3)] {
+            let mut bad = state;
+            bad[i] = broken;
+            assert_eq!(notice_window(&rows, &mut bad), None);
+        }
     }
 }
 

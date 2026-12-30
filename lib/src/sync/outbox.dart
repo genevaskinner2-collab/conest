@@ -5,6 +5,8 @@ import 'package:ffi/ffi.dart' show malloc;
 import '../native_library.dart' show conestNativeLibraryCandidates;
 import '../transfer/own_device_sync_policy.dart' show SyncTraffic;
 
+export 'linked_receipt.dart' show LinkedReceipt, LinkedReceiptPolicy, ReceiptUpdate;
+
 typedef _Native = Int64 Function(Int64, Int64, Int64);
 typedef _Plan = int Function(int, int, int);
 typedef _RetireNative = Int32 Function(Pointer<Uint64>, Uint32, Uint32);

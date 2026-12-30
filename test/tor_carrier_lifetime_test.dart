@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:conest/src/tor_carrier.dart';
@@ -11,6 +12,7 @@ class _ControlledTor implements TorApi {
   Completer<void>? stopGate;
   Completer<String>? startGate;
   Completer<void>? sendGate;
+  final sent = <Uint8List>[];
   int starts = 0;
   int stops = 0;
   @override
@@ -38,6 +40,7 @@ class _ControlledTor implements TorApi {
 
   @override
   Future<void> send(String onion, Uint8List frame) async {
+    sent.add(frame);
     await sendGate?.future;
   }
 
@@ -105,6 +108,60 @@ void main() {
     api.proxies.single.complete(12345);
     expect(await opening, isNull);
     expect(await channel.webProxy(), isNull);
+  });
+
+  test('stopping releases proxy waiters before the native response', () async {
+    await connect();
+    var released = 0;
+    for (var i = 0; i < 3; i++) {
+      unawaited(
+        channel.webProxy().then((value) {
+          expect(value, isNull);
+          released++;
+        }),
+      );
+    }
+    await channel.stop();
+    await settle();
+    expect(released, 3);
+    api.proxies.single.completeError(StateError('retired request'));
+    await settle();
+    expect(released, 3);
+  });
+
+  test('a stop during subscription leaves no listener behind', () async {
+    api.stream.onListen = () => unawaited(channel.stop());
+    channel.start();
+    await settle();
+    expect(api.starts, 0);
+    expect(api.stream.hasListener, isFalse);
+    api.stream.onListen = null;
+    await connect();
+    api.stream.add({'type': 'bootstrap', 'fraction': 0.75});
+    expect(channel.progress, 0.75);
+  });
+
+  test('the native stream limit includes the sender frame header', () async {
+    await connect();
+    final target = '${'b' * 56}.onion';
+    const header = 63;
+    const limit = 1 << 20;
+    final block = Uint8List(limit - header)
+      ..first = 19
+      ..last = 27;
+    await channel.sendFrame(target, block);
+    block.first = 0;
+    final packet = api.sent.single;
+    expect(packet.length, limit);
+    expect(packet.first, 1);
+    expect(ascii.decode(packet.sublist(1, header)), channel.localAddress);
+    expect(packet[header], 19);
+    expect(packet.last, 27);
+    await expectLater(
+      channel.sendFrame(target, Uint8List(limit - header + 1)),
+      throwsArgumentError,
+    );
+    expect(api.sent, hasLength(1));
   });
 
   test(

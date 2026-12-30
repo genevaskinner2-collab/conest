@@ -328,6 +328,9 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
 
   IrohBridgeStatus? get status => _status;
 
+  bool _relayPermitted(TransportPeer peer) =>
+      _relayEnabled && _status?.relayEnabled == true && peer.allowRelay;
+
   @override
   TransportKind get kind => TransportKind.iroh;
 
@@ -489,12 +492,14 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     }
     _datagramsQueued++;
     final queuedAt = Stopwatch()..start();
+    bool current() =>
+        identical(session, _lifetime) && identical(network, _interface);
     final result = _datagramTail
         .then((_) {
           // A mute or hangup can overtake a packet waiting its turn.
-          if (!identical(session, _lifetime) ||
-              !identical(network, _interface) ||
-              stillWanted?.call() == false) {
+          // The caller's guard can itself retire the current interface.
+          if (!current() ||
+              (stillWanted != null && (!stillWanted() || !current()))) {
             throw const TransportSendCancelled('Call frame retired.');
           }
           // Late audio is worse than lost audio.
@@ -540,10 +545,11 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
       throw StateError('Native Iroh datagrams are unavailable.');
     }
     final turn = _interface;
+    final allowRelay = _relayPermitted(peer);
     final receipt = await bridge.sendDatagram(
       remoteEndpointId: endpoint,
       bytes: bytes,
-      allowRelay: peer.allowRelay,
+      allowRelay: allowRelay,
     );
     if (receipt.endpointId != endpoint) {
       throw StateError('Iroh endpoint identity changed during call media.');
@@ -551,7 +557,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     final path = receipt.relayed
         ? TransportPathKind.relayed
         : TransportPathKind.direct;
-    if (path == TransportPathKind.relayed && (!peer.allowRelay || !_relayEnabled)) {
+    if (receipt.relayed && !allowRelay) {
       throw StateError('Iroh call relay fallback is disabled.');
     }
     final candidate = RouteCandidate(
@@ -588,7 +594,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     // A previous relay receipt is a hint, not proof that a direct route is
     // unavailable now. Let native policy enforce direct-only sends so a peer
     // can recover after LAN/NAT changes or after relay use is switched off.
-    final lastPath = !_relayEnabled || !peer.allowRelay
+    final lastPath = !_relayPermitted(peer)
         ? TransportPathKind.direct
         : _lastPath(endpoint) ?? TransportPathKind.direct;
     return [
@@ -625,6 +631,9 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     }
 
     active();
+    // Both attempts and their receipt belong to this endpoint. A later
+    // endpoint may have different relay settings when a receipt arrives.
+    final allowRelay = _relayPermitted(peer);
     IrohBridgeReceipt result;
     // No wait for a turn here: sealed (if it is not yet) right before the
     // send.
@@ -640,7 +649,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
       final hintedAttempt = _bridge.sendEnvelope(
         remoteEndpointId: endpoint,
         bytes: wire,
-        allowRelay: peer.allowRelay,
+        allowRelay: allowRelay,
         directAddresses: hints,
       );
       result = await (hints.isEmpty
@@ -668,7 +677,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
         result = await _bridge.sendEnvelope(
           remoteEndpointId: endpoint,
           bytes: retry,
-          allowRelay: peer.allowRelay,
+          allowRelay: allowRelay,
           directAddresses: const <String>[],
         );
       } on TransportSendCancelled {
@@ -684,8 +693,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     final path = result.relayed
         ? TransportPathKind.relayed
         : TransportPathKind.direct;
-    if (path == TransportPathKind.relayed &&
-        (!_relayEnabled || !peer.allowRelay)) {
+    if (result.relayed && !allowRelay) {
       throw StateError('Iroh relay use is disabled for this contact.');
     }
     final actualRoute = RouteCandidate(

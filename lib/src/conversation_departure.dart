@@ -312,6 +312,7 @@ extension _ConversationDeparture on MessengerController {
 
   Future<void> _handleGroupLeave(RelayEnvelope envelope) async {
     final owner = _directInboxOwner;
+    final generation = _contactApprovalGeneration;
     final profile = appModeOwner;
     final me = identity;
     final id = envelope.conversationId;
@@ -328,10 +329,21 @@ extension _ConversationDeparture on MessengerController {
     final sender = _departurePeer(group, device);
     if (sender == null || sender.accountId != envelope.senderAccountId) return;
     final grant = group.accountOf(device);
-    bool current() =>
-        _membershipSession(owner) &&
-        _directInboxCurrent(owner, envelope) &&
-        _composeOwner(profile, me);
+    void requireSession() {
+      // The inbox survives a same-profile reload. Its signed journal and
+      // membership writer do not. Keep this lease for the reopened owner.
+      if (!identical(generation, _contactApprovalGeneration)) {
+        throw StateError('The profile changed during group departure.');
+      }
+    }
+
+    bool current() {
+      requireSession();
+      return _membershipSession(owner) &&
+          _directInboxCurrent(owner, envelope) &&
+          _composeOwner(profile, me);
+    }
+
     final decoded = await _crypto.decryptMessage(
       contact: sender,
       envelope: envelope,
@@ -356,6 +368,11 @@ extension _ConversationDeparture on MessengerController {
         ? await _departureAdmission(group, device)
         : null;
     if (!current()) return;
+    if (group.ownerDeviceId == me.deviceId &&
+        _groupHistoryService?.loadedMembershipAhead(group) == true) {
+      await _adoptMembershipHead(id);
+      if (!current()) return;
+    }
     final live = _groupById(id);
     if (live == null ||
         live.createdAt != group.createdAt ||
@@ -389,12 +406,16 @@ extension _ConversationDeparture on MessengerController {
     );
     if (action == GroupDeparture.signed) {
       _reachability.noteAnySignal(device, at: envelope.createdAt);
-      _memberLeft(
+      // The sender retires its ticket on transport acceptance. Do not mark
+      // the inbound leave seen until the owner's signed change and retry
+      // queue are durable. A failed write must reach the leased inbox.
+      await _recordDeparture(
         live,
         device,
         envelope.createdAt,
         expectedAdmission: verified,
       );
+      requireSession();
       return;
     }
     if (action != GroupDeparture.legacy) return;

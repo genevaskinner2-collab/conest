@@ -106,6 +106,47 @@ pub extern "C" fn conest_conversation_aggregate_v1(mask: u8) -> i32 {
     conest_core::conversation::aggregate(mask).map_or(-1, i32::from)
 }
 
+/// Return the number of ordered local ordinals written to the front of
+/// the page, or -1 to discard the entire read projection.
+///
+/// # Safety
+/// The caller lends a writable, aligned array of `count` initialized u16s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_conversation_read_rows_v1(
+    rows: *mut u16,
+    count: usize,
+    group: u8,
+) -> i32 {
+    use conest_core::conversation::{DELIVERY_BATCH, read_rows};
+    if rows.is_null() || !rows.is_aligned() || !(1..=DELIVERY_BATCH).contains(&count) || group > 1 {
+        return -1;
+    }
+    // SAFETY: count and alignment checked above. The exclusive borrow
+    // ends before returning to the synchronous caller.
+    let facts = unsafe { std::slice::from_raw_parts_mut(rows, count) };
+    read_rows(facts, group != 0).map_or(-1, |n| n as i32)
+}
+
+#[cfg(test)]
+#[test]
+fn read_pages_validate_the_borrow_and_compact_in_place() {
+    let mut words = [11, 0, 40, 56, 75, 107];
+    let data = words.as_mut_ptr();
+    // SAFETY: all invalid probes are rejected before borrowing. The valid
+    // call uses exactly the six initialized words in the array.
+    unsafe {
+        assert_eq!(
+            conest_conversation_read_rows_v1(std::ptr::null_mut(), 1, 0),
+            -1
+        );
+        assert_eq!(conest_conversation_read_rows_v1(data, 0, 0), -1);
+        assert_eq!(conest_conversation_read_rows_v1(data, 513, 0), -1);
+        assert_eq!(conest_conversation_read_rows_v1(data, 6, 2), -1);
+        assert_eq!(conest_conversation_read_rows_v1(data, 6, 1), 3);
+    }
+    assert_eq!(&words[..3], &[0, 2, 5]);
+}
+
 /// # Safety
 /// Caller provides a readable buffer of `count` one-byte delivery facts.
 /// The buffer may be null for a single-row change with `count == 0`.
@@ -246,6 +287,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notice_versions_agree_on_exact_windows_and_legacy_tie_fallback() {
+        let tied = [2, 2, 2, 2, 2, 2];
+        let later = [3, 3, 2, 4, 4, 2, 5, 5, 2, 6, 6, 2, 7, 7, 2];
+        let mut state = [0; conest_core::conversation::NOTICE_STATE];
+        let mut old = state;
+        // SAFETY: the two disjoint states and complete triples are live.
+        unsafe {
+            let mut run = |ptr, count| conest_notification_tail_v2(ptr, count, state.as_mut_ptr());
+            assert_eq!(run(std::ptr::null(), 1), -1);
+            assert_eq!(run(tied.as_ptr(), 513), -1);
+            assert_eq!(run(tied.as_ptr(), 2), 2);
+            assert_eq!(
+                conest_notification_tail_v1(tied.as_ptr(), 2, old.as_mut_ptr()),
+                0
+            );
+            assert_eq!(run(later.as_ptr(), 5), 1);
+            assert_eq!(state[0], 7);
+            assert_eq!(state[6], 3);
+            assert_eq!(state[14], 7);
+        }
+    }
+
+    #[test]
     fn delivery_buffers_are_bounded_and_preserve_wire_order() {
         let mut rows = [7, 7, 92, 28, 24, 88];
         let ptr = rows.as_mut_ptr();
@@ -349,7 +413,26 @@ pub unsafe extern "C" fn conest_notification_tail_v1(
     count: usize,
     state: *mut i64,
 ) -> i32 {
-    use conest_core::conversation::{NOTICE_BATCH, NOTICE_STATE, notification_tail};
+    // SAFETY: both versions take the same two caller-owned buffers.
+    match unsafe { conest_notification_tail_v2(rows, count, state) } {
+        2 => 0,
+        result => result,
+    }
+}
+
+/// 1 for an exact tail, 2 to continue an unresolved tie, 0 to use the
+/// mixed timeline comparator, -1 for invalid input.
+///
+/// # Safety
+/// Caller provides 3 * count initialized words and a separate, exclusive
+/// initialized NOTICE_STATE-word buffer for this synchronous invocation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_notification_tail_v2(
+    rows: *const i64,
+    count: usize,
+    state: *mut i64,
+) -> i32 {
+    use conest_core::conversation::{NOTICE_BATCH, NOTICE_STATE, NoticeWindow, notice_window};
     if rows.is_null()
         || state.is_null()
         || !rows.is_aligned()
@@ -362,7 +445,12 @@ pub unsafe extern "C" fn conest_notification_tail_v1(
     let rows = unsafe { std::slice::from_raw_parts(rows.cast::<[i64; 3]>(), count) };
     // SAFETY: exclusive fixed-size state buffer guaranteed by caller.
     let summary = unsafe { &mut *state.cast::<[i64; NOTICE_STATE]>() };
-    notification_tail(rows, summary).map_or(-1, i32::from)
+    match notice_window(rows, summary) {
+        Some(NoticeWindow::Mixed) => 0,
+        Some(NoticeWindow::Exact) => 1,
+        Some(NoticeWindow::Tied) => 2,
+        None => -1,
+    }
 }
 
 #[unsafe(no_mangle)]

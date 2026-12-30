@@ -152,7 +152,8 @@ final class HistoryOrder<T extends Object> {
   static const _minRows = 512;
   static const _maxRows = 100000;
   static const _maxSources = 8;
-  static const _maxPending = 51;
+  static const _pageWithLookahead = 51;
+  static const _maxPending = _pageWithLookahead;
   static bool get isNative => _native != null;
   static bool get hasNativeTies => _native?.ties != null;
 
@@ -160,12 +161,24 @@ final class HistoryOrder<T extends Object> {
   // timestamps, ids, bodies or strong conversation references survive a call.
   final _sources = <_Projection<T>>[];
 
-  void clear() => _sources.clear();
+  // Keep the most recent short page separate. A burst of small chats must
+  // never evict a 100,000-row order. At most 511 ordinals and tie flags.
+  _Projection<T>? _short;
+
+  void clear() {
+    _sources.clear();
+    _short = null;
+  }
 
   /// Only delivery state and route metadata changed. Identifiers, timing
   /// keys, filters and ordinals are identical even for pending appends.
   void receipted(List<T> previous, List<T> next) {
     if (previous.length != next.length) return;
+    final short = _short;
+    if (short != null && identical(short.owner.target, previous)) {
+      short.owner = WeakReference(next);
+      return;
+    }
     for (final item in _sources) {
       if (identical(item.owner.target, previous)) {
         item.owner = WeakReference(next);
@@ -278,6 +291,28 @@ final class HistoryOrder<T extends Object> {
     if (_sources.length == _maxSources) _sources.removeAt(0);
     _sources.add(item);
     return item;
+  }
+
+  _Projection<T>? _shortPage(List<T> rows, int? oldest, int? before) {
+    if (!hasNativeTies) return null;
+    final held = _short;
+    if (held != null && identical(held.owner.target, rows)) {
+      final floor = held.floor;
+      if (floor == null || (oldest != null && oldest >= floor)) return held;
+    }
+    // A cold continuation may need only the last few rows. A sparse
+    // source may need no order at all. In either case keep the bounded
+    // scan, which still checks every interior row regardless of its order.
+    if (before != null) return null;
+    bool eligible(T row) {
+      final at = timestamp(row);
+      return at != null && (oldest == null || at > oldest);
+    }
+
+    if (!eligible(rows.first) && !eligible(rows.last)) return null;
+    final built = _build(rows, oldest);
+    if (built.order.length >= _pageWithLookahead) _short = built;
+    return built;
   }
 
   // Only an equal-time run touched by a page or its cursor needs ids.
@@ -441,14 +476,20 @@ final class HistoryOrder<T extends Object> {
     if (!enabled ||
         !immutable ||
         (cachedOnly && _sources.isEmpty) ||
-        rows.length < _minRows ||
+        (rows.length < _minRows &&
+            (cachedOnly ||
+                !distinct ||
+                limit != _pageWithLookahead ||
+                rows.length <= limit)) ||
         rows.length > _maxRows ||
         limit <= 0 ||
         limit > 512 ||
         !isNative) {
       return null;
     }
-    final index = _projection(rows, oldest, cachedOnly: cachedOnly);
+    final index = rows.length < _minRows
+        ? _shortPage(rows, oldest, before)
+        : _projection(rows, oldest, cachedOnly: cachedOnly);
     if (index == null) return null;
     final order = index.order;
     var low = 0;

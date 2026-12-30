@@ -321,12 +321,12 @@ DateTime monotonicNow() => _monotonicBase.add(_monotonicWatch.elapsed);
 
 class NetworkLimiter {
   NetworkLimiter(
-    this.budget, {
+    LimiterBudget budget, {
     DateTime Function()? now,
     LimiterTimerFactory? timer,
-  }) : _now = now ?? monotonicNow,
+  }) : _budget = budget,
+       _now = now ?? monotonicNow,
        _timerFactory = timer ?? Timer.new,
-       _gap = budget.gap,
        _tokens = budget.burst.toDouble() {
     _refilledAt = _now();
   }
@@ -336,16 +336,23 @@ class NetworkLimiter {
   @visibleForTesting
   bool get usesMonotonicClockForTesting => identical(_now, monotonicNow);
 
-  final LimiterBudget budget;
+  LimiterBudget _budget;
+  LimiterBudget get budget => _budget;
   final DateTime Function() _now;
   final LimiterTimerFactory _timerFactory;
 
-  Duration _gap;
+  // Keep the provider's penalty independent of a slower configured pace.
+  Duration _throttle = Duration.zero;
+  Duration get _gap => _throttle > budget.gap ? _throttle : budget.gap;
+  bool get isThrottled => _throttle > Duration.zero;
   double _tokens;
   late DateTime _refilledAt;
   DateTime? _restUntil;
   final _spent = ListQueue<(DateTime, int)>();
   int _spentCost = 0;
+  // Only accounts with selectable quota windows retain a longer history.
+  // A row contains no message, account or network identifiers.
+  ({int capacity, Duration window, ListQueue<(DateTime, int)> rows})? _history;
   final _queue = ListQueue<_Waiter>();
 
   /// The cost of everything waiting (kept in step with [_queue]).
@@ -361,6 +368,66 @@ class NetworkLimiter {
   // account before completion would let the next sign-in forget that wait.
   int _running = 0;
   bool get hasOutstandingTurns => _running != 0 || _queue.isNotEmpty;
+
+  /// Eviction must not discard charges that are outside the current short
+  /// window but still count when the same account returns to a longer one.
+  bool get hasQuotaDebt {
+    final history = _history;
+    if (history == null) return usedShare > 0;
+    return history.rows.isNotEmpty &&
+        history.rows.last.$1.isAfter(_now().subtract(history.window));
+  }
+
+  /// Keep one live limiter, including its wait, pending turns and late
+  /// provider callbacks, while changing the same account's quota window.
+  void _changeQuota(LimiterBudget next) {
+    final history = _history;
+    if (history == null ||
+        (budget.window == next.window &&
+            budget.quota == next.quota &&
+            budget.burst == next.burst &&
+            budget.gap == next.gap)) {
+      return;
+    }
+    final now = _now();
+    _sane(now);
+    _refill(now);
+    final retained = history.rows;
+    final cutoff = now.subtract(history.window);
+    while (retained.isNotEmpty && !retained.first.$1.isAfter(cutoff)) {
+      retained.removeFirst();
+    }
+    final gap = _throttle > next.gap ? _throttle : next.gap;
+    final plan = MeshOwner.quotaChange(
+      rows: [
+        for (final (at, cost) in retained)
+          (now.difference(at).inMicroseconds, cost),
+      ],
+      gap: gap.inMicroseconds,
+      burst: next.burst,
+      quota: next.quota!,
+      window: next.window.inMicroseconds,
+      tokens: _tokens,
+    );
+    // At most the newest full quota can affect the next release. Rebuild
+    // that suffix only, preserving exact timestamps and any partial row.
+    final carry = <(DateTime, int)>[];
+    var left = plan.spent;
+    for (var i = retained.length - 1; i >= 0 && left > 0; i--) {
+      final (at, cost) = retained.elementAt(i);
+      final units = cost < left ? cost : left;
+      carry.add((at, units));
+      left -= units;
+    }
+    if (left != 0) throw StateError('Incomplete quota history');
+    _budget = next;
+    _tokens = plan.tokens;
+    _spentCost = plan.spent;
+    _spent
+      ..clear()
+      ..addAll(carry.reversed);
+    _recheckQueue(now);
+  }
 
   /// A single immediately available turn does not prove that the entire
   /// burst has refilled. Observing this never changes a rest or refill time.
@@ -387,6 +454,17 @@ class NetworkLimiter {
     final rest = _restUntil = _boundedRest(now);
     if (_refilledAt.isAfter(now)) {
       _refilledAt = rest != null && rest.isAfter(now) ? rest : now;
+    }
+    final retained = _history?.rows;
+    if (retained != null &&
+        retained.isNotEmpty &&
+        retained.last.$1.isAfter(now)) {
+      final adjusted = [
+        for (final (at, cost) in retained) (at.isAfter(now) ? now : at, cost),
+      ];
+      retained
+        ..clear()
+        ..addAll(adjusted);
     }
     if (_spent.isEmpty) return;
     var future = 0;
@@ -673,12 +751,16 @@ class NetworkLimiter {
 
   /// A send went through: the gap eases back towards the budget's.
   void succeeded() {
-    if (_gap <= budget.gap) return;
+    if (_throttle == Duration.zero) return;
+    if (_throttle <= budget.gap) {
+      _throttle = Duration.zero;
+      return;
+    }
     final now = _now();
     _sane(now);
     _refill(now);
     final eased = _gap * 3 ~/ 4;
-    _gap = eased < budget.gap ? budget.gap : eased;
+    _throttle = eased > budget.gap ? eased : Duration.zero;
     _arm();
   }
 
@@ -703,10 +785,14 @@ class NetworkLimiter {
           ? _gap
           : const Duration(milliseconds: 250);
       final doubled = base * 2;
-      _gap = doubled > budget.maxGap ? budget.maxGap : doubled;
+      _throttle = doubled > budget.maxGap ? budget.maxGap : doubled;
       // The slower pace starts now, not after the burst left in the bucket.
       _tokens = 0;
     }
+    _recheckQueue(now);
+  }
+
+  void _recheckQueue(DateTime now) {
     // Sends that cannot get their turn before their deadline give way now.
     final earliest = _earliest(now, 1);
     for (final waiter in List.of(_queue)) {
@@ -829,9 +915,15 @@ class NetworkLimiter {
       _tokens = _tokens >= 1 ? _tokens - 1 : 0;
     }
     if (budget.quota != null) {
+      var row = (now, cost);
+      final history = _history;
+      if (history != null) {
+        if (history.rows.length == history.capacity) history.rows.removeFirst();
+        history.rows.addLast(row);
+      }
       _spentCost += cost;
       if (_spent.isNotEmpty && _spent.last.$1 == now) {
-        cost += _spent.removeLast().$2;
+        row = (now, cost + _spent.removeLast().$2);
       } else if (_spent.length == 4096) {
         // Bound memory without discarding live debt or repeatedly moving
         // one growing oldest bucket. Adjacent pairs expire at the later
@@ -842,7 +934,7 @@ class NetworkLimiter {
           _spent.addLast((second.$1, first.$2 + second.$2));
         }
       }
-      _spent.addLast((now, cost));
+      _spent.addLast(row);
     }
   }
 
@@ -914,10 +1006,50 @@ class LimiterBook {
 
   int get length => _limiters.length;
 
-  NetworkLimiter forAccount(String key, LimiterBudget budget) {
-    final existing = _limiters.remove(key);
-    if (existing != null) return _limiters[key] = existing;
+  /// [retainFor] opts into switching message quotas on the same account.
+  /// Its quota and window cover all policies selectable by that account.
+  NetworkLimiter forAccount(
+    String key,
+    LimiterBudget budget, {
+    LimiterBudget? retainFor,
+  }) {
+    final existing = _limiters[key];
+    if (retainFor != null) {
+      final capacity = retainFor.quota ?? 0;
+      final quota = budget.quota ?? 0;
+      if (budget.costInBytes ||
+          budget.gap <= Duration.zero ||
+          budget.burst < 1 ||
+          budget.burst > MeshOwner.maxProjection ||
+          quota < 1 ||
+          quota > capacity ||
+          capacity > MeshOwner.maxProjection ||
+          budget.window <= Duration.zero ||
+          budget.window > retainFor.window) {
+        throw ArgumentError('Invalid quota history');
+      }
+      if (existing != null) {
+        final history = existing._history;
+        if (history == null ||
+            history.capacity != capacity ||
+            history.window != retainFor.window) {
+          throw StateError('Changed quota history bounds');
+        }
+        existing._changeQuota(budget);
+      }
+    }
+    if (existing != null) {
+      _limiters.remove(key);
+      return _limiters[key] = existing;
+    }
     final limiter = NetworkLimiter(budget, now: _now);
+    if (retainFor != null) {
+      limiter._history = (
+        capacity: retainFor.quota!,
+        window: retainFor.window,
+        rows: ListQueue(),
+      );
+    }
     _limiters[key] = limiter;
     while (_limiters.length > maxLimiters) {
       final oldest = _limiters.keys.first;

@@ -7,8 +7,10 @@ import 'dart:collection';
 
 import 'telegram_content_access.dart';
 import 'telegram_inbox.dart';
+import 'telegram_message_update.dart';
 import 'telegram_outbox.dart';
 import 'telegram_poll.dart';
+import 'telegram_positions.dart';
 import 'telegram_posting.dart';
 import 'telegram_photo.dart';
 import 'telegram_spoilers.dart';
@@ -42,8 +44,13 @@ int? tdDecimalInt(Object? value) {
 }
 
 String tdText(Object? value, int limit) {
-  if (value is! String) return '';
-  return value.length <= limit ? value : value.substring(0, limit);
+  if (value is! String || limit <= 0) return '';
+  if (value.length <= limit) return value;
+  // TDLib counts UTF-16 units. Leave out a character that straddles the cap.
+  final split =
+      value.codeUnitAt(limit - 1) & 0xfc00 == 0xd800 &&
+      value.codeUnitAt(limit) & 0xfc00 == 0xdc00;
+  return value.substring(0, split ? limit - 1 : limit);
 }
 
 enum TgChatKind { private, group, channel, secret, saved, other }
@@ -86,7 +93,7 @@ class TgFile {
 
   bool get downloaded => path != null;
 
-  TgFile withProgress(Map<String, dynamic> file) {
+  TgFile withProgress(Map<Object?, Object?> file) {
     final local = file['local'];
     final completed = local is Map && local['is_downloading_completed'] == true;
     final rawPath = local is Map ? local['path'] : null;
@@ -96,26 +103,33 @@ class TgFile {
             !rawPath.contains('\u0000')
         ? rawPath
         : '';
+    final nextSize = tdDecimalInt(file['size']) ?? size;
+    final nextPath = completed && localPath.isNotEmpty ? localPath : null;
+    final active = local is Map && local['is_downloading_active'] == true;
+    final bytes = local is Map
+        ? (tdDecimalInt(local['downloaded_size']) ?? 0)
+        : 0;
+    if (size == nextSize &&
+        path == nextPath &&
+        downloading == active &&
+        downloadedBytes == bytes) {
+      return this;
+    }
     return TgFile(
       id: id,
       name: name,
-      size: tdInt(file['size']) ?? size,
-      path: completed && localPath.isNotEmpty ? localPath : null,
-      downloading: local is Map && local['is_downloading_active'] == true,
-      downloadedBytes: local is Map
-          ? (tdInt(local['downloaded_size']) ?? 0)
-          : 0,
+      size: nextSize,
+      path: nextPath,
+      downloading: active,
+      downloadedBytes: bytes,
     );
   }
 
   static TgFile? parse(Object? json, {String name = ''}) {
     if (json is! Map) return null;
-    final id = tdInt(json['id']);
-    if (id == null) return null;
-    return TgFile(
-      id: id,
-      name: tdText(name, 255),
-    ).withProgress(Map<String, dynamic>.from(json));
+    final id = tdDecimalInt(json['id']);
+    if (id == null || id <= 0) return null;
+    return TgFile(id: id, name: tdText(name, 255)).withProgress(json);
   }
 }
 
@@ -182,25 +196,8 @@ class TgContent {
   Object get revision =>
       file == null ? this : (_fileRevisions[this] ??= Object());
 
-  TgContent withFile(TgFile? next, {bool? listened, bool? viewed}) {
-    final updated = TgContent(
-      kind,
-      text: text,
-      file: next,
-      typeName: typeName,
-      captionAboveMedia: captionAboveMedia,
-      poll: poll,
-      spoilers: spoilers,
-      mediaSpoiler: mediaSpoiler,
-      listened: listened ?? this.listened,
-      viewed: viewed ?? this.viewed,
-      secret: secret,
-    );
-    if (next != null && next.id == file?.id && next.name == file?.name) {
-      _fileRevisions[updated] = revision;
-    }
-    return updated;
-  }
+  TgContent withFile(TgFile? next, {bool? listened, bool? viewed}) =>
+      _FileSnapshot(this, next, listened, viewed);
 
   static TgContent parse(Object? json) {
     if (json is! Map) return const TgContent(TgContentKind.other);
@@ -360,6 +357,35 @@ class TgContent {
   }
 }
 
+// The first snapshot obtains an opaque revision from its source. Carry just
+// the token forward, avoiding weak table writes on every progress event and
+// keeping the extra field off ordinary text rows.
+final class _FileSnapshot extends TgContent {
+  _FileSnapshot(TgContent prior, TgFile? next, bool? listened, bool? viewed)
+    : _revision = next == null
+          ? null
+          : next.id == prior.file?.id && next.name == prior.file?.name
+          ? prior.revision
+          : Object(),
+      super(
+        prior.kind,
+        text: prior.text,
+        file: next,
+        typeName: prior.typeName,
+        captionAboveMedia: prior.captionAboveMedia,
+        poll: prior.poll,
+        spoilers: prior.spoilers,
+        mediaSpoiler: prior.mediaSpoiler,
+        listened: listened ?? prior.listened,
+        viewed: viewed ?? prior.viewed,
+        secret: prior.secret,
+      );
+
+  final Object? _revision;
+  @override
+  Object get revision => _revision ?? this;
+}
+
 /// Where a sent message got to.
 enum TgSendState { sent, sending, failed }
 
@@ -371,6 +397,7 @@ class TgMessage {
     required this.outgoing,
     required this.content,
     this.senderId = 0,
+    this.senderIsChat = false,
     this.senderName = '',
     this.replyToId,
     this.editedAt,
@@ -389,6 +416,7 @@ class TgMessage {
   final bool outgoing;
   final TgContent content;
   final int senderId;
+  final bool senderIsChat;
   final String senderName;
   final int? replyToId;
   final DateTime? editedAt;
@@ -409,6 +437,30 @@ class TgMessage {
   bool get canBeSaved => _canBeSaved != false;
   bool get saveGranted => _canBeSaved == true;
 
+  /// Each message owns its display name even when several share a transfer.
+  TgMessage withFileProgress(TgFile next) {
+    final prior = content.file;
+    if (prior == null ||
+        prior.id != next.id ||
+        prior.size == next.size &&
+            prior.path == next.path &&
+            prior.downloading == next.downloading &&
+            prior.downloadedBytes == next.downloadedBytes) {
+      return this;
+    }
+    final file = prior.name == next.name
+        ? next
+        : TgFile(
+            id: next.id,
+            name: prior.name,
+            size: next.size,
+            path: next.path,
+            downloading: next.downloading,
+            downloadedBytes: next.downloadedBytes,
+          );
+    return copyWith(content: content.withFile(file));
+  }
+
   TgMessage copyWith({
     int? id,
     TgContent? content,
@@ -427,6 +479,7 @@ class TgMessage {
         ? content.withFile(null)
         : content ?? this.content,
     senderId: senderId,
+    senderIsChat: senderIsChat,
     senderName: senderName ?? this.senderName,
     replyToId: replyToId,
     editedAt: editedAt ?? this.editedAt,
@@ -474,6 +527,28 @@ class TgMessage {
     return (counts, mine);
   }
 
+  /// New messages and dialog previews share TDLib's live message shape.
+  /// A preview also has to belong to the independently supplied chat.
+  static TgMessage? live(Object? json, {int? destination}) {
+    if (json is! Map ||
+        json['@type'] != 'message' ||
+        json['is_outgoing'] is! bool ||
+        json['content'] is! Map) {
+      return null;
+    }
+    final chat = tdDecimalInt(json['chat_id']) ?? 0;
+    final plan = TelegramMessageUpdate.decide(
+      kind: TelegramUpdateKind.preview,
+      destination: destination ?? chat,
+      chat: chat,
+      id: tdDecimalInt(json['id']) ?? 0,
+      outgoing: json['is_outgoing'] == true,
+      sendingState: json['sending_state'],
+      scheduled: json['scheduling_state'] != null,
+    );
+    return plan.accepted ? parse(json) : null;
+  }
+
   static TgMessage? parse(Object? json) {
     if (json is! Map) return null;
     final id = tdInt(json['id']);
@@ -481,8 +556,10 @@ class TgMessage {
     final date = tdInt(json['date']);
     if (id == null || chatId == null || date == null) return null;
     final sender = json['sender_id'];
+    final senderIsChat =
+        sender is Map && sender['@type'] == 'messageSenderChat';
     final senderId = sender is Map
-        ? (tdInt(sender['user_id']) ?? tdInt(sender['chat_id']) ?? 0)
+        ? tdDecimalInt(sender[senderIsChat ? 'chat_id' : 'user_id']) ?? 0
         : 0;
     final reply = json['reply_to'];
     int? replyId;
@@ -518,6 +595,7 @@ class TgMessage {
           ? content.withFile(null)
           : content,
       senderId: senderId,
+      senderIsChat: senderIsChat,
       replyToId: replyId == null || replyId == 0 ? null : replyId,
       editedAt: editedAt,
       reactions: counts,
@@ -708,7 +786,7 @@ class TgChat {
   TgChat({
     required this.id,
     required this.title,
-    required this.kind,
+    required TgChatKind kind,
     this.userId = 0,
     this.supergroupId = 0,
     this.basicGroupId = 0,
@@ -719,12 +797,23 @@ class TgChat {
     this.pinned = false,
     this.muted = false,
     this.hasProtectedContent = false,
-  }) : _orders = orders,
+  }) : _kind = kind,
+       _orders = orders,
        _permissions = canPost ? TelegramPosting.all : 0;
 
   final int id;
   String title;
-  final TgChatKind kind;
+  TgChatKind _kind;
+  TgChatKind get kind => _kind;
+
+  /// A private chat can precede getMe and its snapshot need not be repeated.
+  /// Keep its live positions and history, but retire private read receipts.
+  void confirmSavedMessages(int actor) {
+    if (actor <= 0 || actor != userId || kind != TgChatKind.private) return;
+    _kind = TgChatKind.saved;
+    _lastOutboxMarker = 0;
+    if (title.isEmpty) title = 'Saved Messages';
+  }
 
   /// The other person in a private chat.
   final int userId;
@@ -948,7 +1037,7 @@ class TgChat {
     TgChat? previous,
   }) {
     if (json is! Map) return null;
-    final id = tdInt(json['id']);
+    final id = tdDecimalInt(json['id']);
     if (id == null) return null;
     final type = json['type'];
     var kind = TgChatKind.other;
@@ -956,7 +1045,7 @@ class TgChat {
     if (type is Map) {
       switch (type['@type']) {
         case 'chatTypePrivate':
-          userId = tdInt(type['user_id']) ?? 0;
+          userId = tdDecimalInt(type['user_id']) ?? 0;
           kind = userId == selfUserId && selfUserId != 0
               ? TgChatKind.saved
               : TgChatKind.private;
@@ -983,13 +1072,12 @@ class TgChat {
       supergroupId: type is Map && type['@type'] == 'chatTypeSupergroup'
           ? tdDecimalInt(type['supergroup_id']) ?? 0
           : 0,
-      lastMessage: TgMessage.parse(json['last_message']),
+      lastMessage: TgMessage.live(json['last_message'], destination: id),
       muted: _muted(json['notification_settings']),
       hasProtectedContent: json.containsKey('has_protected_content')
           ? json['has_protected_content'] != false
           : previous?.hasProtectedContent == true,
     );
-    if (chat.lastMessage?.scheduled == true) chat.lastMessage = null;
     chat._defaults = TelegramPosting.mask(permissions);
     chat._permissions = TelegramPosting.decide(
       chat._defaults,
@@ -1010,12 +1098,7 @@ class TgChat {
     chat.applyInbox(json);
     chat.applyOutbox(json);
     chat.applyActivity(json, snapshot: true);
-    final positions = json['positions'];
-    if (positions is List) {
-      for (final position in positions.take(64)) {
-        chat.applyPosition(position);
-      }
-    }
+    chat.replacePositions(json['positions']);
     return chat;
   }
 
@@ -1025,42 +1108,93 @@ class TgChat {
   static Map<String, Object> listJson(String list, {TgFolder? folder}) {
     if (list == 'main') return {'@type': 'chatListMain'};
     if (list == 'archive') return {'@type': 'chatListArchive'};
-    if (folder == null || folder.id <= 0 || folder.key != list) {
+    if (folder == null ||
+        TgFolder.validId(folder.id) == null ||
+        folder.key != list) {
       throw ArgumentError('Invalid Telegram folder.');
     }
     return {'@type': 'chatListFolder', 'chat_folder_id': folder.id};
   }
 
-  /// The list key of a TDLib `ChatList` object, or null for one not shown.
-  static String? listKey(Object? list) {
+  static int? _listId(Object? list) {
     if (list is! Map) return null;
     return switch (list['@type']) {
-      'chatListMain' => 'main',
-      'chatListArchive' => 'archive',
-      'chatListFolder' => 'folder:${tdInt(list['chat_folder_id']) ?? 0}',
+      'chatListMain' => 0,
+      'chatListArchive' => -1,
+      'chatListFolder' => TgFolder.validId(list['chat_folder_id']),
       _ => null,
     };
   }
 
-  void applyPosition(Object? position) {
-    if (position is! Map) return;
-    final key = listKey(position['list']);
-    if (key == null) return;
-    final order = tdInt(position['order']) ?? 0;
+  static String _listName(int id) => switch (id) {
+    0 => 'main',
+    -1 => 'archive',
+    _ => 'folder:$id',
+  };
+
+  /// The list key of a TDLib `ChatList` object, or null for one not shown.
+  static String? listKey(Object? list) {
+    final id = _listId(list);
+    return id == null ? null : _listName(id);
+  }
+
+  bool applyPosition(Object? position) =>
+      _positions([position], replace: false);
+
+  // An absent field on an older snapshot conveys no position information.
+  // An explicit empty list removes all of this chat's existing positions.
+  bool replacePositions(Object? positions) =>
+      positions is List && _positions(positions, replace: true);
+
+  bool _positions(List<Object?> updates, {required bool replace}) {
+    if (updates.length > TelegramPositions.maxLists ||
+        orders.length > TelegramPositions.maxLists) {
+      return false;
+    }
+    final rows = <TelegramPosition>[];
+    for (final entry in orders.entries) {
+      final key = entry.key;
+      final list = switch (key) {
+        'main' => 0,
+        'archive' => -1,
+        _ when key.startsWith('folder:') => TgFolder.validId(key.substring(7)),
+        _ => null,
+      };
+      if (list == null) return false;
+      rows.add((list: list, order: entry.value, pinned: pinnedIn(key)));
+    }
+    final prior = rows.length;
+    for (final position in updates) {
+      if (position is! Map) return false;
+      final list = _listId(position['list']);
+      final order = tdDecimalInt(position['order']);
+      final pin = position['is_pinned'];
+      if (list == null || order == null || pin != null && pin is! bool) {
+        return false;
+      }
+      rows.add((list: list, order: order, pinned: order > 0 && pin == true));
+    }
+    final changes = TelegramPositions.changes(rows, prior, replace: replace);
+    if (changes == null || changes.isEmpty) return false;
     if (orders is! _TdPositions) orders = Map.of(orders);
-    if (order == 0) {
-      orders.remove(key);
-    } else {
-      orders[key] = order;
+    for (final index in changes) {
+      final row = rows[index];
+      final key = _listName(row.list);
+      if (index < prior) {
+        orders.remove(key);
+      } else {
+        orders[key] = row.order;
+      }
+      final pin = index >= prior && row.pinned;
+      if (key == 'main') {
+        pinned = pin;
+      } else if (pin) {
+        (_otherPins ??= {}).add(key);
+      } else {
+        _otherPins?.remove(key);
+      }
     }
-    final pin = order > 0 && position['is_pinned'] == true;
-    if (key == 'main') {
-      pinned = pin;
-    } else if (pin) {
-      (_otherPins ??= {}).add(key);
-    } else {
-      _otherPins?.remove(key);
-    }
+    return true;
   }
 }
 
@@ -1072,11 +1206,18 @@ class TgFolder {
 
   String get key => 'folder:$id';
 
+  static int? validId(Object? value) {
+    final id = tdDecimalInt(value);
+    return id == null || id <= 0 || id > 0x7fffffff ? null : id;
+  }
+
   static TgFolder? parse(Object? json) {
     if (json is! Map) return null;
-    final id = tdInt(json['id']);
+    final id = validId(json['id']);
     if (id == null) return null;
-    final name = json['title'];
+    // TDLib sends a chatFolderName wrapping formattedText. Keep the older
+    // title representation for cached snapshots and older libraries.
+    final name = json['name'] ?? json['title'];
     final title = name is Map
         ? tdText(name['text'] is Map ? name['text']['text'] : name['text'], 64)
         : tdText(name, 64);

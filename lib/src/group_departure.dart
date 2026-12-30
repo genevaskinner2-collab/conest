@@ -85,49 +85,65 @@ abstract final class GroupDepartureCore {
     required bool sibling,
     required bool suspended,
   }) {
-    // Older libraries and unusually large signed histories use the original
-    // rules. Never truncate a grant or split the decision at the ABI bound.
-    final check = rows.isEmpty || rows.length > _maxBatch ? null : _native;
+    final check = _native;
     if (check == null) {
       return compatibility(rows, sibling: sibling, suspended: suspended);
     }
-    final count = rows.length * _width;
-    final buffer = calloc<Uint16>(count);
+    if (rows.isEmpty) {
+      return suspended
+          ? _provisional
+          : const (verdict: GroupDepartureVerdict.checkSelected, selected: []);
+    }
+    // Rust evaluates every transition independently and marks each
+    // required checkpoint. One denial anywhere invalidates the entire
+    // grant. A provisional batch contributes no checkpoints, so defer
+    // that verdict until the final batch, even when it comes first.
+    final capacity = rows.length > _maxBatch ? _maxBatch : rows.length;
+    final buffer = calloc<Uint16>(capacity * _width);
     try {
-      final words = buffer.asTypedList(count);
-      for (final (i, row) in rows.indexed) {
-        final bits =
-            row.parents |
-            row.eligible |
-            row.pinned |
-            row.projected |
-            row.automatic |
-            row.left;
-        if (bits < 0 || bits > 0xffff) return _denied;
-        final start = i * _width;
-        words[start] = row.parents;
-        words[start + 1] = row.eligible;
-        words[start + 2] = row.pinned;
-        words[start + 3] = row.projected;
-        words[start + 4] = row.automatic;
-        words[start + 5] = row.left;
-        words[start + 6] =
-            (row.direct ? 1 : 0) |
-            (row.repaired ? 2 : 0) |
-            (row.revoked ? 4 : 0);
-      }
+      final words = buffer.asTypedList(capacity * _width);
       final flags = (sibling ? 1 : 0) | (suspended ? 2 : 0);
-      final result = check(buffer, count, flags);
-      if (result == 1) return suspended ? _provisional : _denied;
-      if (result != 0) return _denied;
       final selected = <int>[];
-      for (var i = 0; i < rows.length; i++) {
-        final bit = words[i * _width + 7];
-        if (bit == 0) continue;
-        if (bit != 1 || !(rows[i].direct || rows[i].repaired)) return _denied;
-        selected.add(i);
+      for (var offset = 0; offset < rows.length; offset += capacity) {
+        final remaining = rows.length - offset;
+        final count = remaining < capacity ? remaining : capacity;
+        for (var i = 0; i < count; i++) {
+          final row = rows[offset + i];
+          final bits =
+              row.parents |
+              row.eligible |
+              row.pinned |
+              row.projected |
+              row.automatic |
+              row.left;
+          if (bits < 0 || bits > 0xffff) return _denied;
+          final start = i * _width;
+          words[start] = row.parents;
+          words[start + 1] = row.eligible;
+          words[start + 2] = row.pinned;
+          words[start + 3] = row.projected;
+          words[start + 4] = row.automatic;
+          words[start + 5] = row.left;
+          words[start + 6] =
+              (row.direct ? 1 : 0) |
+              (row.repaired ? 2 : 0) |
+              (row.revoked ? 4 : 0);
+          words[start + 7] = 0;
+        }
+        final result = check(buffer, count * _width, flags);
+        if (result == 1 && suspended) continue;
+        if (result != 0) return _denied;
+        final before = selected.length;
+        for (var i = 0; i < count; i++) {
+          final bit = words[i * _width + 7];
+          if (bit == 0) continue;
+          final row = rows[offset + i];
+          if (bit != 1 || !(row.direct || row.repaired)) return _denied;
+          selected.add(offset + i);
+        }
+        if (suspended && selected.length == before) return _denied;
       }
-      if (suspended && selected.isEmpty) return _denied;
+      if (suspended && selected.isEmpty) return _provisional;
       return (verdict: GroupDepartureVerdict.checkSelected, selected: selected);
     } finally {
       calloc.free(buffer);

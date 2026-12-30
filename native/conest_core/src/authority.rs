@@ -154,6 +154,64 @@ impl DeviceEvidence {
     }
 }
 
+/// A roster may predate signing keys or transport identity fields.
+/// A pinned signer is mandatory. An omitted transport endpoint cannot
+/// direct a message elsewhere, but two known endpoints must agree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecipientIdentity {
+    pub same_device: bool,
+    pub same_account: bool,
+    pub same_encryption: bool,
+    pub pinned_signer_matches: Option<bool>,
+    pub pinned_endpoint_matches: Option<bool>,
+}
+
+impl RecipientIdentity {
+    pub fn allows(self) -> bool {
+        self.same_device
+            && self.same_account
+            && self.same_encryption
+            && self.pinned_signer_matches != Some(false)
+            && self.pinned_endpoint_matches != Some(false)
+    }
+}
+
+/// A present member needs a live grant on the current signed roster. A
+/// former member can receive the exact removal, never every later roster
+/// that also lists them among removed devices. Parent bits follow the
+/// direct signed parents. All witnesses must agree on the recipient.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MembershipRecipient {
+    pub current: bool,
+    pub departed: bool,
+    pub pin_matches: Option<bool>,
+    pub live_matches: Option<bool>,
+    pub parents: u8,
+    pub held: u16,
+    pub matching: u16,
+}
+
+impl MembershipRecipient {
+    pub fn allows(self) -> Option<bool> {
+        if self.parents > 16
+            || u32::from(self.held) >> self.parents != 0
+            || self.matching & !self.held != 0
+            || !self.departed && self.parents != 0
+            || self.departed && self.live_matches.is_some()
+        {
+            return None;
+        }
+        if self.pin_matches == Some(false) {
+            return Some(false);
+        }
+        Some(if self.departed {
+            self.held != 0 && self.held == self.matching
+        } else {
+            self.current && self.live_matches == Some(true)
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AccountDelivery {
     pub best: u8,

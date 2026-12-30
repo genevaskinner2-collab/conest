@@ -472,6 +472,80 @@ void main() {
     );
   });
 
+  for (final metered in [false, true]) {
+    test(
+      'delayed settings preserve current service debits metered=$metered',
+      () async {
+        final storage = store();
+        await storage.save(image(q: metered ? quota(1) : null));
+        final loaded = await storage.load();
+        final meter = storage.openHistoryService(owner, loaded.historyService);
+        final pages = meter.offer('peer', now, 2, 2)!;
+        expect(pages.take(), isTrue);
+        final earlier = loaded.copyWith(historyService: meter.snapshot);
+        await storage.save(earlier);
+        expect(pages.take(), isTrue);
+        await storage.save(loaded.copyWith(historyService: meter.snapshot));
+        await storage.save(earlier.copyWith(localeCode: 'ru'));
+        final reopened = await store().load();
+        expect(reopened.localeCode, 'ru');
+        final restored = HistoryService(owner, reopened.historyService);
+        expect(restored.count('peer'), 2);
+        expect(restored.offer('peer', now, 2, 1)!.take(), isFalse);
+      },
+    );
+
+    test(
+      'live service expiry survives delayed settings metered=$metered',
+      () async {
+        final storage = store();
+        await storage.save(image(q: metered ? quota(1) : null));
+        final loaded = await storage.load();
+        final meter = storage.openHistoryService(owner, loaded.historyService);
+        for (var batch = 0; batch < 10; batch++) {
+          final pages = meter.offer('peer', now, 300, 30)!;
+          for (var i = 0; i < 30; i++) {
+            expect(pages.take(), isTrue);
+          }
+        }
+        final earlier = loaded.copyWith(historyService: meter.snapshot);
+        await storage.save(earlier);
+        final later = now.add(const Duration(hours: 1));
+        expect(meter.offer('peer', later, 300, 1)!.take(), isTrue);
+        await storage.save(loaded.copyWith(historyService: meter.snapshot));
+        await storage.save(earlier.copyWith(localeCode: 'ru'));
+        final reopened = await store().load();
+        final restored = HistoryService(owner, reopened.historyService);
+        expect(restored.count('peer'), 1);
+        expect(restored.offer('peer', later, 1, 1)!.take(), isFalse);
+      },
+    );
+  }
+
+  test(
+    'current service owner can replace an expired peer at the bound',
+    () async {
+      final storage = store();
+      await storage.save(image());
+      final loaded = await storage.load();
+      final meter = storage.openHistoryService(owner, loaded.historyService);
+      for (var i = 0; i < 32; i++) {
+        expect(meter.offer('peer-$i', now, 1, 1)!.take(), isTrue);
+      }
+      final earlier = loaded.copyWith(historyService: meter.snapshot);
+      await storage.save(earlier);
+      final later = now.add(const Duration(hours: 1));
+      expect(meter.offer('replacement', later, 1, 1)!.take(), isTrue);
+      await storage.save(loaded.copyWith(historyService: meter.snapshot));
+      await storage.save(earlier);
+      final reopened = await store().load();
+      final restored = HistoryService(owner, reopened.historyService);
+      expect(restored.count('replacement'), 1);
+      expect(restored.count('peer-0'), 0);
+      expect(restored.offer('replacement', later, 1, 1)!.take(), isFalse);
+    },
+  );
+
   test('service merge preserves duplicate timestamp multiplicity', () {
     final merged =
         HistoryService.reconcile(

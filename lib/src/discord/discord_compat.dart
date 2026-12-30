@@ -21,6 +21,8 @@ final class DiscordFeatures {
   bool get nativeHttp => _features.contains('nativeHttp');
   bool get channelPosting =>
       nativeHttp && browser && _features.contains('channelPosting');
+  bool get channelReactions =>
+      channelPosting && _features.contains('channelReactions');
   bool get serverInvite => nativeHttp && _features.contains('serverInvite');
   bool get localExport => _features.contains('localExport');
   bool get oauthRecovery => _features.contains('oauthRecovery');

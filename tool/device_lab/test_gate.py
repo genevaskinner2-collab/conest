@@ -39,6 +39,36 @@ def perf(frames=1000, slow_share=0.0, p95=8.0, handling=10.0):
 
 
 class GateTest(unittest.TestCase):
+    def test_burst_receipts_belong_to_each_expected_peer_and_dedicated_route(self):
+        from test_nightly_evidence import BUILD, scenario
+
+        for label in ("all-normal-burst", "all-reverse-burst", "conestRelay-normal-burst",
+                      "iroh-normal-burst", "nostr-normal-burst", "matrix-normal-burst",
+                      "deltaChat-normal-burst"):
+            with self.subTest(label=label):
+                reports = scenario(label, 0)
+                self.assertEqual(gate._validate_reports(label, reports, BUILD), BUILD)
+                message = reports["linux"]["chats"][-1]["messages"][0]
+                message["traces"].pop()
+                with self.assertRaisesRegex(SystemExit, "burst receipt"):
+                    gate._validate_reports(label, reports, BUILD)
+                reports = scenario(label, 1)
+                message = reports["linux"]["chats"][-1]["messages"][0]
+                message["recipients"].pop(next(iter(message["recipients"])))
+                with self.assertRaisesRegex(SystemExit, "burst receipt"):
+                    gate._validate_reports(label, reports, BUILD)
+                if label.startswith("all-"):
+                    continue
+                reports = scenario(label, 2)
+                traces = reports["android"]["chats"][0]["messages"][0]["traces"]
+                traces.append(dict(traces[0], route="lanDirect", senderReceiptMs=999))
+                with self.assertRaisesRegex(SystemExit, "different route"):
+                    gate._validate_reports(label, reports, BUILD)
+        reports = scenario("all-normal-burst", 0)
+        reports["android"]["chats"][0]["messages"][0].update(file="lab-1048576.bin")
+        with self.assertRaisesRegex(SystemExit, "incomplete or duplicate burst"):
+            gate._validate_reports("all-normal-burst", reports, BUILD)
+
     def run_folder(self, **reports):
         folder = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(lambda: [p.unlink() for p in folder.glob("*")]

@@ -1,11 +1,9 @@
 import 'dart:async';
-import 'dart:ffi';
 
-import '../native_library.dart' show conestNativeLibraryCandidates;
 import '../transport.dart' show AttachmentRange, TransportSendCancelled;
+import 'route_timing.dart';
 
-typedef _RetryNative = Uint32 Function(Uint32, Uint32, Uint32, Uint32, Double);
-typedef _RetryDart = int Function(int, int, int, int, double);
+export 'route_timing.dart' show RouteLifecycle, RouteSamples;
 
 /// One timed adapter call. Retire only this call's callbacks, even when
 /// the same immutable bytes are already retrying through another route.
@@ -32,91 +30,6 @@ final class RangeHandoff {
   late final AttachmentRange range;
 
   void retire() => _live = false;
-}
-
-/// Delays for the receiver's request window, the sender's offer, and each
-/// individual route. The transfer owner always decides whether to retry.
-abstract final class RouteLifecycle {
-  static const _enabled = bool.fromEnvironment(
-    'CONEST_ROUTE_LIFECYCLE',
-    defaultValue: true,
-  );
-  static final _native = _enabled ? _load() : null;
-  static bool get isNative => _native != null;
-
-  static _RetryDart? _load() {
-    const symbol = 'conest_route_retry_ms_v1';
-    for (final path in conestNativeLibraryCandidates()) {
-      final DynamicLibrary library;
-      try {
-        library = DynamicLibrary.open(path);
-      } on ArgumentError {
-        continue;
-      }
-      if (!library.providesSymbol(symbol)) return null;
-      final call = library.lookupFunction<_RetryNative, _RetryDart>(
-        symbol,
-        isLeaf: true,
-      );
-      if (call(0, 0, 1 << 20, 4, 0) != 64000 ||
-          call(1, 0, 0, 0, 0) != 1000 ||
-          call(2, 0, 0, 0, 0) != 5000 ||
-          call(3, 0, 0, 0, 0) != 0) {
-        throw StateError('Attachment route deadline ABI mismatch.');
-      }
-      return call;
-    }
-    return null;
-  }
-
-  static const _windows = [30, 30, 60, 120, 300];
-  static const _offers = [1, 2, 5, 10, 30, 60, 300];
-
-  /// Allow two windows at the measured rate, with the original 1 Mbit/s
-  /// estimate until a sample is available. Bound the timer even for a
-  /// positive sample that is too small to represent the estimated delay.
-  static Duration window({
-    required int attempt,
-    required int blockBytes,
-    required int window,
-    double? bytesPerSecond,
-  }) {
-    final previous = attempt.clamp(0, _windows.length - 1);
-    final rate = bytesPerSecond ?? 0;
-    if (blockBytes >= 1 &&
-        blockBytes <= 0xffffffff &&
-        window >= 1 &&
-        window <= 0xffffffff) {
-      final value = _native?.call(0, previous, blockBytes, window, rate);
-      if (value != null && value >= 30000 && value <= 600000) {
-        return Duration(milliseconds: value);
-      }
-    }
-    final speed = rate.isFinite && rate > 0 ? rate : 128 * 1024.0;
-    final needed = blockBytes.toDouble() * window * 2 / speed * 1000;
-    return Duration(
-      milliseconds: needed.clamp(_windows[previous] * 1000, 600000).round(),
-    );
-  }
-
-  /// Starts with the first failed handoff (zero earlier retries).
-  static Duration reconnect(int previous) {
-    final n = previous.clamp(0, _offers.length - 1);
-    final value = _native?.call(1, n, 0, 0, 0);
-    if (value != null && value >= 1000 && value <= 300000) {
-      return Duration(milliseconds: value);
-    }
-    return Duration(seconds: _offers[n]);
-  }
-
-  static Duration routeCooldown(int previous) {
-    final n = previous.clamp(0, 6);
-    final value = _native?.call(2, n, 0, 0, 0);
-    if (value != null && value >= 5000 && value <= 300000) {
-      return Duration(milliseconds: value);
-    }
-    return Duration(seconds: (5 << n).clamp(5, 300));
-  }
 }
 
 /// One short wakeup per active file. Failed requests share the earliest

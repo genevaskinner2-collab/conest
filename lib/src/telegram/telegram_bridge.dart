@@ -32,17 +32,75 @@ class TelegramBridgeSettings {
   Object? _savedChoice;
   final _choices = <int, Object>{};
 
-  bool Function()? _pendingChoice(Map<String, Object?> event) {
-    if (event['saved'] == true) {
-      if (!savedMessages) return null;
+  // Zero denotes Saved Messages. TDLib never assigns zero as a chat ID.
+  int? _destination(Map<String, Object?> event, [Map<int, TgChat>? known]) {
+    final id = tdDecimalInt(event['chat']);
+    if (id == null || id == 0 || id <= -(1 << 53) || id >= 1 << 53) {
+      return null;
+    }
+    final chat = known?[id];
+    final saved = event['saved'] == true;
+    if (chat != null &&
+        (!chat.supportsExport || (chat.kind == TgChatKind.saved) != saved)) {
+      return null;
+    }
+    if (saved) return savedMessages ? 0 : null;
+    if (event.containsKey('saved') && event['saved'] != false) return null;
+    return chats.contains(id) ? id : null;
+  }
+
+  bool Function()? _pendingChoice(int? id) {
+    if (id == null) return null;
+    if (id == 0) {
       final choice = _savedChoice ??= Object();
       return () => identical(choice, _savedChoice);
     }
-    final id = tdDecimalInt(event['chat']);
-    if (id == null || !chats.contains(id)) return null;
     if (_choices.length >= maxChats && !_choices.containsKey(id)) return null;
     final choice = _choices[id] ??= Object();
     return () => identical(choice, _choices[id]) && chats.contains(id);
+  }
+
+  /// Older controls carried one bare row. New batches are indivisible and
+  /// every destination needs a grant, including the last row in a batch.
+  bool _delivery(
+    Map<String, Object?> event, {
+    Map<int, bool Function()>? capture,
+    Map<int, TgChat>? known,
+  }) {
+    bool allowed(Object? row) {
+      if (row is! Map<String, Object?> ||
+          row.containsKey('items') ||
+          row.containsKey('type') && row['type'] != 'tgx') {
+        return false;
+      }
+      final id = _destination(row, known);
+      if (id == null) return false;
+      if (capture != null && !capture.containsKey(id)) {
+        final grant = _pendingChoice(id);
+        if (grant == null) return false;
+        capture[id] = grant;
+      }
+      return true;
+    }
+
+    if (event['type'] != 'tgx') return false;
+    if (!event.containsKey('items')) return allowed(event);
+    final items = event['items'];
+    return items is List &&
+        items.isNotEmpty &&
+        items.length <= TelegramBridgeBatcher.maxReceivedItems &&
+        items.every(allowed);
+  }
+
+  bool allowsDelivery(Map<String, Object?> event, {Map<int, TgChat>? known}) =>
+      _delivery(event, known: known);
+
+  /// Capture only the affected choices while the envelope is being prepared.
+  /// Turning one off and on cannot revive work from its previous grant.
+  bool Function() guardDelivery(Map<String, Object?> event) {
+    final choices = <int, bool Function()>{};
+    final valid = _delivery(event, capture: choices);
+    return () => valid && choices.values.every((current) => current());
   }
 
   final Set<int> chats;
@@ -117,20 +175,15 @@ Map<String, Object?>? bridgeEventFor({
     };
   }
   if (text.isEmpty) return null;
-  if (text.length > maxBridgeTextChars) {
-    text = text.substring(0, maxBridgeTextChars);
-  }
   return {
     'type': 'tgx',
     'chat': '${chat.id}',
     'id': '${message.id}',
-    'title': chatTitle.length > maxTelegramNameChars
-        ? chatTitle.substring(0, maxTelegramNameChars)
-        : chatTitle,
+    'title': tdText(chatTitle, maxTelegramNameChars),
     'saved': chat.kind == TgChatKind.saved,
-    'from': from.length > 100 ? from.substring(0, 100) : from,
+    'from': tdText(from, 100),
     'out': message.outgoing,
-    'text': text,
+    'text': tdText(text, maxBridgeTextChars),
     'at': message.date.toUtc().toIso8601String(),
   };
 }
@@ -418,7 +471,7 @@ class TelegramBridgeBatcher {
 
   // Measure the exact string escaping used by Dart's JSON encoder without
   // allocating a second copy of every relayed message. A lone UTF-16
-  // surrogate (for example at a text cap) is a six-byte JSON escape.
+  // surrogate in malformed input is a six-byte JSON escape.
   static int _stringBytes(String value) {
     var bytes = value.length + 2;
     for (var i = 0; i < value.length; i++) {
@@ -509,7 +562,7 @@ class TelegramBridgeBatcher {
     TelegramBridgeSettings? settings,
     bool Function()? ownerCurrent,
   }) {
-    final choice = settings?._pendingChoice(event);
+    final choice = settings?._pendingChoice(settings._destination(event));
     if (settings != null && choice == null) return;
     // The wire fields are scalars. Measure the same immutable event that
     // will be handed off, once, even if a later withdrawal splits the burst.

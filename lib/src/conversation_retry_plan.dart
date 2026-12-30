@@ -93,6 +93,27 @@ TextRetry planTextRetry(
   }
 }
 
+/// A handoff can shorten a wait. Consult the live route ledger only if
+/// the same deadline would give a different result with that evidence.
+bool textRetryDue(
+  ReceiptState state, {
+  required int attempts,
+  required Duration elapsed,
+  required bool force,
+  required bool Function() handedOff,
+}) {
+  bool send(bool evidence) =>
+      planTextRetry(
+        state,
+        attempts: attempts,
+        elapsed: elapsed,
+        force: force,
+        handedOff: evidence,
+      ) ==
+      TextRetry.send;
+  return send(false) || (send(true) && handedOff());
+}
+
 DuplicateReceipt planDuplicateReceipt({
   Duration? sinceLast,
   bool unreported = false,

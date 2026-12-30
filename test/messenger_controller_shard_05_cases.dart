@@ -507,8 +507,20 @@ void registerMessengerControllerShard05() {
       await alice.pollNow();
       final inbound = alice.messagesForGroup(group.groupId);
       expect(inbound, hasLength(2));
+      final enabled = ActivityCounters.enabled;
+      ActivityCounters.enabled = true;
+      addTearDown(() => ActivityCounters.enabled = enabled);
+      int publications() =>
+          ActivityCounters.instance.snapshot().rebuilds['readReceiptBatch'] ?? 0;
+      final before = publications();
+      final sentBefore = alice.readReceiptsSent;
       await alice.markGroupReadThroughMessage(group.groupId, inbound.last);
       expect(alice.unreadGroupCountFor(group.groupId), 0);
+      expect(publications() - before, 1);
+      expect(alice.readReceiptsSent - sentBefore, 2);
+      await alice.markGroupReadThroughMessage(group.groupId, inbound.last);
+      expect(publications() - before, 1);
+      expect(alice.readReceiptsSent - sentBefore, 2);
 
       await bob.pollNow();
       await carol.pollNow();
@@ -770,6 +782,9 @@ void registerMessengerControllerShard05() {
         aliceId,
         bob.messagesFor(aliceId).singleWhere((m) => m.body == 'three'),
       );
+      // Marking read queues the receipt. Hold the route until the worker
+      // has actually handed it to the relay.
+      await bob.settleReceiptsForTesting();
       hold = false;
       expect(held.length, greaterThanOrEqualTo(4));
       // The read receipt (made last) gets there first.

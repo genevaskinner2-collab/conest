@@ -8,3 +8,4 @@
 - Browse photos across albums and double-tap to zoom.
 - See which selected files are ready to save.
 - Revisit connection setup in Settings and retry individual connections.
+- Reconfirm existing Telegram relay destinations when prompted after updating.

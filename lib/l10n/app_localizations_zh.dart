@@ -7205,4 +7205,10 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get devicesSyncHistoryAccounting => '自动历史同步正在等待验证流量额度。您可以使用不计费的网络。';
+
+  @override
+  String get telegramRelayPaused => '之前的 Telegram 中继选择已暂停。';
+
+  @override
+  String get telegramRelayReview => '选择要从此账号中继的聊天。保存将替换之前的选择，包括此处不可用的聊天。';
 }

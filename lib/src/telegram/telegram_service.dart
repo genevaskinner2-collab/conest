@@ -16,6 +16,7 @@ import 'telegram_notices.dart';
 
 part 'telegram_accounts.dart';
 part 'telegram_notifications.dart';
+part 'telegram_relay_review.dart';
 
 /// Owns the Telegram client for the app: whether it is available in this
 /// build, its on/off state and TDLib's database key (kept in the vault by
@@ -34,10 +35,13 @@ class TelegramService extends ChangeNotifier {
     this.log,
     this.readBridge,
     this.writeBridge,
+    this.commitBridgeReview,
     this.bridgeOut,
     this.bridgeOwner,
     this.canBridge,
     this.onRetireBridge,
+    this.onRevokeBridgeChoice,
+    this.reviewLegacyBridge = false,
     this.notificationsAllowed,
     this.showNotification,
     this.dismissNotification,
@@ -86,12 +90,23 @@ class TelegramService extends ChangeNotifier {
   final void Function(String line)? log;
 
   /// Saved bridge settings, and where relayed messages go (the account's
-  /// other devices).
+  /// other devices). A host without a writer supplies its own policy at
+  /// each verified login. The app persists its choices in the local vault.
   final Object? Function()? readBridge;
   final void Function(Map<String, Object?> settings)? writeBridge;
+  final Future<void> Function(
+    Map<String, Object?> settings,
+    bool Function() current,
+  )?
+  commitBridgeReview;
   final void Function(Map<String, Object?> event)? bridgeOut;
   final bool Function()? canBridge;
   final void Function()? onRetireBridge;
+  final void Function()? onRevokeBridgeChoice;
+
+  /// Suspend old writable grants that have no verified user binding until
+  /// the signed-in user chooses which destinations to enable.
+  final bool reviewLegacyBridge;
 
   /// The platform receives only a one-use opaque token, silence and channel.
   final bool Function()? notificationsAllowed;
@@ -199,12 +214,68 @@ class TelegramService extends ChangeNotifier {
         _Sessions.read(raw)?.active.original == true;
   }
 
+  /// Outbound controls can survive a restart and run before getMe. Require
+  /// the actor's current grant even then. A plain temporary pause preserves
+  /// this login, while relay-only receivers have no sending authority.
+  bool get bridgeSendAllowed => _bridgeAllowed(null);
+
+  bool bridgeEventAllowed(Map<String, Object?> event) => _bridgeAllowed(event);
+
+  bool _bridgeAllowed(Map<String, Object?>? event) {
+    _scopePreferences();
+    if (_disposed || !bridgeAvailable || _pendingReview != null) return false;
+    final grant = _bridge;
+    if (event != null &&
+        grant?.allowsDelivery(event, known: _client?.chats) != true) {
+      return false;
+    }
+    if (!reviewLegacyBridge || writeBridge == null) return true;
+    final actor = _bridgeActor;
+    final login = _checkedBridgeLogin;
+    final raw = readBridge?.call();
+    return actor != null &&
+        login != null &&
+        _currentProfile(_ownerAtStart) &&
+        _sameDatabase() &&
+        identical(
+          login,
+          _client == null ? _pausedLogin : _client!.bridgeLogin,
+        ) &&
+        raw is Map &&
+        raw['relayActor'] is int &&
+        raw['relayActor'] == actor &&
+        grant?.any == true &&
+        (event == null ||
+            TelegramBridgeSettings.fromJson(raw).allowsDelivery(event));
+  }
+
+  /// A choice can be revoked while a linked device's first send is pending.
+  /// The calling controller separately guards the receiving account.
+  bool Function() guardBridgeEvent(Map<String, Object?> event) {
+    if (!bridgeEventAllowed(event)) return () => false;
+    final grant = _bridge!;
+    final login = _checkedBridgeLogin;
+    final current = grant.guardDelivery(event);
+    return () =>
+        login != null &&
+        login.sharesPendingBatch(_checkedBridgeLogin) &&
+        identical(grant, _bridge) &&
+        current() &&
+        bridgeEventAllowed(event);
+  }
+
   bool _sameDatabase() {
     final account = readAccount();
     return account?['enabled'] == true && account?['dbKey'] == _databaseAtStart;
   }
 
   TelegramBridgeSettings? _bridge;
+  TelegramBridgeLogin? _checkedBridgeLogin;
+  int? _bridgeActor;
+  int? _firstBridgeActor;
+  bool _legacyBridge = false;
+  TelegramBridgeSettings? _pendingReview;
+  bool _publishingRelay = false;
   Object? _settingsOwner;
   String? _settingsSlot;
 
@@ -215,8 +286,67 @@ class TelegramService extends ChangeNotifier {
     if (identical(_settingsOwner, profile) && _settingsSlot == id) return;
     _settingsOwner = profile;
     _settingsSlot = id;
-    _bridge = null;
+    _resetBridge();
     _mods = null;
+  }
+
+  void _resetBridge() {
+    _bridge = null;
+    _checkedBridgeLogin = null;
+    _bridgeActor = null;
+    _firstBridgeActor = null;
+    _legacyBridge = false;
+    _pendingReview = null;
+  }
+
+  void _clientChanged() {
+    final client = _client;
+    final login = client?.bridgeLogin;
+    if (client != null &&
+        login != null &&
+        !identical(login, _checkedBridgeLogin) &&
+        _currentLogin(client, login) &&
+        bridgeAvailable) {
+      _loadBridge(client, login);
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  void _loadBridge(TelegramClient client, TelegramBridgeLogin login) {
+    _scopePreferences();
+    final raw = readBridge?.call();
+    final actor = client.selfUserId;
+    final saved = TelegramBridgeSettings.fromJson(raw);
+    final bound = raw is Map && raw.containsKey('relayActor');
+    final owner = bound ? raw['relayActor'] : null;
+    final legacy = !bound && saved.any && writeBridge != null;
+    // A resumed database is not proof of a user's identity. Only compare
+    // after getMe. Never stamp old unbound choices with the first ID seen.
+    final allowed = bound
+        ? owner is int && owner == actor && owner > 0 && owner < 1 << 53
+        : !legacy ||
+              !reviewLegacyBridge &&
+                  (_firstBridgeActor == null || _firstBridgeActor == actor);
+    final prior = _bridge;
+    final next = allowed ? saved : TelegramBridgeSettings();
+    final unchanged =
+        _bridgeActor == actor &&
+        prior != null &&
+        prior.savedMessages == next.savedMessages &&
+        setEquals(prior.chats, next.chats);
+    final retire = _bridgeActor != null && !unchanged || !allowed && saved.any;
+    _checkedBridgeLogin = login;
+    _bridgeActor = actor;
+    _firstBridgeActor ??= actor;
+    _legacyBridge = legacy && allowed;
+    _pendingReview = legacy && reviewLegacyBridge ? saved : null;
+    // Keep the grant object across a plain stop/start. Its revocation
+    // tokens also cancel rows still waiting in the original batch.
+    if (!unchanged) _bridge = next;
+    if (retire) {
+      retireBridgeBatches();
+      onRetireBridge?.call();
+    }
   }
 
   TelegramBridgeBatcher? _batcher;
@@ -232,13 +362,96 @@ class TelegramService extends ChangeNotifier {
   /// What this device relays to the account's other devices.
   TelegramBridgeSettings get bridge {
     _scopePreferences();
-    if (!bridgeAvailable) return TelegramBridgeSettings();
-    return _bridge ??= TelegramBridgeSettings.fromJson(readBridge?.call());
+    if (!bridgeAvailable || _pendingReview != null) {
+      return TelegramBridgeSettings();
+    }
+    return _bridge ??= TelegramBridgeSettings();
+  }
+
+  bool get relayReviewPending => _pendingReview != null;
+
+  TelegramRelayReview? reviewRelay() {
+    final pending = _pendingReview;
+    final client = _client;
+    final login = _checkedBridgeLogin;
+    if (pending == null ||
+        client == null ||
+        login == null ||
+        !_currentLogin(client, login) ||
+        !bridgeAvailable) {
+      return null;
+    }
+    return TelegramRelayReview._(this, client, login, pending);
+  }
+
+  Future<bool> _confirmRelay(
+    TelegramRelayReview review,
+    TelegramBridgeSettings next,
+  ) async {
+    final write = writeBridge;
+    if (write == null || _publishingRelay || !review.current) return false;
+    final actor = review._client.selfUserId;
+    bool matches(TelegramBridgeSettings expected, {required bool bound}) {
+      if (!review.current) return false;
+      final raw = readBridge?.call();
+      if (raw is! Map || raw.containsKey('relayActor') != bound) return false;
+      if (bound && (raw['relayActor'] is! int || raw['relayActor'] != actor)) {
+        return false;
+      }
+      final latest = TelegramBridgeSettings.fromJson(raw);
+      return expected.savedMessages == latest.savedMessages &&
+          setEquals(expected.chats, latest.chats) &&
+          review.current;
+    }
+
+    bool current() => matches(review._settings, bound: false);
+    if (!current()) return false;
+    _publishingRelay = true;
+    try {
+      final record = {...next.toJson(), 'relayActor': actor};
+      final commit = commitBridgeReview;
+      if (commit != null) {
+        // A failed or superseded vault transaction must not publish the
+        // grant in memory or let an unrelated save persist the proposal.
+        await commit(record, current);
+      } else {
+        write(record);
+      }
+      if (!matches(next, bound: true)) return false;
+    } catch (error) {
+      log?.call('Telegram: relay settings not saved (${error.runtimeType}).');
+      return false;
+    } finally {
+      _publishingRelay = false;
+    }
+    _pendingReview = null;
+    _bridge = next;
+    notifyListeners();
+    return true;
   }
 
   void saveBridge() {
-    if (!bridgeAvailable) return;
-    writeBridge?.call(bridge.toJson());
+    final client = _client;
+    final login = _checkedBridgeLogin;
+    if (_pendingReview != null ||
+        !bridgeAvailable ||
+        client == null ||
+        login == null ||
+        !_currentLogin(client, login) ||
+        _bridgeActor != client.selfUserId) {
+      return;
+    }
+    final settings = bridge;
+    final prior = TelegramBridgeSettings.fromJson(readBridge?.call());
+    if (prior.savedMessages && !settings.savedMessages ||
+        !settings.chats.containsAll(prior.chats)) {
+      onRevokeBridgeChoice?.call();
+    }
+    if (!settings.any) _legacyBridge = false;
+    writeBridge?.call({
+      ...settings.toJson(),
+      if (!_legacyBridge) 'relayActor': client.selfUserId,
+    });
     notifyListeners();
   }
 
@@ -247,9 +460,11 @@ class TelegramService extends ChangeNotifier {
     final profile = _ownerAtStart;
     final send = bridgeOut;
     if (send == null ||
+        _pendingReview != null ||
         !(canBridge?.call() ?? true) ||
         !bridgeAvailable ||
         login == null ||
+        !identical(login, _checkedBridgeLogin) ||
         profile == null ||
         !identical(client, _client) ||
         !identical(profile, _owner) ||
@@ -383,7 +598,7 @@ class TelegramService extends ChangeNotifier {
     _pausedLogin = null;
     _pausedDrafts = null;
     _mods = null;
-    _bridge = null;
+    _resetBridge();
     retireBridgeBatches();
   }
 
@@ -568,7 +783,7 @@ class TelegramService extends ChangeNotifier {
       mods: mods,
       languageCode: languageCode,
       log: log,
-    )..addListener(notifyListeners);
+    )..addListener(_clientChanged);
     client.onLiveMessage = (message, chat) => _relay(client, message, chat);
     if (supportsNotifications) {
       final notices = _notices = _TelegramNotifications(this, client);
@@ -651,7 +866,7 @@ class TelegramService extends ChangeNotifier {
     _client = null;
     _retiring = client;
     _engineAvailable = null;
-    client.removeListener(notifyListeners);
+    client.removeListener(_clientChanged);
     try {
       await client.close();
       _retiring = null;
@@ -775,7 +990,7 @@ class TelegramService extends ChangeNotifier {
     _client = null;
     _retiring = null;
     if (client != null) {
-      client.removeListener(notifyListeners);
+      client.removeListener(_clientChanged);
       unawaited(client.close().catchError((Object _) {}));
     }
     super.dispose();

@@ -26,7 +26,7 @@ class _PostingScreen extends StatefulWidget {
 
 class _PostingScreenState extends State<_PostingScreen> {
   Object? _choice;
-  bool _removed = false;
+  _EndPosting? _result;
 
   bool get _ready =>
       mounted &&
@@ -45,7 +45,7 @@ class _PostingScreenState extends State<_PostingScreen> {
     final choice = Object();
     setState(() {
       _choice = choice;
-      _removed = false;
+      _result = null;
     });
     try {
       await widget.account.chooseChannel(
@@ -80,6 +80,8 @@ class _PostingScreenState extends State<_PostingScreen> {
       'Discord did not confirm the change. Check the channel in Discord before trying again.',
     DiscordPostingError.refresh =>
       'Return to your server list and refresh it to continue.',
+    DiscordPostingError.disconnect =>
+      'Could not confirm disconnection. Sign out to clear local access.',
   };
 
   @override
@@ -111,14 +113,18 @@ class _PostingScreenState extends State<_PostingScreen> {
                 ),
                 const SizedBox(height: 12),
                 if (busy) const LinearProgressIndicator(),
-                if (waiting != null)
-                  Text(_waitText(context, waiting))
-                else if (account.postingError case final error?)
+                if (waiting != null) Text(_waitText(context, waiting)),
+                if (account.postingError case final error?)
                   Text(_issue(error))
-                else if (account.error case final error?)
+                else if (account.error case final error? when waiting == null)
                   Text(_errorText(error)),
                 if (target == null || server == null) ...[
-                  if (_removed) const Text('Webhook removed from Discord.'),
+                  if (_result case final result?)
+                    Text(
+                      result == _EndPosting.remove
+                          ? 'Webhook removed from Discord.'
+                          : 'Channel disconnected. The webhook stays in Discord.',
+                    ),
                   const Text(
                     'Choose a server and text channel in Discord. Approving creates a webhook in that channel. You need permission to manage webhooks.',
                   ),
@@ -168,8 +174,8 @@ class _PostingScreenState extends State<_PostingScreen> {
                     key: ObjectKey(target),
                     screen: widget,
                     target: target,
-                    removed: () {
-                      if (mounted) setState(() => _removed = true);
+                    closed: (result) {
+                      if (mounted) setState(() => _result = result);
                     },
                   ),
                 ],
@@ -187,15 +193,17 @@ class _ChannelComposer extends StatefulWidget {
     super.key,
     required this.screen,
     required this.target,
-    required this.removed,
+    required this.closed,
   });
   final _PostingScreen screen;
   final DiscordPostTarget target;
-  final VoidCallback removed;
+  final ValueChanged<_EndPosting> closed;
 
   @override
   State<_ChannelComposer> createState() => _ChannelComposerState();
 }
+
+enum _EndPosting { disconnect, remove }
 
 final class _PostReview {
   _PostReview(this.post, this.delete);
@@ -207,17 +215,21 @@ class _ChannelComposerState extends State<_ChannelComposer> {
   final _draft = TextEditingController();
   final _editor = TextEditingController();
   _PostReview? _review;
+  ({DiscordPostReceipt post, List<DiscordPostReaction> rows})? _feedback;
   String? _receipt;
   String? _change;
-  Object? _confirmation;
+  ({_EndPosting action, Object turn})? _confirmation;
   bool _pending = false;
-  bool get _ready =>
+  bool get _localReady =>
       mounted &&
       !_pending &&
       widget.screen.visible() &&
       identical(widget.screen.account.postTarget, widget.target) &&
-      !widget.screen.account.busy &&
-      widget.screen.account.retryAt == null;
+      !widget.screen.account.busy;
+  bool get _ready => _localReady && widget.screen.account.retryAt == null;
+
+  bool _canEnd(_EndPosting action) =>
+      action == _EndPosting.disconnect ? _localReady : _ready;
 
   @override
   void dispose() {
@@ -259,27 +271,128 @@ class _ChannelComposerState extends State<_ChannelComposer> {
     });
   }
 
-  Future<void> _remove(Object confirmation) async {
-    if (!_ready || _review != null || !identical(_confirmation, confirmation)) {
+  Future<void> _finish(({_EndPosting action, Object turn}) confirmation) async {
+    if (!_canEnd(confirmation.action) ||
+        _review != null ||
+        _confirmation != confirmation) {
       return;
     }
     final screen = widget.screen;
-    final removed = widget.removed;
+    final closed = widget.closed;
+    final close = switch (confirmation.action) {
+      _EndPosting.disconnect => screen.account.disconnectChannel,
+      _EndPosting.remove => screen.account.removeChannel,
+    };
     setState(() {
       _pending = true;
       _confirmation = null;
     });
-    final result = await screen.account.removeChannel(
-      screen.owner,
-      screen.directory,
-      widget.target,
-    );
-    if (result) removed();
+    final result = await close(screen.owner, screen.directory, widget.target);
+    if (result) closed(confirmation.action);
     if (mounted) setState(() => _pending = false);
   }
 
   bool _available(DiscordPostReceipt post) =>
       widget.screen.account.sentChannelPosts.contains(post);
+
+  bool _canInspect(DiscordPostReceipt post) =>
+      _ready && _review == null && _confirmation == null && _available(post);
+
+  Future<void> _reactions(DiscordPostReceipt post) async {
+    if (!_canInspect(post) || !widget.screen.account.canReadPostReactions) {
+      return;
+    }
+    final screen = widget.screen;
+    setState(() {
+      _pending = true;
+      _feedback = null;
+    });
+    final rows = await screen.account.readPostReactions(
+      screen.owner,
+      screen.directory,
+      widget.target,
+      post,
+    );
+    if (!mounted) return;
+    setState(() {
+      _pending = false;
+      if (rows != null && _canInspect(post)) {
+        _feedback = (post: post, rows: rows);
+      }
+    });
+  }
+
+  Future<void> _openPost(DiscordPostReceipt post) async {
+    if (!_canInspect(post)) return;
+    final target = widget.target;
+    // Only IDs from this confirmed post enter the public message link.
+    final url = Uri(
+      scheme: 'https',
+      host: 'discord.com',
+      pathSegments: ['channels', target.guild, target.channel, post.id],
+    );
+    setState(() {
+      _change = null;
+      _pending = true;
+    });
+    try {
+      await widget.screen.open(url);
+    } catch (_) {
+      if (mounted && widget.screen.visible() && _available(post)) {
+        _change = 'Could not open this post in Discord.';
+      }
+    } finally {
+      if (mounted) setState(() => _pending = false);
+    }
+  }
+
+  Widget _postActions(DiscordPostReceipt post, bool busy) {
+    final feedback = _feedback;
+    String label(DiscordPostReaction row) => switch ((row.name, row.custom)) {
+      (null, _) => 'Custom emoji',
+      (final name?, true) => ':$name:',
+      (final name?, false) => name,
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (feedback != null && identical(feedback.post, post))
+          Semantics(
+            liveRegion: true,
+            child: feedback.rows.isEmpty
+                ? const Text('Discord returned no reactions.')
+                : Wrap(
+                    spacing: 12,
+                    runSpacing: 4,
+                    children: [
+                      for (final row in feedback.rows)
+                        Text(
+                          '${label(row)} × ${row.count}',
+                          textDirection: TextDirection.ltr,
+                        ),
+                    ],
+                  ),
+          ),
+        Wrap(
+          children: [
+            if (widget.screen.account.canReadPostReactions)
+              TextButton.icon(
+                key: ValueKey('discord-channel-reactions-${post.id}'),
+                icon: const Icon(Icons.emoji_emotions_outlined),
+                label: const Text('Check reactions'),
+                onPressed: busy ? null : () => _reactions(post),
+              ),
+            TextButton.icon(
+              key: ValueKey('discord-channel-open-${post.id}'),
+              icon: const Icon(Icons.open_in_new),
+              label: const Text('Open in Discord'),
+              onPressed: busy ? null : () => _openPost(post),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
 
   void _begin(DiscordPostReceipt post, {required bool delete}) {
     if (!_ready ||
@@ -290,6 +403,7 @@ class _ChannelComposerState extends State<_ChannelComposer> {
     }
     setState(() {
       _review = _PostReview(post, delete);
+      _feedback = null;
       _editor.text = delete ? '' : post.text;
       _change = null;
     });
@@ -402,10 +516,10 @@ class _ChannelComposerState extends State<_ChannelComposer> {
 
   @override
   Widget build(BuildContext context) {
-    final busy =
-        _pending ||
-        widget.screen.account.busy ||
-        widget.screen.account.retryAt != null;
+    final working = _pending || widget.screen.account.busy;
+    final busy = working || widget.screen.account.retryAt != null;
+    bool blocked(_EndPosting action) =>
+        action == _EndPosting.remove ? busy : working;
     if (_review case final choice?) return _reviewPost(choice, busy);
     final posts = widget.screen.account.sentChannelPosts;
     return Column(
@@ -454,7 +568,7 @@ class _ChannelComposerState extends State<_ChannelComposer> {
             title: const Text('Posted this session'),
             subtitle: const Text('Up to 20 recent posts from this webhook'),
             children: [
-              for (final post in posts)
+              for (final post in posts) ...[
                 ListTile(
                   key: ObjectKey(post),
                   contentPadding: EdgeInsets.zero,
@@ -485,38 +599,63 @@ class _ChannelComposerState extends State<_ChannelComposer> {
                     ],
                   ),
                 ),
+                _postActions(post, busy),
+              ],
             ],
           ),
         const SizedBox(height: 24),
         if (_confirmation case final confirmation?) ...[
-          const Text(
-            'Remove this webhook from Discord? Existing posts will stay in the channel. Your unsent draft will be cleared.',
+          Text(
+            confirmation.action == _EndPosting.remove
+                ? 'Remove this webhook from Discord? Existing posts will stay in the channel. Your unsent draft will be cleared.'
+                : 'Disconnect this channel from Conest? The webhook and posts stay in Discord. Your draft and post controls will be cleared.',
           ),
           FilledButton(
-            key: const ValueKey('discord-channel-remove-confirm'),
-            onPressed: busy ? null : () => _remove(confirmation),
-            child: const Text('Remove from Discord'),
+            key: ValueKey(
+              'discord-channel-${confirmation.action.name}-confirm',
+            ),
+            onPressed: blocked(confirmation.action)
+                ? null
+                : () => _finish(confirmation),
+            child: Text(
+              confirmation.action == _EndPosting.remove
+                  ? 'Remove from Discord'
+                  : 'Disconnect channel',
+            ),
           ),
           TextButton(
-            onPressed: busy
+            key: const ValueKey('discord-channel-end-cancel'),
+            onPressed: working
                 ? null
                 : () {
-                    if (_ready) setState(() => _confirmation = null);
+                    if (_localReady && _confirmation == confirmation) {
+                      setState(() => _confirmation = null);
+                    }
                   },
             child: Text(l10nOf(context).actionCancel),
           ),
         ] else
-          TextButton(
-            key: const ValueKey('discord-channel-remove'),
-            onPressed: busy
-                ? null
-                : () {
-                    if (_ready && _review == null) {
-                      setState(() => _confirmation = Object());
-                    }
-                  },
-            child: const Text('Remove webhook'),
-          ),
+          for (final action in _EndPosting.values)
+            TextButton(
+              key: ValueKey('discord-channel-${action.name}'),
+              onPressed: blocked(action)
+                  ? null
+                  : () {
+                      if (_canEnd(action) &&
+                          _review == null &&
+                          _confirmation == null) {
+                        setState(
+                          () =>
+                              _confirmation = (action: action, turn: Object()),
+                        );
+                      }
+                    },
+              child: Text(
+                action == _EndPosting.remove
+                    ? 'Remove webhook'
+                    : 'Disconnect channel',
+              ),
+            ),
         const Text(
           'The webhook stays on the server after sign-out. You can also remove it in Discord under Server Settings → Integrations.',
         ),

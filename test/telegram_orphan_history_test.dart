@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conest/src/telegram/telegram_api_keys.dart';
+import 'package:conest/src/telegram/telegram_bridge.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -290,4 +291,31 @@ void main() {
       expect(relayed, isEmpty);
     },
   );
+
+  test('M30 getMe confirms an early Saved Messages snapshot once', () async {
+    final held = Completer<void>();
+    await start(_Engine()..hold = held);
+    expect(client.bridgeLogin, isNull);
+    // TDLib can deliver the snapshot before getMe and never send it again.
+    final snapshot = engine.addChat(1, '', userId: 1, unread: 2);
+    engine.chats.clear();
+    engine.emit({'@type': 'updateNewChat', 'chat': snapshot});
+    add(1, 21);
+    await drain();
+    expect(client.chatList(), isEmpty);
+    expect(relayed, isEmpty);
+    held.complete();
+    await drain();
+    final saved = client.chats[1]!;
+    expect(saved.kind, TgChatKind.saved);
+    expect(saved.title, 'Saved Messages');
+    expect(saved.unread, 2);
+    expect(saved.lastMessage?.id, 21);
+    expect(client.messagesOf(1).single.id, 21);
+    expect(TelegramBridgeSettings(chats: {1}).relays(saved), isFalse);
+    expect(TelegramBridgeSettings(savedMessages: true).relays(saved), isTrue);
+    add(1, 22);
+    await drain();
+    expect(relayed, [(1, 22)]);
+  });
 }

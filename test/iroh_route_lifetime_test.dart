@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 class _Bridge implements NativeIrohDatagramBridge, NativeIrohNetworkAware {
   final frames = <(String, List<int>, List<String>, bool)>[];
   final media = <String>[];
+  final mediaPermissions = <bool>[];
   final changes = <Completer<void>>[];
   Completer<void>? opening;
   Completer<void>? closing;
@@ -25,6 +26,7 @@ class _Bridge implements NativeIrohDatagramBridge, NativeIrohNetworkAware {
   bool failSubscribe = false;
   bool accepted = true;
   bool relay = true;
+  bool? reportedRelay;
 
   @override
   Stream<IrohBridgeInbound> get inbound => const Stream.empty();
@@ -46,7 +48,7 @@ class _Bridge implements NativeIrohDatagramBridge, NativeIrohNetworkAware {
     await opening?.future;
     return IrohBridgeStatus(
       endpointId: 'local',
-      relayEnabled: relayEnabled,
+      relayEnabled: reportedRelay ?? relayEnabled,
       directAddresses: const [],
     );
   }
@@ -101,6 +103,7 @@ class _Bridge implements NativeIrohDatagramBridge, NativeIrohNetworkAware {
   }) async {
     if (!live) throw StateError('media after close');
     media.add(remoteEndpointId);
+    mediaPermissions.add(allowRelay);
     if (!sentMedia.isCompleted) sentMedia.complete();
     final waiting = pendingMedia;
     pendingMedia = null;
@@ -122,12 +125,15 @@ TransportPeer _peer(String endpoint, {bool allowRelay = true}) => TransportPeer(
 );
 
 class _Harness {
+  _Harness({this.relayEnabled = true});
+
+  final bool relayEnabled;
   final bridge = _Bridge();
   DateTime now = DateTime.utc(2026, 12, 27);
   late final adapter = IrohTransportAdapter(
     bridge: bridge,
     secretKeySeed: Uint8List(32),
-    relayEnabled: true,
+    relayEnabled: relayEnabled,
     expectedEndpointId: 'local',
     now: () => now,
   );
@@ -160,6 +166,74 @@ class _Harness {
 }
 
 void main() {
+  for (final (source, enabled, reported, peer) in [
+    ('adapter', false, true, true),
+    ('endpoint', true, false, true),
+    ('contact', true, true, false),
+    ('all enabled', true, true, true),
+  ]) {
+    test('Iroh applies $source relay policy before every handoff', () async {
+      final h = _Harness(relayEnabled: enabled);
+      h.bridge
+        ..reportedRelay = reported
+        ..relay = false;
+      await h.adapter.start();
+      addTearDown(h.adapter.stop);
+      final held = h.bridge.pending = Completer<IrohBridgeReceipt>();
+      final sent = h.send('peer', allowRelay: peer);
+      await h.bridge.handedOff.future;
+      held.completeError(StateError('obsolete address'));
+      expect((await sent).accepted, isTrue);
+      final media = await h.adapter.sendCallDatagram(
+        peer: _peer('peer', allowRelay: peer),
+        bytes: Uint8List(3),
+      );
+      expect(media.accepted, isTrue);
+      final allowed = enabled && reported && peer;
+      expect(h.bridge.frames.map((sent) => sent.$4), [allowed, allowed]);
+      expect(h.bridge.mediaPermissions, [allowed]);
+      h.bridge.relay = true;
+      if (allowed) {
+        expect((await h.send('peer')).accepted, isTrue);
+        expect(await h.path('peer'), TransportPathKind.relayed);
+      } else {
+        await expectLater(
+          h.send('peer', allowRelay: peer),
+          throwsA(isA<StateError>()),
+        );
+        await expectLater(
+          h.adapter.sendCallDatagram(
+            peer: _peer('peer', allowRelay: peer),
+            bytes: Uint8List(3),
+          ),
+          throwsA(isA<StateError>()),
+        );
+        expect(await h.path('peer'), TransportPathKind.direct);
+      }
+    });
+  }
+
+  test('Iroh cannot send after a media guard retires the interface', () async {
+    final h = _Harness();
+    await h.adapter.start();
+    addTearDown(h.adapter.stop);
+    late Future<void> change;
+    await expectLater(
+      h.adapter.sendCallDatagram(
+        peer: _peer('call'),
+        bytes: Uint8List(3),
+        stillWanted: () {
+          change = h.adapter.networkChanged();
+          return true;
+        },
+      ),
+      throwsA(isA<TransportSendCancelled>()),
+    );
+    expect(h.bridge.media, isEmpty);
+    h.bridge.changes.single.complete();
+    await change;
+  });
+
   test(
     'Iroh joins 200 simultaneous native changes into two serial calls',
     () async {

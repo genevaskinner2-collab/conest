@@ -33,6 +33,9 @@ import deadlines  # noqa: E402
 import call_evidence  # noqa: E402
 
 DEVICES = ("android", "linux", "windows")
+BURST_ROUTES = {"conestRelay": {"conestRelay"}, "iroh": {"irohDirect", "irohRelay"},
+                "nostr": {"nostrCarrier"}, "matrix": {"matrixCarrier"},
+                "deltaChat": {"emailCarrier"}}
 # Confirmed texts may fall this much (as a share) before it is a regression:
 # a carrier's timing varies from run to run.
 TEXT_SLACK = 0.05
@@ -80,7 +83,9 @@ def _performance(report):
     }
 
 
-def _metrics(reports):
+def _metrics(reports, *, deadline_rows=None):
+    if deadline_rows is None:
+        deadline_rows = deadlines.evaluate(reports)
     out = {
         "devices": sorted(reports),
         "texts_out": 0,
@@ -92,7 +97,7 @@ def _metrics(reports):
         # Which deadlines were missed (task and group, not the times).
         "missed_deadlines": sorted({
             f"{task} {group}"
-            for task, group, _, _, _, _, _, ok in deadlines.evaluate(reports)
+            for task, group, _, _, _, _, _, ok in deadline_rows
             if not ok}),
         # Additive diagnostics only. The legacy deadline and baseline
         # comparison above remain unchanged until schema-1 coverage exists.
@@ -371,7 +376,7 @@ def _validate_burst(label, reports):
     for name, report in reports.items():
         for chat in report.get("chats", []):
             numbers = [int(match[1]) for msg in chat.get("messages", [])
-                       if msg.get("outbound") and
+                       if msg.get("outbound") and not msg.get("file") and
                        (match := re.match(r"lab burst ([0-9]+) from ", msg.get("body") or ""))]
             if sorted(numbers) != list(range(1, 21)):
                 raise SystemExit(f"{label}: incomplete or duplicate burst on {name}.")
@@ -383,6 +388,35 @@ def _validate_burst(label, reports):
                 attempts = [s for s in steps if s.startswith(prefix) and s.endswith(f" {mib << 20}")]
                 if len(attempts) != total or len(set(attempts)) != total:
                     raise SystemExit(f"{label}: missing or repeated {mib} MiB file step on {name}.")
+
+
+def _validate_burst_receipts(label, route, reports, devices):
+    # A transport selector proves configuration. Require sender-local
+    # confirmation for every destination as well, including both group peers.
+    allowed = BURST_ROUTES.get(route)
+    if route and allowed is None:
+        return
+    for report in reports.values():
+        for chat in report["chats"]:
+            peers = devices - {report["deviceId"]} if chat.get("group") else {chat["deviceId"]}
+            for message in chat["messages"]:
+                # Direct files carry the same sender-local route traces as
+                # texts. Group files use per-member completion records and
+                # the receiver's verified pieces instead (deadlines.py).
+                if not message.get("outbound") or (chat.get("group") and message.get("file")):
+                    continue
+                states = message.get("recipients", {}) if chat.get("group") else {
+                    chat["deviceId"]: message.get("state")}
+                if (set(deadlines._confirmed(message)) != peers or
+                        type(states) is not dict or set(states) != peers or
+                        not all(state in ("delivered", "read") for state in states.values())):
+                    raise SystemExit(f"{label}: missing or unexpected burst receipt.")
+                # The fastest confirmation used for latency may hide an
+                # additional delivery over a route disabled in this run.
+                if allowed and any(trace.get("route") not in allowed
+                                   for trace in message["traces"]
+                                   if trace.get("mark") in ("confirmed", "reachedDevice")):
+                    raise SystemExit(f"{label}: burst receipt used a different route.")
 
 
 def _validate_route(label, route, name, report):
@@ -448,6 +482,7 @@ def _validate_reports(label, reports, build):
             _validate_call_roles(label, reports, owner, group)
         else:
             _validate_burst(label, reports)
+            _validate_burst_receipts(label, route, reports, devices)
     return build
 
 

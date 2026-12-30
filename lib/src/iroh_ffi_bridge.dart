@@ -153,13 +153,13 @@ class FfiNativeIrohBridge
   static const Duration _datagramSendTimeout = Duration(milliseconds: 150);
 
   final String _libraryPath;
-  final StreamController<IrohBridgeInbound> _inbound =
-      StreamController<IrohBridgeInbound>.broadcast();
-  final StreamController<IrohBridgeDatagram> _datagrams =
-      StreamController<IrohBridgeDatagram>.broadcast();
+  var _inbound = StreamController<IrohBridgeInbound>.broadcast();
+  var _datagrams = StreamController<IrohBridgeDatagram>.broadcast();
   int? _handle;
+  Completer<void>? _opening;
+  Future<void>? _closing;
   Timer? _poller;
-  bool _polling = false;
+  ReceivePort? _pollReply;
 
   /// Polling is quick while traffic moves and slow when idle.
   final AdaptivePoll _pollCadence = AdaptivePoll();
@@ -194,27 +194,44 @@ class FfiNativeIrohBridge
     required bool relayEnabled,
     required List<String> relayUrls,
   }) async {
-    if (_handle != null) throw StateError('Iroh bridge is already running.');
+    if (_opening != null || _closing != null || _handle != null) {
+      throw StateError('Iroh bridge is already running.');
+    }
+    final opening = _opening = Completer<void>();
+    try {
+      return await _open(secretKeySeed, relayEnabled, relayUrls);
+    } finally {
+      _opening = null;
+      opening.complete();
+    }
+  }
+
+  Future<IrohBridgeStatus> _open(
+    Uint8List secretKeySeed,
+    bool relayEnabled,
+    List<String> relayUrls,
+  ) async {
     final libraryPath = _libraryPath;
     final started = await Isolate.run(
       () => _startNative(libraryPath, secretKeySeed, relayEnabled, relayUrls),
     );
-    _handle = started.handle;
     try {
       for (var index = 0; index < _sendWorkerCount + 2; index++) {
+        if (_closing != null) throw StateError('Iroh bridge stopped.');
         final worker = await _spawnIrohSendWorker(libraryPath, index);
         _sendWorkerIsolates.add(worker.isolate);
         _sendWorkerPorts.add(worker.port);
       }
+      if (_closing != null) throw StateError('Iroh bridge stopped.');
     } catch (_) {
       await _stopSendWorkers();
-      _handle = null;
       await Isolate.run(() => _closeNative(libraryPath, started.handle));
       rethrow;
     }
+    _handle = started.handle;
     _pollCadence.noteActivity();
     _scheduleNextPoll();
-    return _statusFromJson(started.status);
+    return started.status;
   }
 
   @override
@@ -230,7 +247,7 @@ class FfiNativeIrohBridge
       throw StateError('Iroh send workers are not running.');
     }
     // A send usually brings an answer: poll quickly for a while.
-    _pollCadence.noteActivity();
+    _noteActivity();
     final workerIndex = _nextSendWorker++ % _sendWorkerCount;
     final worker = _sendWorkerPorts[workerIndex];
     final addressHints = List<String>.of(directAddresses, growable: false);
@@ -279,7 +296,7 @@ class FfiNativeIrohBridge
   }) async {
     final handle = _handle;
     if (handle == null) throw StateError('Iroh bridge is not running.');
-    _pollCadence.noteActivity();
+    _noteActivity();
     if (bytes.isEmpty || bytes.length > 1200) {
       throw ArgumentError('Iroh media datagrams must be 1–1200 bytes.');
     }
@@ -330,7 +347,7 @@ class FfiNativeIrohBridge
         _datagramSendTimeout,
       );
     } finally {
-      _mediaWorkerBusy = false;
+      if (_handle == handle) _mediaWorkerBusy = false;
       reply.close();
     }
   }
@@ -346,6 +363,7 @@ class FfiNativeIrohBridge
     try {
       final replacement = await _spawnIrohSendWorker(_libraryPath, workerIndex);
       if (_handle == null ||
+          workerIndex >= _sendWorkerPorts.length ||
           !identical(_sendWorkerPorts[workerIndex], timedOutPort)) {
         replacement.isolate.kill(priority: Isolate.immediate);
         return;
@@ -359,88 +377,92 @@ class FfiNativeIrohBridge
   }
 
   /// Keeps polling quick (a call is on: media may arrive any moment).
+  bool _holdActive = false;
+
+  bool get holdActive => _holdActive;
+
   @override
-  bool holdActive = false;
+  set holdActive(bool value) {
+    _holdActive = value;
+    if (value) _noteActivity();
+  }
+
+  void _noteActivity() {
+    final idle = !_pollCadence.isActive;
+    _pollCadence.noteActivity();
+    // Wake a pending idle poll early once. Repeated sends must never
+    // postpone an active poll, nor start another while a reply is pending.
+    if (idle && _poller != null) _scheduleNextPoll();
+  }
 
   void _scheduleNextPoll() {
     _poller?.cancel();
-    if (_handle == null) {
+    final handle = _handle;
+    if (handle == null) {
       _poller = null;
       return;
     }
-    if (holdActive) _pollCadence.noteActivity();
+    if (_holdActive) _pollCadence.noteActivity();
     _poller = Timer(_pollCadence.next, () async {
-      await _pollInbound();
-      _scheduleNextPoll();
+      _poller = null;
+      await _pollInbound(handle);
+      if (_handle == handle) _scheduleNextPoll();
     });
   }
 
-  Future<void> _pollInbound() async {
-    final handle = _handle;
-    if (handle == null || _polling) return;
-    _polling = true;
+  Future<List<List<Object?>>> _drain(int handle, {bool media = false}) async {
+    final reply = _pollReply = ReceivePort();
     try {
-      final reply = ReceivePort();
-      try {
-        // The final worker is reserved for inbound decoding so a slow dial
-        // cannot hold up incoming messages or block acknowledgements.
-        _sendWorkerPorts.last.send(<Object?>[reply.sendPort, handle]);
-        final result =
-            await reply.first.timeout(const Duration(seconds: 5))
-                as List<Object?>;
-        if (_handle != handle) return;
-        if (result[0] != true) throw StateError(result[1] as String);
-        for (final entry in result[1] as List) {
-          _pollCadence.noteActivity();
-          final value = entry as List;
-          _inbound.add(
-            IrohBridgeInbound(
-              senderEndpointId: value[0] as String,
-              bytes: (value[1] as TransferableTypedData)
-                  .materialize()
-                  .asUint8List(),
-              relayed: value[2] as bool,
-            ),
-          );
-        }
-        // Call media only moves in a call, which starts with traffic.
-        if (!_pollCadence.isActive) return;
-        final datagramReply = ReceivePort();
-        try {
-          _sendWorkerPorts.last.send(<Object?>[
-            datagramReply.sendPort,
-            handle,
-            'datagrams',
-          ]);
-          final datagramResult =
-              await datagramReply.first.timeout(const Duration(seconds: 5))
-                  as List<Object?>;
-          if (datagramResult[0] != true) {
-            throw StateError(datagramResult[1] as String);
-          }
-          for (final entry in datagramResult[1] as List) {
-            _pollCadence.noteActivity();
-            final value = entry as List;
-            _datagrams.add(
-              IrohBridgeDatagram(
-                senderEndpointId: value[0] as String,
-                bytes: (value[1] as TransferableTypedData)
-                    .materialize()
-                    .asUint8List(),
-                relayed: value[2] as bool,
-              ),
-            );
-          }
-        } finally {
-          datagramReply.close();
-        }
-      } finally {
-        reply.close();
+      // The final worker decodes inbound traffic independently of a dial.
+      _sendWorkerPorts.last.send(<Object?>[
+        reply.sendPort,
+        handle,
+        if (media) 'datagrams',
+      ]);
+      final result =
+          await reply.first.timeout(const Duration(seconds: 5))
+              as List<Object?>;
+      if (result[0] != true) throw StateError(result[1] as String);
+      return result[1] as List<List<Object?>>;
+    } finally {
+      if (identical(_pollReply, reply)) _pollReply = null;
+      reply.close();
+    }
+  }
+
+  Future<void> _pollInbound(int handle) async {
+    try {
+      final messages = await _drain(handle);
+      if (_handle != handle) return;
+      if (messages.isNotEmpty) _pollCadence.noteActivity();
+      for (final value in messages) {
+        _inbound.add(
+          IrohBridgeInbound(
+            senderEndpointId: value[0] as String,
+            bytes: (value[1] as TransferableTypedData)
+                .materialize()
+                .asUint8List(),
+            relayed: value[2] as bool,
+          ),
+        );
+      }
+      if (!_pollCadence.isActive) return;
+      final packets = await _drain(handle, media: true);
+      if (_handle != handle) return;
+      if (packets.isNotEmpty) _pollCadence.noteActivity();
+      for (final value in packets) {
+        _datagrams.add(
+          IrohBridgeDatagram(
+            senderEndpointId: value[0] as String,
+            bytes: (value[1] as TransferableTypedData)
+                .materialize()
+                .asUint8List(),
+            relayed: value[2] as bool,
+          ),
+        );
       }
     } catch (error, stackTrace) {
-      _inbound.addError(error, stackTrace);
-    } finally {
-      _polling = false;
+      if (_handle == handle) _inbound.addError(error, stackTrace);
     }
   }
 
@@ -453,17 +475,31 @@ class FfiNativeIrohBridge
   }
 
   @override
-  Future<void> close() async {
-    _poller?.cancel();
-    _poller = null;
-    await _stopSendWorkers();
+  Future<void> close() =>
+      _closing ??= _close().whenComplete(() => _closing = null);
+
+  Future<void> _close() async {
+    final opening = _opening;
+    if (opening != null) await opening.future;
     final handle = _handle;
     _handle = null;
+    _mediaWorkerBusy = false;
+    _holdActive = false;
+    _poller?.cancel();
+    _poller = null;
+    _pollReply?.close();
+    _pollReply = null;
+    // A paused reader cannot hold the native endpoint open. Neither
+    // stream may publish from a subsequent endpoint to an old listener.
+    unawaited(_inbound.close());
+    unawaited(_datagrams.close());
+    _inbound = StreamController<IrohBridgeInbound>.broadcast();
+    _datagrams = StreamController<IrohBridgeDatagram>.broadcast();
+    await _stopSendWorkers();
     if (handle != null) {
       final libraryPath = _libraryPath;
       await Isolate.run(() => _closeNative(libraryPath, handle));
     }
-    await _datagrams.close();
   }
 
   Future<void> _stopSendWorkers() async {
@@ -602,7 +638,7 @@ void _irohSendWorkerMain(List<Object?> startup) {
   });
 }
 
-({int handle, Map<String, dynamic> status}) _startNative(
+({int handle, IrohBridgeStatus status}) _startNative(
   String libraryPath,
   Uint8List seed,
   bool relayEnabled,
@@ -620,8 +656,13 @@ void _irohSendWorkerMain(List<Object?> startup) {
       relaysPointer,
     );
     if (handle == 0) throw StateError(bindings.takeLastError());
-    final status = _decodeObject(bindings.takeString(bindings.status(handle)));
-    return (handle: handle, status: status);
+    try {
+      final json = _decodeObject(bindings.takeString(bindings.status(handle)));
+      return (handle: handle, status: _statusFromJson(json));
+    } catch (_) {
+      bindings.close(handle);
+      rethrow;
+    }
   } finally {
     calloc.free(pointer);
     calloc.free(relaysPointer);
@@ -720,8 +761,10 @@ Map<String, dynamic> _decodeObject(String value) {
 IrohBridgeStatus _statusFromJson(Map<String, dynamic> value) =>
     IrohBridgeStatus(
       endpointId: value['endpoint_id'] as String,
-      directAddresses: (value['direct_addresses'] as List<dynamic>)
-          .cast<String>(),
+      directAddresses: List<String>.from(
+        value['direct_addresses'] as List<dynamic>,
+        growable: false,
+      ),
       relayUrl: value['relay_url'] as String?,
       relayEnabled: value['relay_enabled'] as bool? ?? false,
     );

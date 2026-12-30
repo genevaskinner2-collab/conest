@@ -532,11 +532,55 @@ class GroupMembershipHistory {
     return seen.length == 1 && !seen.contains(null) ? seen.single : null;
   }
 
+  /// A contact refresh can replace a device's local keys just as it leaves.
+  /// Retain the former profiles from the preceding roster. A contact alone
+  /// never introduces a new profile for an already departed device.
+  static GroupRecord retainFormerProfiles(
+    GroupRecord next,
+    Iterable<GroupRecord> authorities,
+  ) {
+    if (next.removedDeviceIds.isEmpty && !next.isDissolved) return next;
+    final former = {
+      ...next.removedDeviceIds,
+      if (next.isDissolved) ...next.memberDeviceIds,
+    };
+    final included = {
+      for (final profile in next.memberProfiles)
+        if (former.contains(profile.deviceId)) profile.deviceId,
+    };
+    // Omitted former profiles stay omitted. Copying an entire ancestor's
+    // removed roster into every later record grows beyond the wire limit.
+    if (included.isEmpty) return next;
+    final held = <String, GroupMemberProfile>{};
+    for (final prior in authorities) {
+      for (final profile in prior.memberProfiles) {
+        if (included.remove(profile.deviceId)) held[profile.deviceId] = profile;
+      }
+      if (included.isEmpty) break;
+    }
+    return next.copyWith(
+      memberProfiles: [
+        for (final profile in next.memberProfiles)
+          if (!former.contains(profile.deviceId))
+            profile
+          else
+            ?held[profile.deviceId],
+      ],
+    );
+  }
+
   /// [snapshot] as the next record writes its accounts: an account a head
   /// holds keeps the admission boundary all heads agree on (none: this
   /// record admits it) and does not repeat the proof of its fold.
   GroupRecord forNextRecord(GroupRecord snapshot) {
-    if (_heads.isEmpty || snapshot.memberAccounts.isEmpty) return snapshot;
+    if (_heads.isEmpty) return snapshot;
+    if (snapshot.removedDeviceIds.isNotEmpty || snapshot.isDissolved) {
+      snapshot = retainFormerProfiles(
+        snapshot,
+        heads.map((id) => groupOf(_records[id]!)),
+      );
+    }
+    if (snapshot.memberAccounts.isEmpty) return snapshot;
     return snapshot.copyWith(
       memberAccounts: [
         for (final entry in snapshot.memberAccounts)
@@ -1026,6 +1070,71 @@ class GroupMembershipHistory {
     return head != null && _mayReceive(head, deviceId);
   }
 
+  /// Bind a roster handoff to the identity that held this grant. A
+  /// departing device is absent from the new projection, so consult its
+  /// verified direct parents and the immutable identities in their ancestry.
+  bool mayDeliverMembership(
+    GroupMembershipRecord record,
+    ContactRecord recipient, {
+    required bool departing,
+  }) {
+    if (!identical(record, currentProof(proofId: record.id))) return false;
+    final device = recipient.deviceId;
+    final group = groupOf(record);
+    final left =
+        group.removedDeviceIds.contains(device) ||
+        (group.isDissolved && group.memberDeviceIds.contains(device));
+    if (left != departing) return false;
+    bool matches(_Ident identity) => GroupAuthorityCore.matchesRecipient(
+      recipient,
+      device: device,
+      account: identity.accountId,
+      encryption: identity.encryptionKey,
+      signer: identity.signingKey,
+      endpoint: identity.iroh,
+    );
+
+    // The original owner is anchored outside the inherited device map.
+    // Use the same source of identity as the signed record validator.
+    _Ident? identityAt(GroupMembershipRecord source) =>
+        _identityPin(device, _facts[source.id]?.identities ?? const {});
+
+    bool? grant(GroupMembershipRecord source) {
+      final snapshot = groupOf(source);
+      if (_active(source.id).contains(device)) {
+        final identity = identityAt(source);
+        return identity != null &&
+            !_suspended(snapshot, identity.accountId, device) &&
+            matches(identity);
+      }
+      final sibling = _siblingProfile(source, device);
+      return sibling == null ? null : matches(_Ident.ofProfile(sibling));
+    }
+
+    var held = 0;
+    var matching = 0;
+    if (departing) {
+      for (final (index, id) in record.parents.indexed) {
+        final parent = _records[id];
+        if (parent == null) return false;
+        final claim = grant(parent);
+        if (claim == null) continue;
+        held |= 1 << index;
+        if (claim) matching |= 1 << index;
+      }
+    }
+    final pin = identityAt(record);
+    return GroupAuthorityCore.membershipRecipient(
+      current: identical(record, current),
+      departed: departing,
+      pinMatches: pin == null ? null : matches(pin),
+      liveMatches: departing ? null : grant(record),
+      parents: departing ? record.parents.length : 0,
+      held: held,
+      matching: matching,
+    );
+  }
+
   /// Whether [deviceId] is active in every head (during a fork).
   bool activeInEveryHead(String deviceId) =>
       _heads.isNotEmpty &&
@@ -1408,16 +1517,18 @@ class GroupMembershipHistory {
     );
   }
 
+  _Ident? _identityPin(String device, Map<String, _Ident> inherited) =>
+      device == trustedOwner.deviceId
+      ? _Ident.ofProfile(trustedOwner)
+      : inherited[device];
+
   /// Identity pinning over the whole ancestry: a device id keeps the keys it
   /// first appeared with in any ancestor (member profile or certificate).
   Map<String, _Ident> _checkIdentities(GroupRecord group, _Facts facts) {
     final known = facts.identities;
     var next = known;
     void pin(String deviceId, _Ident ident) {
-      final owner = deviceId == trustedOwner.deviceId
-          ? _Ident.ofProfile(trustedOwner)
-          : null;
-      final pinned = owner ?? next[deviceId];
+      final pinned = _identityPin(deviceId, next);
       if (pinned != null && pinned != ident) {
         throw const FormatException(
           'Membership cannot replace a pinned identity.',

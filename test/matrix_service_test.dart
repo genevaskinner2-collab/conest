@@ -1103,6 +1103,74 @@ void main() {
   };
 
   test(
+    'Matrix departure sync only retires alerts for departed rooms',
+    () async {
+      final shown = <(String, bool, bool)>[];
+      final removed = <String>[];
+      final client = await alerts(shown, removed);
+      api.responses['rooms'] = [
+        {
+          'roomOrder': 1,
+          'rooms': [
+            {'roomId': '!other:x'},
+            {...unread, 'unread': 0},
+            {'roomId': '!third:x', 'unread': 9},
+          ],
+        },
+      ];
+      await client.refreshRooms();
+      await client.setNotificationsEnabled(client.sessionIncarnation!, true);
+      await announce(r'$new');
+      final token = shown.single.$1;
+      final membership = client.roomIncarnation('!r:x')!;
+      api.emit({
+        'type': 'sync',
+        'leftRooms': ['!other:x'],
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(removed, isEmpty);
+      expect(client.roomIncarnation('!r:x'), same(membership));
+      expect(client.orderedRooms.map((r) => r.roomId), ['!r:x', '!third:x']);
+      api.emit({
+        'type': 'sync',
+        'leftRooms': ['!r:x'],
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(removed, [token]);
+      expect(client.takeNotification(token), isNull);
+      expect(client.orderedRooms.single.roomId, '!third:x');
+    },
+  );
+
+  test(
+    'a consumed Matrix tap still checks the current room alert revision',
+    () async {
+      final shown = <(String, bool, bool)>[];
+      final client = await alerts(shown, [], roomAlerts: true);
+      await client.setNotificationsEnabled(client.sessionIncarnation!, true);
+      await announce(r'$original', revision: 1);
+      final opened = client.takeNotification(shown.single.$1)!;
+      final item = client.timeline('!r:x')[r'$original']!;
+      expect(opened.currentItem, same(item));
+      api.respond('room_alerts', roomAlertReview);
+      api.respond('set_room_alerts', {
+        ...roomAlertReview,
+        'mode': 'muted',
+        'revision': 2,
+      });
+      final review = await client.reviewRoomAlerts(
+        '!r:x',
+        client.roomIncarnation('!r:x')!,
+      );
+      final saving = review.save(MatrixRoomAlertMode.muted);
+      expect(opened.currentItem, isNull);
+      await saving;
+      expect(opened.currentItem, isNull);
+      expect(client.timeline('!r:x')[r'$original'], same(item));
+    },
+  );
+
+  test(
     'Matrix notification filters retire queued alerts before updating a room',
     () async {
       final shown = <(String, bool, bool)>[];
@@ -2321,6 +2389,67 @@ void main() {
     });
     expect(api.ops, isNot(contains('send_raw')));
   });
+
+  test(
+    'Matrix departure sync retires submissions across a fast rejoin',
+    () async {
+      await startMessageCommands();
+      final old = service.roomIncarnation('!r:x')!;
+      final queued = service.prepareText('!r:x', 'first login');
+      api.emit({
+        'type': 'sync',
+        'rooms': ['!r:x'],
+        'leftRooms': ['!r:x'],
+      });
+      await Future<void>.delayed(Duration.zero);
+      // Rejoining can beat the coalesced refresh. Both room lists can
+      // contain the exact same ID with no intermediate list showing a gap.
+      await service.refreshRooms();
+      await expectLater(queued.send(), throwsStateError);
+      expect(api.ops, isNot(contains('send_message')));
+      expect(service.roomIncarnation('!r:x'), isNot(same(old)));
+      expect(await service.prepareText('!r:x', 'new login').send(), r'$sent');
+    },
+  );
+
+  test(
+    'Matrix departure sync rejects earlier room lists and history pages',
+    () async {
+      final page = Completer<Map<String, dynamic>>();
+      api.heldPages.add(page);
+      await startMessageCommands();
+      final list = Completer<Map<String, dynamic>>();
+      api.heldRooms.add(list);
+      final old = service.refreshRooms();
+      api.emit({
+        'type': 'sync',
+        'rooms': ['!r:x'],
+        'leftRooms': ['!r:x'],
+      });
+      await Future<void>.delayed(Duration.zero);
+      list.complete({
+        'rooms': [
+          {'roomId': '!r:x', 'name': 'Outdated'},
+        ],
+      });
+      await old;
+      page.complete({
+        'events': [_message(r'$former', 'retired', 1)],
+        'end': 'old',
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(service.room('!r:x'), isNull);
+      expect(service.orderedRooms, isEmpty);
+      expect(service.loadedTimeline('!r:x'), isNull);
+      api.respond('messages', {
+        'events': [_message(r'$active', 'current', 2)],
+      });
+      await service.refreshRooms();
+      await Future<void>.delayed(Duration.zero);
+      expect(api.last('messages'), isNot(contains('from')));
+      expect(service.timeline('!r:x').items.single.body, 'current');
+    },
+  );
 
   test('an old Matrix submission cannot follow a rejoin or new login', () async {
     await startMessageCommands();

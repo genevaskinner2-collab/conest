@@ -1,6 +1,10 @@
 import 'dart:ffi';
 
+import 'package:ffi/ffi.dart';
+
 import 'native_library.dart' show conestNativeLibraryCandidates;
+
+part 'conversation_restore_plan.dart';
 
 enum ReadClock { restoreMark, restoreArrival, importHistory }
 
@@ -121,6 +125,9 @@ final _pause = RegExp(
 
 LegacyTransfer? legacyControl(String id, String body) {
   if (body.length > 128 || !id.startsWith('ap')) return null;
+  final parse = _restoreCalls?.parse;
+  if (parse != null) return _parseControl(parse, id, body);
+  // Compatibility with images predating the strict native parser.
   if (_progressId.hasMatch(id)) {
     final match = _progress.firstMatch(body);
     if (match == null) return null;

@@ -5,6 +5,7 @@ typedef _Ticket = PendingGroupMembershipDelivery;
 typedef _MembershipPayload = ({
   String? proofId,
   GroupRecord recorded,
+  bool Function(ContactRecord, bool)? mayDeliver,
   String Function(bool departure) encode,
   bool Function() valid,
 });
@@ -51,6 +52,7 @@ extension _ConversationMembership on MessengerController {
         ? _refreshGroupMemberProfiles(group)
         : group;
     GroupMembershipRecord? record;
+    bool Function(ContactRecord, bool)? mayDeliver;
     String? root;
     bool Function() valid = live;
     try {
@@ -63,6 +65,7 @@ extension _ConversationMembership on MessengerController {
           return null;
         }
         record = publication.head;
+        mayDeliver = publication.mayDeliver;
         valid = () => live() && publication.current();
       } else {
         final proof = await history.prepareMembership(
@@ -78,6 +81,7 @@ extension _ConversationMembership on MessengerController {
             return null;
           }
           record = publication.head;
+          mayDeliver = publication.mayDeliver;
           valid = () => live() && publication.current();
           if (current.memberAccounts.isNotEmpty) {
             root = await history.invitationRoot(current, proof.encode());
@@ -122,10 +126,14 @@ extension _ConversationMembership on MessengerController {
         'lists': _listsPayloadFor(snapshot),
     });
     late final departure = encode(recorded, null);
-    late final present = encode(_withProofAccounts(current, proof), root);
+    late final present = encode(
+      _signedDeliveryView(current, record == null ? null : recorded),
+      root,
+    );
     return (
       proofId: record?.id,
       recorded: recorded,
+      mayDeliver: mayDeliver,
       encode: (former) => former || detached != null ? departure : present,
       valid: valid,
     );
@@ -152,7 +160,10 @@ extension _ConversationMembership on MessengerController {
             ))) {
       return;
     }
-    final profiled = _refreshGroupMemberProfiles(live);
+    final profiled = GroupMembershipHistory.retainFormerProfiles(
+      _refreshGroupMemberProfiles(live),
+      [live],
+    );
     if (!_sameGroupMemberProfiles(profiled, live)) _upsertGroup(profiled);
     final current = _groupById(group.groupId);
     if (current == null) return;
@@ -160,6 +171,101 @@ extension _ConversationMembership on MessengerController {
       for (final device in targetDeviceIds)
         if (device != me.deviceId) device: null,
     });
+  }
+
+  Map<String, ContactRecord> _membershipTargets(
+    GroupRecord group,
+    String self,
+    Iterable<String> requested,
+  ) {
+    final targets = <String, ContactRecord>{};
+    for (final device in requested) {
+      if (device == self ||
+          (!group.hasActiveMember(device) &&
+              !_membershipDeparture(group, device))) {
+        continue;
+      }
+      final peer = _groupMemberContact(group, device, forReservation: true);
+      if (peer != null && !peer.isArchived) targets[device] = peer;
+    }
+    return targets;
+  }
+
+  /// An incoming leave has no independent sender ack. Save this owner's
+  /// signed projection and every delivery obligation in one vault write,
+  /// before any asynchronous proof preparation or carrier work. On failure
+  /// the journal already holds the change. A flush must retry these rows.
+  Future<void> _reserveSignedMembership(
+    GroupRecord group, {
+    required String proofId,
+    required Iterable<String> targetDeviceIds,
+    required String reason,
+    required String status,
+  }) async {
+    final me = identity;
+    final owner = _directInboxOwner;
+    final generation = _contactApprovalGeneration;
+    final id = group.groupId;
+    if (me == null ||
+        _historyInactive ||
+        _contactApprovalOwner == null ||
+        !identical(group, _groupById(id)) ||
+        group.ownerDeviceId != me.deviceId ||
+        !_memberMayPublish(group, me.deviceId)) {
+      throw StateError('The group changed before publication.');
+    }
+    final targets = _membershipTargets(group, me.deviceId, targetDeviceIds);
+    final now = _now();
+    final queue = <_MembershipKey, _Ticket>{
+      for (final row in _snapshot.pendingGroupMembershipDeliveries)
+        (row.groupId, row.targetDeviceId): row,
+    };
+    final reserved = <String, _Ticket>{};
+    for (final device in targets.keys) {
+      final key = (id, device);
+      if (!changeMembershipTicket(
+        previous: queue[key]?.membershipVersion,
+        incoming: group.membershipVersion,
+      )) {
+        continue;
+      }
+      final row = _Ticket(
+        groupId: id,
+        targetDeviceId: device,
+        membershipVersion: group.membershipVersion,
+        signedMembershipId: _membershipDeparture(group, device)
+            ? proofId
+            : null,
+        originalMessageId: _randomId('grpctl'),
+        reason: reason,
+        lastAttemptedAt: now,
+        attempts: 0,
+      );
+      reserved[device] = row;
+      queue[key] = row;
+      _membershipSending[row] = true;
+    }
+    _snapshot = _snapshot.copyWith(
+      pendingGroupMembershipDeliveries: queue.values.toList(growable: false),
+    );
+    try {
+      await _persist(status, retryOnFlush: true);
+    } finally {
+      for (final row in reserved.values) {
+        _membershipSending[row] = null;
+      }
+    }
+    if (!_membershipSession(owner) ||
+        !identical(generation, _contactApprovalGeneration) ||
+        reserved.isEmpty) {
+      return;
+    }
+    // A busy reply window, retired session or concurrent ack is harmless.
+    // The usual retry path may only claim these exact, still-current rows.
+    _afterProcessing(
+      'Group membership update',
+      () => _dispatchMembership(group, reason, owner, reserved),
+    );
   }
 
   Future<void> _retryPendingMembershipDeliveries({
@@ -278,16 +384,7 @@ extension _ConversationMembership on MessengerController {
         !_memberMayPublish(group, me.deviceId)) {
       return;
     }
-    final targets = <String, ContactRecord>{};
-    for (final device in requested.keys) {
-      if (device == me.deviceId ||
-          (!group.hasActiveMember(device) &&
-              !_membershipDeparture(group, device))) {
-        continue;
-      }
-      final peer = _groupMemberContact(group, device);
-      if (peer != null && !peer.isArchived) targets[device] = peer;
-    }
+    final targets = _membershipTargets(group, me.deviceId, requested.keys);
     if (targets.isEmpty) return;
     final payload = await _membershipPayload(group, reason, owner, detached);
     if (!_membershipSession(owner) || !identical(group, _groupById(id))) return;
@@ -316,8 +413,11 @@ extension _ConversationMembership on MessengerController {
       )) {
         continue;
       }
-      final live = _groupMemberContact(group, device);
-      if (live == null || !peer.sameRecipientAs(live) || live.isArchived) {
+      final live = _groupMemberContact(group, device, forReservation: true);
+      if (live == null ||
+          !peer.sameRecipientAs(live) ||
+          live.irohEndpointId != peer.irohEndpointId ||
+          live.isArchived) {
         continue;
       }
       final ready =
@@ -325,10 +425,15 @@ extension _ConversationMembership on MessengerController {
           payload.valid() &&
           !live.pendingVerification &&
           payload.recorded.membershipVersion == version &&
-          (!departing || _membershipDeparture(payload.recorded, device));
+          (!departing || _membershipDeparture(payload.recorded, device)) &&
+          (payload.mayDeliver?.call(live, departing) ?? true);
       if (!ready && prior != null) continue;
+      // Unsigned legacy rosters only have the local profile. A signed
+      // removal can contain a newer display profile for a former contact.
+      // Its authority is the grant immediately before the removal.
       final signed = payload?.recorded.memberProfileFor(device);
       if (ready &&
+          payload.mayDeliver == null &&
           signed != null &&
           (signed.accountId != live.accountId ||
               signed.publicKeyBase64 != live.publicKeyBase64 ||
@@ -379,6 +484,7 @@ extension _ConversationMembership on MessengerController {
               (!identical(current, reserved) && !current.contains(row)) ||
               contact == null ||
               !peer.sameRecipientAs(contact) ||
+              contact.irohEndpointId != peer.irohEndpointId ||
               contact.pendingVerification ||
               contact.isArchived ||
               (!group.hasActiveMember(target) &&

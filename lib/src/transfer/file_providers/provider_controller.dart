@@ -32,6 +32,7 @@ final class _SealedRetainedOffer extends _RetainedOffer {
     required this.pieces,
     required this.authenticatesPiece,
     required this.access,
+    this.release,
     required super.kind,
   }) : expiresAtMs = pieces
            .map((piece) => piece.descriptor.expiresAtMs)
@@ -43,6 +44,7 @@ final class _SealedRetainedOffer extends _RetainedOffer {
   final int expiresAtMs;
   ProviderDescriptor get descriptor => pieces.first.descriptor;
   final ProviderAccess access;
+  final void Function()? release;
   final readers = <int, ProviderSession>{};
   @override
   int get count => pieces.length;
@@ -58,6 +60,7 @@ final class _SealedRetainedOffer extends _RetainedOffer {
       pieces[index].source.ownedBy(account, descriptor.providerId);
   @override
   void cancel() {
+    release?.call();
     for (final reader in readers.values.toList(growable: false)) {
       reader.cancel();
     }
@@ -107,6 +110,34 @@ extension RetainedProviderController on MessengerController {
         !peer.peerContentRefusals.refuses(kind, content);
   }
 
+  /// Name the sealed object on the same bounded worker that encrypts it.
+  /// This is a one-block offer, so its plaintext hash must be the file hash.
+  /// Each account still independently checks the sealed snapshot at handoff.
+  Future<({EncryptedAttachmentBlock block, String digest})?>
+  _prepareRetainedBlock(_OutboundAttachmentState state) async {
+    final file = state.descriptor;
+    if (file.protocolVersion != 2 ||
+        file.chunkCount != 1 ||
+        file.chunkSize != MessengerController._attachmentChunkSize ||
+        file.chunkHashes.isNotEmpty ||
+        file.sizeBytes <= 0 ||
+        file.sizeBytes > file.chunkSize) {
+      return null;
+    }
+    late final String digest;
+    final block = await _readOutboundAttachmentBlock(
+      state,
+      0,
+      onBlobHash: (name) => digest = name,
+    );
+    if (!identical(file, state.descriptor) ||
+        base64Encode(block.hash) != file.fileHashBase64 ||
+        block.ciphertext.length != file.sizeBytes + 16) {
+      return null;
+    }
+    return (block: block, digest: digest);
+  }
+
   /// The signature refers to one immutable sealed piece. Independently
   /// bind it to a paired recipient, a current profile and the ordinary
   /// outgoing file row. Only a digest of this binding enters the vault.
@@ -147,6 +178,8 @@ extension RetainedProviderController on MessengerController {
     }
     final message = _messageById(peer.deviceId, messageId);
     final file = message?.attachment;
+    final packed =
+        kind == TransportKind.xmpp && descriptor.objectId == XmppBlocks.object;
     if (message == null ||
         !message.outbound ||
         message.deleted ||
@@ -161,14 +194,21 @@ extension RetainedProviderController on MessengerController {
         file.id != descriptor.transferId ||
         file.protocolVersion != 2 ||
         file.chunkSize != MessengerController._attachmentChunkSize ||
-        file.chunkCount != 1 ||
         file.chunkHashes.isNotEmpty ||
         file.sizeBytes <= 0 ||
-        file.sizeBytes > file.chunkSize ||
         file.fileHashBase64.length != 44 ||
         file.encryptionKeyBase64.length != 44 ||
         file.noncePrefixBase64.length != 24 ||
-        descriptor.length != file.sizeBytes + 16) {
+        (packed
+            ? descriptor.length !=
+                  XmppBlocks.wireBytes(
+                    file.sizeBytes,
+                    file.chunkSize,
+                    file.chunkCount,
+                  )
+            : file.chunkCount != 1 ||
+                  file.sizeBytes > file.chunkSize ||
+                  descriptor.length != file.sizeBytes + 16)) {
       return null;
     }
     if (!_retainedPolicyAllows(peer, kind, file.sizeBytes)) {
@@ -447,6 +487,7 @@ extension RetainedProviderController on MessengerController {
     required List<RetainedPiece> pieces,
     required ProviderAccess access,
     bool Function(RetainedPiece, String)? authenticatesPiece,
+    void Function()? release,
   }) {
     if (!_vaultStore.enableProviderReservationTrial ||
         _disposed ||
@@ -498,6 +539,7 @@ extension RetainedProviderController on MessengerController {
       pieces: pieces,
       authenticatesPiece: authenticatesPiece,
       access: access,
+      release: release,
       kind: kind,
     );
     try {
@@ -625,9 +667,15 @@ extension RetainedProviderController on MessengerController {
       return;
     }
     final slots = offer.count > 1 && _currentEnergyBudget.hedgedBlocks ? 2 : 1;
+    // A selected XMPP packet fills a single in-memory file cache. Every
+    // position is already covered by its one GET, even while the worker is
+    // verifying the tail. Release the peer path on any failed read.
+    final wholeCopy =
+        offer.kind == TransportKind.matrix ||
+        (offer is _SealedRetainedOffer && offer.access is XmppBlockRead);
     state.sources.retainWithin(
       slots,
-      localCache: offer.kind == TransportKind.matrix ? offer.block : null,
+      localCache: wholeCopy ? offer.block : null,
     );
   }
 
@@ -842,7 +890,7 @@ extension RetainedProviderController on MessengerController {
               sealedOffer.access,
               binding,
               current,
-              matrixPiece: positions == null ? null : index,
+              position: positions == null ? null : index,
               renewing:
                   session.state == TransferState.reconnecting ||
                   (state.noFileRoute && session.state == TransferState.pending),

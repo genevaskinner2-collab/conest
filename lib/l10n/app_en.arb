@@ -10593,5 +10593,13 @@
   "devicesSyncHistoryAccounting": "Automatic history sync is waiting for a verified data allowance. You can use an unmetered network.",
   "@devicesSyncHistoryAccounting": {
     "description": "Own-device history status while authenticated metered accounting recovery is required; ordinary messaging and unmetered sync remain available."
+  },
+  "telegramRelayPaused": "Previous Telegram relay choices are paused.",
+  "telegramRelayReview": "Choose the chats to relay from this account. Saving replaces previous choices, including chats unavailable here.",
+  "@telegramRelayPaused": {
+    "description": "Notice in explicit review of historical Telegram relay consent with no verified account owner."
+  },
+  "@telegramRelayReview": {
+    "description": "Instruction to explicitly select only current account chats when reviewing historical Telegram relay consent."
   }
 }

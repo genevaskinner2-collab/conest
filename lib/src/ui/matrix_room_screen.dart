@@ -352,29 +352,46 @@ class MatrixRoomScreen extends StatefulWidget {
     required this.palette,
     this.pickAttachment = FilePicker.pickFiles,
     this.directDestination,
+    this.initialMessage,
   });
 
   final MatrixClientService client;
   final String roomId;
   final Future<FilePickerResult?> Function() pickAttachment;
   final MatrixRosterDestination? directDestination;
+  final MatrixHistoryMatch? initialMessage;
   final ConestPalette palette;
 
   @override
   State<MatrixRoomScreen> createState() => _MatrixRoomScreenState();
 }
 
+typedef _RoomDisplay = ({
+  MatrixTimeline timeline,
+  int revision,
+  bool older,
+  bool membershipEvents,
+  String? owner,
+  String? name,
+  String? partner,
+  bool? encrypted,
+  bool? invited,
+});
+
 class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     with WidgetsBindingObserver {
   final _composer = TextEditingController();
   final _scroll = ScrollController(keepScrollOffset: false);
   final _viewportKey = GlobalKey();
-  final _newestKey = GlobalKey();
+  BuildContext? _newestContext;
+  _RoomDisplay? _rendered;
   MatrixTimelineRows? _rows;
+  String? _readThrough;
   MatrixHistoryMatch? _historyAnchor;
   MatrixHistoryMatch? _replyOrigin;
   MatrixTimelineItem? _renderedNewest;
   int? _renderedRevision;
+  bool _holdingLatest = false;
   bool _readScheduled = false;
   MatrixTimelineItem? _replyTo;
   MatrixThreadReply? _thread;
@@ -397,6 +414,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   MatrixTypingSession? _typing;
   bool _draftProblem = false;
   String? _beforeEdit;
+  String? _deferredDraft;
+  Object _composerIntent = Object();
   Route<Object>? _roomDialog;
   bool _leaving = false;
   String? _lastRead;
@@ -442,6 +461,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _draft = null;
     _draftProblem = false;
     _beforeEdit = null;
+    _deferredDraft = null;
+    _composerIntent = Object();
     _retry = null;
     _composer.clear();
     _replyTo = null;
@@ -452,10 +473,14 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _targetRoom = null;
     _lastRead = null;
     _rows = null;
+    _rendered = null;
+    _newestContext = null;
+    _readThrough = null;
     _historyAnchor = null;
     _replyOrigin = null;
     _renderedNewest = null;
     _renderedRevision = null;
+    _holdingLatest = false;
     _partnerState = null;
     _partnerStateFor = null;
     _partnerStateRoom = null;
@@ -551,14 +576,17 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     });
     if (editor == null) return;
     final text = await editor.initial;
-    if (!current() ||
-        text == null ||
-        _composer.text.isNotEmpty ||
-        _editing != null ||
-        _replyTo != null ||
-        _sending) {
-      return;
+    if (!current() || text == null || text.isEmpty) return;
+    // A reply or edit can start before disk returns the plain draft. Keep
+    // that draft separate from the targeted text until the target closes.
+    if (_editing != null || _replyTo != null) {
+      _deferredDraft = text;
+    } else if (_composer.text.isEmpty) {
+      _restoreDraft(text);
     }
+  }
+
+  void _restoreDraft(String text) {
     _composer.value = TextEditingValue(
       text: text,
       selection: TextSelection.collapsed(offset: text.length),
@@ -595,6 +623,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.client, widget.client) ||
         oldWidget.roomId != widget.roomId ||
+        !identical(oldWidget.initialMessage, widget.initialMessage) ||
         !identical(oldWidget.directDestination, widget.directDestination)) {
       oldWidget.client.removeListener(_changed);
       _clearOldScope();
@@ -624,6 +653,20 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     super.dispose();
   }
 
+  // The client is shared by every room. An unrelated sync or a refreshed
+  // summary with the same header must not rebuild each visible bubble.
+  _RoomDisplay _display(MatrixTimeline timeline, MatrixRoom? room) => (
+    timeline: timeline,
+    revision: timeline.displayRevision,
+    older: _client.hasOlder(widget.roomId),
+    membershipEvents: _client.showMembershipEvents,
+    owner: _client.userId,
+    name: room?.name,
+    partner: _partner,
+    encrypted: room?.encrypted,
+    invited: room?.invited,
+  );
+
   void _changed() {
     if (!mounted || _retired) return;
     // Joining from this invitation starts a new membership. A missing room
@@ -649,10 +692,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       _partnerStateRoom = _client.roomIncarnation(widget.roomId);
       if (partner != null) unawaited(_checkPartner());
     }
-    setState(() {});
     // Gaps, recovery and verification can replace a timeline while its
     // old page is still pending. The new cursor must be usable immediately.
     final timeline = _client.timeline(widget.roomId);
+    if (_display(timeline, _client.room(widget.roomId)) != _rendered) {
+      setState(() {});
+    }
     if (!identical(_loadingTimeline, timeline)) _loadingTimeline = null;
     if (!identical(_emptyPageTimeline, timeline)) _emptyPageTimeline = null;
     if (timeline.isEmpty &&
@@ -661,7 +706,13 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         _loadingTimeline == null) {
       unawaited(_loadOlder());
     }
-    _scheduleRead();
+    // A failed receipt can retry on a subsequent sync, even if the room
+    // has not changed. A rebuilt room checks visibility after layout.
+    if (_lastRead != _renderedNewest?.eventId &&
+        _readThrough == null &&
+        _historyAnchor == null) {
+      _scheduleRead();
+    }
   }
 
   @override
@@ -688,14 +739,25 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _readScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _readScheduled = false;
-      if (mounted) _markRead();
+      if (!mounted) return;
+      if (_holdingLatest) {
+        // Expose pending rows only once the old end is actually reached.
+        // The new layout checks its own newest event before any receipt.
+        if (_scroll.hasClients && _scroll.position.extentBefore == 0) {
+          setState(() {});
+        }
+        return;
+      }
+      _markRead();
     });
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   bool _newestFullyVisible() {
     final viewport = _viewportKey.currentContext?.findRenderObject();
-    final newest = _newestKey.currentContext?.findRenderObject();
+    final row = _newestContext;
+    if (row == null || !row.mounted) return false;
+    final newest = row.findRenderObject();
     if (viewport is! RenderBox ||
         newest is! RenderBox ||
         !viewport.hasSize ||
@@ -712,12 +774,33 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         );
   }
 
+  // Keep the reverse list's endpoint fixed while the reader is scrolled
+  // away. Edits and earlier pages stay live. No new bubble heights need
+  // to be estimated or measured to compensate for an incoming batch.
+  int _displayCount(MatrixTimeline timeline, MatrixTimelineRows rows) {
+    final end = _renderedNewest;
+    if (end == null ||
+        _historyAnchor != null ||
+        _readThrough != null ||
+        rows.length == 0 ||
+        identical(rows[rows.length - 1], end) ||
+        !identical(timeline[end.eventId], end) ||
+        !_scroll.hasClients ||
+        !_scroll.position.hasContentDimensions ||
+        _scroll.position.extentBefore == 0) {
+      return rows.length;
+    }
+    final row = rows.rowForPosition(timeline.positionOf(end.eventId)!);
+    return row == null ? rows.length : row + 1;
+  }
+
   void _markRead() {
     // A native chooser can cover the room without changing the Flutter
     // route or app lifecycle. Recheck after it closes, even on cancellation.
     if (_pickingAttachment ||
         !_currentView ||
         _roomDialog is MaterialPageRoute<MatrixHistorySelection> ||
+        _readThrough != null ||
         _historyAnchor != null) {
       return;
     }
@@ -791,6 +874,55 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     }
   }
 
+  Future<void> _followQuote(
+    Object generation,
+    MatrixTimeline timeline,
+    MatrixTimelineItem item,
+    MatrixHistoryMatch? destination,
+  ) async {
+    final id = item.replyToEventId;
+    final origin = MatrixHistoryMatch.loaded(timeline, item);
+    if (id == null || origin == null) return;
+    bool current() {
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      return (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
+          _canAct(generation) &&
+          _roomDialog == null &&
+          identical(timeline, _client.loadedTimeline(widget.roomId)) &&
+          item.replyToEventId == id &&
+          origin.current(timeline);
+    }
+
+    if (!current()) return;
+    if (destination == null) {
+      if (_loadingTimeline != null ||
+          !_client.hasOlder(widget.roomId) ||
+          !timeline.mayLoadQuote(id)) {
+        return;
+      }
+      // One explicit page per tap. Stay on the reply until its original
+      // arrives, without reading newer messages or walking history.
+      setState(() {
+        _historyAnchor = origin;
+        _replyOrigin = null;
+      });
+      await _loadOlder();
+      if (!current() || !identical(origin, _historyAnchor)) return;
+      final loaded = timeline[id];
+      if (loaded == null) return;
+      destination = MatrixHistoryMatch.loaded(timeline, loaded);
+    }
+    if (destination == null ||
+        destination.item.eventId != id ||
+        !destination.current(timeline)) {
+      return;
+    }
+    setState(() {
+      _replyOrigin = origin;
+      _historyAnchor = destination;
+    });
+  }
+
   Future<void> _answerInvite(Object generation, {required bool accept}) async {
     if (!_canAct(generation) ||
         _handlingInvite ||
@@ -827,10 +959,38 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     }
   }
 
-  Future<void> _send(Object generation) async {
-    if (!_canAct(generation) ||
-        _sending ||
-        _client.room(widget.roomId)?.invited != false) {
+  bool _canCompose(Object generation, Object intent) {
+    final state = WidgetsBinding.instance.lifecycleState;
+    return !_sending &&
+        identical(intent, _composerIntent) &&
+        (state == null || state == AppLifecycleState.resumed) &&
+        _canAct(generation) &&
+        _client.room(widget.roomId)?.invited == false;
+  }
+
+  void _finishComposition({required bool sent}) {
+    _composerIntent = Object();
+    _retry = null;
+    if (_editing != null) {
+      _composer.text = _beforeEdit ?? '';
+    } else if (sent) {
+      _composer.clear();
+    }
+    _beforeEdit = null;
+    _replyTo = null;
+    _thread = null;
+    _editing = null;
+    _editingRevision = null;
+    _replyRevision = null;
+    _targetRoom = null;
+    final deferred = _deferredDraft;
+    _deferredDraft = null;
+    if (deferred != null && _composer.text.isEmpty) _restoreDraft(deferred);
+    _draft?.replace(_composer.text);
+  }
+
+  Future<void> _send(Object generation, Object intent) async {
+    if (!_canCompose(generation, intent)) {
       return;
     }
     finishComposerLinks(_composer);
@@ -884,19 +1044,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
           identical(_thread, thread) &&
           ((editing == null && reply == null) ||
               identical(_client.loadedTimeline(widget.roomId), timeline))) {
-        final restore = editing != null ? _beforeEdit : null;
-        _composer.clear();
-        setState(() {
-          _beforeEdit = null;
-          _replyTo = null;
-          _thread = null;
-          _editing = null;
-          _editingRevision = null;
-          _replyRevision = null;
-          _targetRoom = null;
-        });
-        if (restore != null) _composer.text = restore;
-        _draft?.replace(_composer.text);
+        setState(() => _finishComposition(sent: true));
         unawaited(_draft?.flush());
       }
     } catch (error) {
@@ -943,19 +1091,22 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     }
   }
 
-  Future<void> _attach(Object generation) async {
-    if (_sending || _thread != null || !_canAct(generation)) return;
+  Future<void> _attach(Object generation, Object intent) async {
+    if (!_canCompose(generation, intent) ||
+        _editing != null ||
+        _replyTo != null) {
+      return;
+    }
     final client = _client;
     final roomId = widget.roomId;
     bool current() {
       final state = WidgetsBinding.instance.lifecycleState;
       return (state == null || state == AppLifecycleState.resumed) &&
           _canAct(generation) &&
-          _thread == null &&
+          identical(intent, _composerIntent) &&
           client.room(roomId)?.invited == false;
     }
 
-    if (client.room(roomId)?.invited != false) return;
     final labels = l10nOf(context);
     setState(() {
       _sending = true;
@@ -1172,7 +1323,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                   ],
                 ),
               ),
-            if (available.contains(MessageAction.reply))
+            if (!_sending && available.contains(MessageAction.reply))
               ListTile(
                 leading: const Icon(Icons.reply),
                 title: Text(
@@ -1184,7 +1335,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                 ),
                 onTap: () => Navigator.pop(context, 'reply'),
               ),
-            if (startThread && available.contains(MessageAction.reply))
+            if (!_sending &&
+                startThread &&
+                available.contains(MessageAction.reply))
               ListTile(
                 key: const ValueKey('matrix-thread-start'),
                 leading: const Icon(Icons.forum_outlined),
@@ -1204,7 +1357,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                 title: Text(l10nOf(context).menuForward),
                 onTap: () => Navigator.pop(context, 'forward'),
               ),
-            if (available.contains(MessageAction.edit))
+            if (!_sending && available.contains(MessageAction.edit))
               ListTile(
                 leading: const Icon(Icons.edit_outlined),
                 title: Text(l10nOf(context).menuEdit),
@@ -1251,7 +1404,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         case 'reply':
           _startReply(item);
         case 'edit':
+          if (_sending) return;
           setState(() {
+            _composerIntent = Object();
             _retry = null;
             _beforeEdit ??= _replyTo == null ? _composer.text : '';
             _editing = item;
@@ -1307,6 +1462,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       return;
     }
     setState(() {
+      _composerIntent = Object();
       _retry = null;
       _thread = thread;
       _replyTo = item;
@@ -1575,22 +1731,58 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     final room = _client.room(widget.roomId);
     final partner = _partner;
     final generation = _viewGeneration;
+    final intent = _composerIntent;
     final target = _editing ?? _replyTo;
     final timeline = _client.timeline(widget.roomId);
+    _rendered = _display(timeline, room);
+    // Capture one opening boundary per room visit. A sync refresh must
+    // never pull a reader away from the latest messages or an older page.
+    if (_rows == null) {
+      _historyAnchor = widget.initialMessage;
+      _readThrough = _historyAnchor == null ? room?.readThrough : null;
+    }
     final rows = timeline.displayRows(
       showMembership: _client.showMembershipEvents,
       reuse: _rows,
     );
     _rows = rows;
+    final readThrough = _readThrough;
+    final owner = _client.userId;
+    final previous = _historyAnchor;
+    if (readThrough != null &&
+        owner != null &&
+        (previous == null ||
+            previous.firstUnread && !previous.current(timeline))) {
+      _historyAnchor = MatrixHistoryMatch.unread(
+        timeline,
+        rows,
+        readThrough,
+        owner,
+      );
+    }
     final anchor = _historyAnchor;
     final origin = _replyOrigin;
     bool historyCurrent() =>
         _canAct(generation) &&
         _roomDialog == null &&
+        readThrough == _readThrough &&
         identical(anchor, _historyAnchor) &&
         identical(timeline, _client.loadedTimeline(widget.roomId));
-    _renderedNewest = rows.length == 0 ? null : rows[rows.length - 1];
+    final count = _displayCount(timeline, rows);
+    final holding = _holdingLatest = count < rows.length;
+    _newestContext = null;
+    final newest = _renderedNewest = count == 0 ? null : rows[count - 1];
     _renderedRevision = _renderedNewest?.contentRevision;
+    // The newest row can become an older row on the next sync. Give all
+    // rows the same shape so the thumbnail or expanded group moves with it.
+    Widget keyedRow(int index, MatrixTimelineItem anchor, Widget child) =>
+        Builder(
+          key: ObjectKey(anchor),
+          builder: (context) {
+            if (index == 0) _newestContext = context;
+            return child;
+          },
+        );
     final editor = _typing;
     if (allContainingRoutesCurrent(context)) _scheduleRead();
     return Scaffold(
@@ -1689,7 +1881,16 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                 controller: _scroll,
                 timeline: timeline,
                 rows: rows,
+                count: count,
                 anchor: anchor,
+                awaitingUnread: readThrough != null && anchor == null,
+                earlier:
+                    !_client.hasOlder(widget.roomId) || _loadingTimeline != null
+                    ? null
+                    : () {
+                        if (historyCurrent()) unawaited(_loadOlder());
+                      },
+                loading: _loadingTimeline != null,
                 backToReply: origin == null || !origin.current(timeline)
                     ? null
                     : () {
@@ -1704,15 +1905,23 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                         });
                       },
                 latest: () {
-                  if (historyCurrent()) {
-                    setState(() {
-                      _replyOrigin = null;
-                      _historyAnchor = null;
-                    });
+                  if (!historyCurrent()) return;
+                  if (holding) {
+                    if (_holdingLatest &&
+                        identical(newest, _renderedNewest) &&
+                        _scroll.hasClients) {
+                      _scroll.jumpTo(0);
+                    }
+                    return;
                   }
+                  setState(() {
+                    _replyOrigin = null;
+                    _readThrough = null;
+                    _historyAnchor = null;
+                  });
                 },
                 itemBuilder: (context, index) {
-                  if (index == rows.length) {
+                  if (index == count) {
                     if (room?.invited == true ||
                         !_client.hasOlder(widget.roomId)) {
                       return const SizedBox(height: 8);
@@ -1738,23 +1947,26 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                       ),
                     );
                   }
-                  final row = rows.length - 1 - index;
+                  final row = count - 1 - index;
                   final item = rows[row];
                   if (item.kind == MatrixItemKind.membership) {
                     final group = rows.membershipAt(row);
-                    final summary = _MembershipSummary(
-                      key: ObjectKey(group.anchor),
-                      items: group.items,
+                    return keyedRow(
+                      index,
+                      group.anchor,
+                      _MembershipSummary(items: group.items),
                     );
-                    return index == 0
-                        ? KeyedSubtree(key: _newestKey, child: summary)
-                        : summary;
                   }
                   final revision = item.contentRevision;
                   final root = item.threadRoot ?? item.eventId;
-                  final quoted = item.replyToEventId == null
-                      ? null
-                      : timeline[item.replyToEventId!];
+                  final quoteId = item.replyToEventId;
+                  final quoted = quoteId == null ? null : timeline[quoteId];
+                  final earlier =
+                      quoteId != null &&
+                      quoted == null &&
+                      room?.invited == false &&
+                      _client.hasOlder(widget.roomId) &&
+                      timeline.mayLoadQuote(quoteId);
                   final destination = quoted == null || identical(item, quoted)
                       ? null
                       : MatrixHistoryMatch.loaded(timeline, quoted);
@@ -1768,25 +1980,25 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                     item: item,
                     mine: item.sender == _client.userId,
                     quoted: quoted,
-                    onQuote: destination == null
+                    loadingQuote: earlier && _loadingTimeline != null,
+                    onQuote:
+                        destination == null &&
+                            (!earlier || _loadingTimeline != null)
                         ? null
                         : () {
                             if (!historyCurrent() ||
                                 item.contentRevision != revision ||
-                                item.replyToEventId !=
-                                    destination.item.eventId ||
-                                !destination.current(timeline)) {
+                                item.replyToEventId != quoteId) {
                               return;
                             }
-                            final from = MatrixHistoryMatch.loaded(
-                              timeline,
-                              item,
+                            unawaited(
+                              _followQuote(
+                                generation,
+                                timeline,
+                                item,
+                                destination,
+                              ),
                             );
-                            if (from == null) return;
-                            setState(() {
-                              _replyOrigin = from;
-                              _historyAnchor = destination;
-                            });
                           },
                     client: _client,
                     palette: palette,
@@ -1813,9 +2025,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                       _addReaction(generation, item, revision, key),
                     ),
                   );
-                  return index == 0
-                      ? KeyedSubtree(key: _newestKey, child: bubble)
-                      : bubble;
+                  return keyedRow(index, item, bubble);
                 },
               ),
             ),
@@ -1854,26 +2064,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                   ),
                   IconButton(
                     tooltip: l10nOf(context).actionCancel,
-                    onPressed: () {
-                      if (!_canAct(generation) ||
-                          !identical(target, _editing ?? _replyTo)) {
-                        return;
-                      }
-                      setState(() {
-                        _retry = null;
-                        if (_editing != null) {
-                          _composer.text = _beforeEdit ?? '';
-                        }
-                        _beforeEdit = null;
-                        _replyTo = null;
-                        _thread = null;
-                        _editing = null;
-                        _editingRevision = null;
-                        _replyRevision = null;
-                        _targetRoom = null;
-                        _draft?.replace(_composer.text);
-                      });
-                    },
+                    onPressed: _sending
+                        ? null
+                        : () {
+                            if (!_canCompose(generation, intent)) return;
+                            setState(() => _finishComposition(sent: false));
+                          },
                     icon: const Icon(Icons.close),
                   ),
                 ],
@@ -1925,7 +2121,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
               onChanged: editor == null
                   ? null
                   : (text) => _typed(generation, editor, text.isNotEmpty),
-              onSend: _sending || _leaving ? null : () => _send(generation),
+              onSend: _sending || _leaving
+                  ? null
+                  : () => _send(generation, intent),
               palette: palette,
               leading: [
                 if (editor != null)
@@ -1943,9 +2141,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                   ),
                 IconButton(
                   tooltip: l10nOf(context).uiAttachAFileAE85E4,
-                  onPressed: _sending || _leaving || _thread != null
+                  onPressed: _sending || _leaving || target != null
                       ? null
-                      : () => _attach(generation),
+                      : () => _attach(generation, intent),
                   icon: const Icon(Icons.attach_file),
                 ),
               ],
@@ -1960,7 +2158,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
 
 /// Joins, leaves and profile changes, collapsed like other Matrix apps.
 class _MembershipSummary extends StatefulWidget {
-  const _MembershipSummary({super.key, required this.items});
+  const _MembershipSummary({required this.items});
 
   final Iterable<MatrixTimelineItem> items;
 
@@ -2079,7 +2277,11 @@ class _RoomHistory extends StatelessWidget {
     required this.controller,
     required this.timeline,
     required this.rows,
+    required this.count,
     required this.anchor,
+    required this.awaitingUnread,
+    required this.earlier,
+    required this.loading,
     required this.backToReply,
     required this.latest,
     required this.itemBuilder,
@@ -2088,21 +2290,86 @@ class _RoomHistory extends StatelessWidget {
   final ScrollController controller;
   final MatrixTimeline timeline;
   final MatrixTimelineRows rows;
+  final int count;
   final MatrixHistoryMatch? anchor;
+  final bool awaitingUnread;
+  final VoidCallback? earlier;
+  final bool loading;
   final VoidCallback? backToReply;
   final VoidCallback latest;
   final IndexedWidgetBuilder itemBuilder;
 
+  int? _rowForKey(Key key) => switch (key) {
+    ObjectKey(value: final MatrixTimelineItem anchor) => rows.rowForAnchor(
+      anchor,
+    ),
+    _ => null,
+  };
+
   @override
   Widget build(BuildContext context) {
     final hit = anchor;
+    final newest = TextButton.icon(
+      key: const ValueKey('matrix-history-latest'),
+      onPressed: latest,
+      icon: const Icon(Icons.arrow_downward),
+      label: Text(l10nOf(context).telegramLatestMessages),
+    );
     if (hit == null) {
-      return ListView.builder(
+      final list = ListView.builder(
         controller: controller,
         reverse: true,
         padding: courierHistoryInsets,
-        itemCount: rows.length + 1,
+        itemCount: count + (awaitingUnread ? 0 : 1),
         itemBuilder: itemBuilder,
+        findChildIndexCallback: (key) {
+          final row = _rowForKey(key);
+          return row == null || row >= count ? null : count - 1 - row;
+        },
+      );
+      if (!awaitingUnread) {
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            list,
+            if (count < rows.length)
+              Align(
+                alignment: AlignmentDirectional.bottomEnd,
+                child: Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 12, bottom: 8),
+                  child: IconButton.filledTonal(
+                    key: const ValueKey('matrix-live-latest'),
+                    tooltip: l10nOf(context).telegramLatestMessages,
+                    icon: const Icon(Icons.vertical_align_bottom),
+                    onPressed: latest,
+                  ),
+                ),
+              ),
+          ],
+        );
+      }
+      return Column(
+        children: [
+          Expanded(child: list),
+          const Text('Your last read position is outside this view.'),
+          Wrap(
+            alignment: WrapAlignment.center,
+            children: [
+              if (earlier != null || loading)
+                TextButton.icon(
+                  key: const ValueKey('matrix-unread-earlier'),
+                  onPressed: earlier,
+                  icon: const Icon(Icons.arrow_upward),
+                  label: Text(
+                    loading
+                        ? l10nOf(context).uiLoading33CE41
+                        : l10nOf(context).uiLoadEarlierMessages4AC08D,
+                  ),
+                ),
+              newest,
+            ],
+          ),
+        ],
       );
     }
     final row = hit.current(timeline)
@@ -2126,6 +2393,12 @@ class _RoomHistory extends StatelessWidget {
                       sliver: SliverList.builder(
                         // Include the older-page button.
                         itemCount: row + 1,
+                        findChildIndexCallback: (key) {
+                          final current = _rowForKey(key);
+                          return current == null || current >= row
+                              ? null
+                              : row - 1 - current;
+                        },
                         itemBuilder: (context, index) =>
                             itemBuilder(context, target + 1 + index),
                       ),
@@ -2135,6 +2408,12 @@ class _RoomHistory extends StatelessWidget {
                       padding: courierHistoryInsets.copyWith(top: 0),
                       sliver: SliverList.builder(
                         itemCount: target + 1,
+                        findChildIndexCallback: (key) {
+                          final current = _rowForKey(key);
+                          return current == null || current <= row
+                              ? null
+                              : current - row;
+                        },
                         itemBuilder: (context, index) {
                           final bubble = itemBuilder(context, target - index);
                           return index == 0
@@ -2146,7 +2425,24 @@ class _RoomHistory extends StatelessWidget {
                                   color: Theme.of(
                                     context,
                                   ).colorScheme.primary.withValues(alpha: 0.13),
-                                  child: bubble,
+                                  child: hit.firstUnread
+                                      ? Column(
+                                          children: [
+                                            Text(
+                                              l10nOf(
+                                                context,
+                                              ).telegramFirstUnread,
+                                              key: const ValueKey(
+                                                'matrix-first-unread',
+                                              ),
+                                              style: Theme.of(
+                                                context,
+                                              ).textTheme.labelLarge,
+                                            ),
+                                            bubble,
+                                          ],
+                                        )
+                                      : bubble,
                                 )
                               : bubble;
                         },
@@ -2165,12 +2461,7 @@ class _RoomHistory extends StatelessWidget {
                 icon: const Icon(Icons.reply),
                 label: const Text('Back to reply'),
               ),
-            TextButton.icon(
-              key: const ValueKey('matrix-history-latest'),
-              onPressed: latest,
-              icon: const Icon(Icons.arrow_downward),
-              label: const Text('Latest messages'),
-            ),
+            newest,
           ],
         ),
       ],
@@ -2186,6 +2477,7 @@ class _MatrixBubble extends StatelessWidget {
     required this.previousTime,
     required this.mine,
     required this.quoted,
+    required this.loadingQuote,
     required this.onQuote,
     required this.client,
     required this.palette,
@@ -2202,6 +2494,7 @@ class _MatrixBubble extends StatelessWidget {
   final DateTime? previousTime;
   final bool mine;
   final MatrixTimelineItem? quoted;
+  final bool loadingQuote;
   final VoidCallback? onQuote;
   final MatrixClientService client;
   final ConestPalette palette;
@@ -2211,6 +2504,20 @@ class _MatrixBubble extends StatelessWidget {
   final VoidCallback? onThread;
   final int? threadCount;
   final ValueChanged<String> onReact;
+
+  String _quoteText(BuildContext context) {
+    final source = quoted;
+    if (source != null) {
+      return '${_shortName(source.sender)}: ${_preview(source)}';
+    }
+    final labels = l10nOf(context);
+    final status = loadingQuote
+        ? labels.uiLoading33CE41
+        : onQuote == null
+        ? labels.uiUnavailable2C9C1F
+        : labels.uiLoadEarlierMessages4AC08D;
+    return '${labels.telegramOriginalMessage} · $status';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2225,7 +2532,7 @@ class _MatrixBubble extends StatelessWidget {
       previousTime: previousTime,
       onMenu: onLongPress,
       plainText:
-          quoted == null &&
+          item.replyToEventId == null &&
           onThread == null &&
           item.kind == MatrixItemKind.text &&
           item.body.length <= 2048 &&
@@ -2234,10 +2541,12 @@ class _MatrixBubble extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (quoted != null)
+          if (item.replyToEventId != null)
             Semantics(
               button: onQuote != null,
-              label: onQuote == null ? null : 'Show quoted message',
+              label: onQuote == null || quoted == null
+                  ? null
+                  : 'Show quoted message',
               child: InkWell(
                 key: ValueKey(('matrix-quote', item.eventId)),
                 onTap: onQuote,
@@ -2254,7 +2563,7 @@ class _MatrixBubble extends StatelessWidget {
                     ),
                   ),
                   child: Text(
-                    "${(_shortName(quoted!.sender))}: ${(_preview(quoted!))}",
+                    _quoteText(context),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 12, color: meta),

@@ -8,14 +8,8 @@ import 'package:path/path.dart' as p;
 
 import 'carrier.dart';
 import 'native_queue.dart';
+import 'net/tor_frame.dart';
 import 'transport_models.dart';
-
-/// Version byte at the start of each frame Conest sends between onion
-/// services.
-const int _frameVersion = 1;
-
-/// Length of a v3 onion host, `<56 base32>.onion`.
-const int _onionHostLength = 62;
 
 /// Over Tor, envelopes up to 4 MiB in frames just under the native 1 MiB
 /// stream frame limit.
@@ -25,8 +19,7 @@ const CarrierFraming torFraming = CarrierFraming(
 );
 
 /// A v3 onion host, `<56 base32 characters>.onion`.
-bool isValidTorAddress(String address) =>
-    RegExp(r'^[a-z2-7]{56}\.onion$').hasMatch(address);
+bool isValidTorAddress(String address) => TorFrame.validHost(address);
 
 /// Pluggable transports the bundled client (lyrebird) provides.
 const Set<String> supportedBridgeTransports = {
@@ -178,8 +171,18 @@ class NativeTorApi implements TorApi {
 
   final NativeCommandQueue _queue;
 
+  Stream<Map<String, dynamic>> get _carrierEvents => _queue.events;
+
+  // Keep the public TorApi event format for direct users. The carrier
+  // consumes worker-decoded bytes without another base64 round trip.
   @override
-  Stream<Map<String, dynamic>> get events => _queue.events;
+  Stream<Map<String, dynamic>> get events => _carrierEvents.map((event) {
+    final data = event['data'];
+    if (event['type'] == 'frame' && data is Uint8List) {
+      return {...event, 'data': base64Encode(data)};
+    }
+    return event;
+  });
 
   @override
   Future<String> start({
@@ -208,13 +211,11 @@ class NativeTorApi implements TorApi {
   }
 
   @override
-  Future<void> send(String onion, Uint8List frame) => _queue.request('send', {
-    'onion': onion,
-    'data': base64Encode(frame),
-  }, const Duration(minutes: 3));
+  Future<void> send(String onion, Uint8List frame) =>
+      _queue.sendTorFrame(onion, frame);
 
   @override
-  Future<void> stop() => _queue.request('stop');
+  Future<void> stop() => _queue.requestAndPark('stop');
 
   @override
   Future<int> openWebProxy(String user, String password) async {
@@ -342,6 +343,7 @@ class TorCarrierChannel implements ManagedCarrierChannel {
       final user = credentials.user;
       final password = credentials.password;
       final port = await _api.openWebProxy(user, password);
+      if (opening.isCompleted) return;
       if (!current()) {
         opening.complete(null);
         return;
@@ -350,6 +352,7 @@ class TorCarrierChannel implements ManagedCarrierChannel {
       final proxy = _webProxy = (port: port, user: user, password: password);
       opening.complete(proxy);
     } catch (error, stack) {
+      if (opening.isCompleted) return;
       if (current()) {
         opening.completeError(error, stack);
       } else {
@@ -365,7 +368,9 @@ class TorCarrierChannel implements ManagedCarrierChannel {
     _started = false;
     final generation = ++_generation;
     _webProxy = null;
+    final opening = _openingWebProxy;
     _openingWebProxy = null;
+    if (opening != null && !opening.isCompleted) opening.complete(null);
     _proxyCredentials = null;
     final retry = _retryWait;
     _retryWait = null;
@@ -400,10 +405,7 @@ class TorCarrierChannel implements ManagedCarrierChannel {
       throw ArgumentError('Not an onion address.');
     }
     final generation = _generation;
-    await _api.send(
-      address,
-      Uint8List.fromList([_frameVersion, ...ascii.encode(me), ...frame]),
-    );
+    await _api.send(address, TorFrame.pack(me, frame));
     if (!_started ||
         generation != _generation ||
         _state != TorCarrierState.connected) {
@@ -416,9 +418,16 @@ class TorCarrierChannel implements ManagedCarrierChannel {
     var backoff = const Duration(seconds: 5);
     await _closing;
     if (!current()) return;
-    _events ??= _api.events.listen((event) {
+    final api = _api;
+    final source = api is NativeTorApi ? api._carrierEvents : api.events;
+    final events = source.listen((event) {
       if (current()) _event(event);
     });
+    if (!current()) {
+      await events.cancel();
+      return;
+    }
+    _events = events;
     while (current()) {
       try {
         _setState(TorCarrierState.connecting);
@@ -468,23 +477,8 @@ class TorCarrierChannel implements ManagedCarrierChannel {
           onStatusChanged?.call();
         }
       case 'frame':
-        final data = event['data'];
-        if (data is! String) return;
-        final Uint8List bytes;
-        try {
-          bytes = base64Decode(data);
-        } on FormatException {
-          return;
-        }
-        if (bytes.length <= 1 + _onionHostLength || bytes[0] != _frameVersion) {
-          return;
-        }
-        final sender = ascii.decode(
-          bytes.sublist(1, 1 + _onionHostLength),
-          allowInvalid: true,
-        );
-        if (!isValidTorAddress(sender)) return;
-        onFrame(sender, Uint8List.sublistView(bytes, 1 + _onionHostLength));
+        final frame = TorFrame.unpack(event['data']);
+        if (frame != null) onFrame(frame.$1, frame.$2);
     }
   }
 

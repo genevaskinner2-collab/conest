@@ -16,6 +16,25 @@ void main() {
   test('the requested attachment scheduler backend is loaded', () {
     final backend = Platform.environment['CONEST_BLOCK_SCHEDULE_NATIVE'];
     if (backend != null) expect(BlockSchedule.isNative, backend == '1');
+    final limits = Platform.environment['CONEST_BLOCK_SCHEDULE_V2_NATIVE'];
+    if (limits != null) expect(BlockSchedule.hasNativeLimits, limits == '1');
+    expect(
+      BlockSchedule.refill(
+        0x8000,
+        2,
+        4,
+        4,
+        1,
+        1,
+        0,
+        0,
+        linked: 1,
+        maxPaths: 0,
+        retained: 2,
+        readsPerAccount: 2,
+      ),
+      BlockSchedule.hasNativeLimits ? 2 | 2 << 3 : -1,
+    );
     final live = Platform.environment['CONEST_BLOCK_CHOICE_NATIVE'];
     final route = Platform.environment['CONEST_BLOCK_ROUTE_NATIVE'];
     final timing = Platform.environment['CONEST_BLOCK_ROUTE_V2_NATIVE'];
@@ -54,6 +73,61 @@ void main() {
   });
 
   for (final native in [true, false]) {
+    test('a new sibling cannot bypass a running path limit $native', () {
+      for (final maximum in [1, 2]) {
+        final set = BlockSourceSet(
+          primary: _sender,
+          blockBytes: _blockBytes,
+          useNativePlanner: native,
+        );
+        if (maximum == 2) set.add(_own);
+        final paths = (direct: null, maximum: maximum);
+        final pick = set.planWindow(paths: paths);
+        for (var index = 0; index < maximum; index++) {
+          set.begin(index, pick(index)!);
+        }
+        const newPeer = BlockSource.peer('new');
+        set.add(newPeer, preferred: true);
+        expect(pick(2), set.choose(2, paths: paths));
+        expect(pick(2), isNot(newPeer));
+        set.peerRouteChanged(_sender.id);
+        expect(pick(2), newPeer);
+      }
+    });
+
+    test(
+      'a reset during hedge admission releases the entire sweep $native',
+      () {
+        for (final resetAt in [0, 1]) {
+          var now = DateTime.utc(2026);
+          final set =
+              BlockSourceSet(
+                  primary: _sender,
+                  blockBytes: _blockBytes,
+                  now: () => now,
+                  useNativePlanner: native,
+                )
+                ..add(_own)
+                ..begin(0, _sender)
+                ..begin(1, _sender);
+          now = now.add(const Duration(seconds: 9));
+          final asked = <int>[];
+          final taken = set.takeHedges(
+            admit: (index, source) {
+              asked.add(index);
+              if (index == resetAt) set.resetRoutes();
+              return true;
+            },
+          );
+          expect(asked, [0, if (resetAt == 1) 1]);
+          expect(taken, isEmpty);
+          expect(set.hasRequests, isFalse);
+          expect(set.inFlightOn(_own), 0);
+          expect(set.nextHedgeIn(), isNull);
+        }
+      },
+    );
+
     test(
       'provider refills cannot loop failed peer probes (native allowed $native)',
       () {
@@ -413,6 +487,53 @@ void main() {
         sets.first.inFlightOn(_relay) + sets.first.inFlightOn(_other),
         lessThanOrEqualTo(capacity),
       );
+    }
+    expect(compared, greaterThan(500));
+  });
+
+  test('restricted windows match live choices after every request', () {
+    var compared = 0;
+    for (var bits = 0; bits < 256; bits++) {
+      final paths = (
+        direct: bits & 1 == 0 ? null : _sender.id,
+        maximum: (bits >> 1) % 3,
+      );
+      final held = <BlockSource>{if (bits & 4 != 0) _own};
+      final local = bits & 8 == 0 ? null : _other;
+      final sets = [
+        for (final native in [true, false])
+          BlockSourceSet(
+              primary: _sender,
+              blockBytes: _blockBytes,
+              windowPerSource: 4,
+              useNativePlanner: native,
+            )
+            ..add(_own)
+            ..add(_other)
+            ..add(_relay)
+            ..retainWithin(bits & 16 == 0 ? 1 : 2, localCache: local)
+            ..updateRelayAvailability(
+              _relay.id,
+              allowed: true,
+              draining: bits & 32 != 0,
+            ),
+      ];
+      for (final set in sets) {
+        if (bits & 64 != 0) set.begin(0, _own);
+        if (bits & 128 != 0) set.begin(1, _relay);
+      }
+      final choose = sets.first.planWindow(paths: paths, held: held);
+      for (var index = 2; ; index++) {
+        final actual = choose(index);
+        final expected = sets.last.choose(index, paths: paths, held: held);
+        expect(actual, expected, reason: 'policy $bits at request $index');
+        if (actual == null) break;
+        for (final set in sets) {
+          set.begin(index, actual);
+        }
+        expect(index, lessThan(18));
+        compared++;
+      }
     }
     expect(compared, greaterThan(500));
   });

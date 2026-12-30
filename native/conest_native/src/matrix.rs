@@ -881,9 +881,9 @@ async fn invite_member(scope: ClientScope, send: bool, request: &Value) -> Resul
     Ok(json!({"roomId":room.room_id(),"owner":owner,"userId":target,"invited":true}))
 }
 
-async fn room_summary(room: &matrix_sdk::Room, invited: bool) -> Value {
+async fn room_summary(room: &matrix_sdk::Room, invited: bool, read_position: bool) -> Value {
     let counts = room.unread_notification_counts();
-    json!({
+    let mut summary = json!({
         "roomId": room.room_id().to_string(),
         "name": room.display_name().await.map(|name| name.to_string()).unwrap_or_default(),
         "direct": if invited { room.is_direct().await.unwrap_or(false) } else { direct::candidate(room) },
@@ -901,7 +901,18 @@ async fn room_summary(room: &matrix_sdk::Room, invited: bool) -> Value {
             .into_iter()
             .map(|target| target.to_string())
             .collect::<Vec<_>>(),
-    })
+    });
+    if read_position && !invited && room.num_unread_messages() > 0 {
+        // The subscribed event cache already reconciles implicit, private,
+        // public and main-thread receipts in sync order. No per-room I/O.
+        let receipts = room.read_receipts();
+        room_order::read_position(
+            &mut summary,
+            receipts.latest_active.as_ref().map(|r| r.event_id.as_str()),
+            receipts.num_unread,
+        );
+    }
+    summary
 }
 
 async fn run(
@@ -1013,12 +1024,14 @@ async fn run(
         }
         "rooms" => {
             let client = scope.client()?;
+            let read_position = request["readPosition"].as_u64() == Some(1)
+                && client.event_cache().has_subscribed();
             let mut rooms = Vec::new();
             for room in client.joined_rooms() {
-                rooms.push(room_summary(&room, false).await);
+                rooms.push(room_summary(&room, false, read_position).await);
             }
             for room in client.invited_rooms() {
-                rooms.push(room_summary(&room, true).await);
+                rooms.push(room_summary(&room, true, false).await);
             }
             room_order::order(&mut rooms);
             let mut result = json!({"roomOrder":1});
@@ -1556,6 +1569,30 @@ async fn superseded(scope: ClientScope, sas: &SasVerification, flow_id: &str) ->
     }
 }
 
+fn room_sync_frame(rooms: &matrix_sdk::sync::RoomUpdates, mode: display::Mode) -> Value {
+    let changed = rooms
+        .joined
+        .keys()
+        .chain(rooms.invited.keys())
+        .chain(rooms.left.keys())
+        .map(|id| Value::String(id.to_string()))
+        .collect();
+    let mut frame = json!({"type": "sync"});
+    frame["rooms"] = Value::Array(changed);
+    // The room list refresh can coalesce a leave and a rejoin. Send
+    // explicit departures with this ordered sync before the next batch.
+    if mode == display::Mode::Timeline && !rooms.left.is_empty() {
+        frame["leftRooms"] = Value::Array(
+            rooms
+                .left
+                .keys()
+                .map(|id| Value::String(id.to_string()))
+                .collect(),
+        );
+    }
+    frame
+}
+
 /// Keeps the store current and tells Dart which rooms changed. The SDK
 /// persists the sync position itself, so a restart resumes where it was.
 async fn sync_loop(
@@ -1671,16 +1708,7 @@ async fn sync_loop(
                         }
                     }
                 }
-                let changed = response
-                    .rooms
-                    .joined
-                    .keys()
-                    .chain(response.rooms.invited.keys())
-                    .chain(response.rooms.left.keys())
-                    .map(|id| Value::String(id.to_string()))
-                    .collect();
-                let mut frame = json!({"type": "sync"});
-                frame["rooms"] = Value::Array(changed);
+                let mut frame = room_sync_frame(&response.rooms, mode);
                 if !pins_changed.is_empty() {
                     frame["roomPinsChanged"] = Value::Array(pins_changed);
                 }
@@ -1712,6 +1740,35 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::time::Duration;
+
+    #[test]
+    fn sync_explicitly_retires_only_the_rooms_left_by_this_account() {
+        use super::{display::Mode, room_sync_frame};
+        use matrix_sdk::{ruma::room_id, sync::RoomUpdates};
+        let mut rooms = RoomUpdates::default();
+        rooms
+            .joined
+            .entry(room_id!("!joined:test").to_owned())
+            .or_default();
+        rooms
+            .invited
+            .entry(room_id!("!invited:test").to_owned())
+            .or_default();
+        assert!(
+            room_sync_frame(&rooms, Mode::Timeline)
+                .get("leftRooms")
+                .is_none()
+        );
+        rooms
+            .left
+            .entry(room_id!("!former:test").to_owned())
+            .or_default();
+        let mut expected =
+            json!({"type":"sync","rooms":["!joined:test","!invited:test","!former:test"]});
+        assert_eq!(room_sync_frame(&rooms, Mode::Raw), expected);
+        expected["leftRooms"] = json!(["!former:test"]);
+        assert_eq!(room_sync_frame(&rooms, Mode::Timeline), expected);
+    }
 
     #[test]
     fn timeline_batches_keep_their_storage_and_existing_wire() {

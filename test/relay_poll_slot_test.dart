@@ -154,6 +154,45 @@ void main() {
     },
   );
 
+  for (final stop in [false, true]) {
+    test(
+      'retiring a relay during listen releases its quiet stream (stop=$stop)',
+      () async {
+        final slot = RelayPollSlot(0);
+        var cancelled = 0;
+        final source = StreamController<int>(
+          onListen: () {
+            expect(slot.watching('host'), isTrue);
+            if (stop) {
+              slot.stop();
+            } else {
+              slot.reconsider(() => 'replacement');
+            }
+          },
+          onCancel: () {
+            cancelled++;
+          },
+        );
+        final values = slot.watch('host', 'old', source.stream).toList();
+        await Future<void>.delayed(Duration.zero);
+        expect(source.hasListener, isFalse);
+        expect(cancelled, 1);
+        expect(await values.timeout(const Duration(seconds: 1)), isEmpty);
+        expect(slot.watching('host'), isFalse);
+        expect(slot.receiving, isFalse);
+        expect(slot.active, !stop);
+        if (!stop) {
+          expect(
+            await slot.watch('next', 'replacement', Stream.value(7)).single,
+            7,
+          );
+          slot.stop();
+        }
+        await source.close();
+      },
+    );
+  }
+
   test(
     'shutdown cancels a quiet subscription without another heartbeat',
     () async {

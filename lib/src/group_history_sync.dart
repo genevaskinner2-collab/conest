@@ -113,6 +113,14 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   /// does not require cloning the entire verified membership graph.
   GroupMembershipRecord? get currentRecord => _membership.current;
 
+  bool hasNewerAccountMembership(GroupRecord stored) {
+    final head = publishableHead();
+    if (head == null) return false;
+    final signed = _membership.groupOf(head);
+    return signed.membershipVersion > stored.membershipVersion &&
+        (signed.memberAccounts.isNotEmpty || stored.memberAccounts.isNotEmpty);
+  }
+
   /// A repeated send can reuse the verified proof at the same version.
   /// Admission boundaries and upgrade proofs come from the signed record.
   GroupHistoryEvent? matchingProof(GroupRecord base) {
@@ -130,6 +138,14 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   /// An exact historical retry also needs one complete effective head.
   GroupMembershipRecord? publishableHead({String? proofId}) =>
       behind ? null : _membership.currentProof(proofId: proofId);
+
+  bool mayDeliverMembership(
+    GroupMembershipRecord head,
+    ContactRecord peer,
+    bool departing,
+  ) =>
+      !behind &&
+      _membership.mayDeliverMembership(head, peer, departing: departing);
 
   bool hasCurrentHead(String id) => _membership.current?.id == id;
 

@@ -2044,5 +2044,7 @@
   "xmppCopyUploadInfo": "Unggah salinan terenkripsi ke layanan XMPP ini dan kirim tautan pribadi kepada penerima. Layanan mungkin menyimpan salinan. Conest tidak dapat menghapusnya.",
   "xmppCopyDownloadInfo": "Unduh salinan terenkripsi ini dari layanan berkas XMPP Anda. Layanan dapat melihat saat Anda terhubung. Conest memeriksa berkas sebelum menyimpannya.",
   "xmppCopyUnavailable": "Salinan XMPP tidak dapat dikonfirmasi. Transfer biasa tetap tersedia.",
-  "devicesSyncHistoryAccounting": "Sinkronisasi riwayat otomatis menunggu kuota data yang terverifikasi. Anda dapat menggunakan jaringan tanpa kuota."
+  "devicesSyncHistoryAccounting": "Sinkronisasi riwayat otomatis menunggu kuota data yang terverifikasi. Anda dapat menggunakan jaringan tanpa kuota.",
+  "telegramRelayPaused": "Pilihan relai Telegram sebelumnya dijeda.",
+  "telegramRelayReview": "Pilih percakapan yang akan direlai dari akun ini. Menyimpan akan mengganti pilihan sebelumnya, termasuk percakapan yang tidak tersedia di sini."
 }

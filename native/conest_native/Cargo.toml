@@ -17,6 +17,7 @@ crate-type = ["cdylib", "rlib"]
 test-relay-only = []
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 conest_core = { path = "../conest_core" }
 anyhow = "1"
 base64 = "0.22"

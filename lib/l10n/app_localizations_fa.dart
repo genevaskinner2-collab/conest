@@ -7570,4 +7570,12 @@ class AppLocalizationsFa extends AppLocalizations {
   @override
   String get devicesSyncHistoryAccounting =>
       'همگام‌سازی خودکار تاریخچه در انتظار تأیید سهمیه داده است. می‌توانید از شبکه بدون محدودیت داده استفاده کنید.';
+
+  @override
+  String get telegramRelayPaused =>
+      'انتخاب‌های قبلی انتقال پیام در Telegram موقتاً متوقف شده‌اند.';
+
+  @override
+  String get telegramRelayReview =>
+      'گفتگوهایی را که می‌خواهید از این حساب منتقل شوند انتخاب کنید. ذخیره کردن، انتخاب‌های قبلی، از جمله گفتگوهای در دسترس نبودۀ اینجا را جایگزین می‌کند.';
 }

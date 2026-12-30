@@ -416,6 +416,9 @@ impl Transport {
         if input["path"] == PICTURE {
             return self.image(input).await;
         }
+        if input["path"] == "channelForget" {
+            return self.forget_channel(input);
+        }
         let started = Instant::now();
         if let Some(deadline) = self.retry
             && deadline > started
@@ -458,7 +461,12 @@ impl Transport {
                     .bearer_auth(&active.bearer)
             }
         };
-        let (status, retry, bytes) = send_bounded(request, path == INVITE).await?;
+        let JsonReply {
+            status,
+            retry,
+            bytes,
+            ..
+        } = send_bounded(request, path == INVITE).await?;
         if exchange.is_none()
             && self
                 .grant
@@ -531,13 +539,31 @@ impl Transport {
     }
 }
 
+struct JsonReply {
+    status: u16,
+    retry: Option<f64>,
+    bytes: Vec<u8>,
+    date: Option<header::HeaderValue>,
+}
+
 /// All JSON responses have the same size ceiling and fixed-origin client.
 async fn send_bounded(
     request: reqwest::RequestBuilder,
     independent: bool,
-) -> Result<(u16, Option<f64>, Vec<u8>), Error> {
+) -> Result<JsonReply, Error> {
     let mut response = request.send().await?;
     let status = response.status().as_u16();
+    let date = if response
+        .headers()
+        .get_all(header::DATE)
+        .iter()
+        .nth(1)
+        .is_none()
+    {
+        response.headers_mut().remove(header::DATE)
+    } else {
+        None
+    };
     let retry = response
         .headers()
         .get(header::RETRY_AFTER)
@@ -557,7 +583,12 @@ async fn send_bounded(
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok((status, retry, bytes))
+    Ok(JsonReply {
+        status,
+        retry,
+        bytes,
+        date,
+    })
 }
 
 /// Keep the JSON HTTP contract. Both conversion steps run off the UI

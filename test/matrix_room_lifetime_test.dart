@@ -319,6 +319,215 @@ void main() {
   final backToReply = find.byKey(const ValueKey('matrix-history-to-reply'));
   final latest = find.byKey(const ValueKey('matrix-history-latest'));
 
+  final earlier = {..._message, 'event_id': r'$before'};
+  Future<(_Native, MatrixClientService)> showUnloadedQuote(
+    WidgetTester tester, {
+    bool removed = false,
+  }) async {
+    final native = _Native();
+    final client = await _client(native);
+    native.emit({
+      'type': 'timeline',
+      'roomId': _roomId,
+      'limited': true,
+      'prevBatch': 'before',
+      'events': [
+        if (removed)
+          {
+            'event_id': r'$gone',
+            'type': 'm.room.redaction',
+            'redacts': r'$before',
+          },
+        {
+          ..._message,
+          'event_id': 'answer',
+          'content': {
+            'msgtype': 'm.text',
+            'body': 'My reply',
+            'm.relates_to': {
+              'm.in_reply_to': {'event_id': r'$before'},
+            },
+          },
+        },
+      ],
+    });
+    await tester.pump();
+    await _show(tester, client);
+    native.cursors.clear();
+    native.reads.clear();
+    return (native, client);
+  }
+
+  testWidgets('an unloaded Matrix quote requests only one page per tap', (
+    tester,
+  ) async {
+    final (native, _) = await showUnloadedQuote(tester);
+    expect(
+      find.text('Original message · Load earlier messages'),
+      findsOneWidget,
+    );
+    expect(native.cursors, isEmpty);
+    final page = native.hold('messages');
+    final stale = tester.widget<InkWell>(quote).onTap!;
+    stale();
+    stale();
+    await tester.pumpAndSettle();
+    expect(native.cursors, ['before']);
+    expect(tester.widget<InkWell>(quote).onTap, isNull);
+    native.emit({
+      'type': 'timeline',
+      'roomId': _roomId,
+      'events': [
+        {..._message, 'event_id': 'new'},
+      ],
+    });
+    page.complete({'events': [], 'end': 'another-page'});
+    await tester.pumpAndSettle();
+    stale();
+    await tester.pumpAndSettle();
+    expect(native.cursors, ['before']);
+    expect(native.reads, isEmpty);
+    final second = native.hold('messages');
+    await tester.tap(quote);
+    second.complete({
+      'events': [
+        for (var i = 0; i < 29; i++) {..._message, 'event_id': 'filler-$i'},
+        earlier,
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(native.cursors, ['before', 'another-page']);
+    expect(target(r'$before'), findsOneWidget);
+    await tester.tap(backToReply);
+    await tester.pumpAndSettle();
+    expect(target('answer'), findsOneWidget);
+    expect(native.reads, isEmpty);
+    await tester.tap(latest);
+    await tester.pumpAndSettle();
+    expect(native.reads, [(_roomId, 'new')]);
+  });
+
+  for (final end in ['removed', 'exhausted']) {
+    testWidgets('an unloaded Matrix quote stops when $end', (tester) async {
+      final (native, _) = await showUnloadedQuote(
+        tester,
+        removed: end == 'removed',
+      );
+      if (end == 'exhausted') {
+        final page = native.hold('messages');
+        await tester.tap(quote);
+        page.complete({'events': []});
+        await tester.pumpAndSettle();
+      }
+      expect(find.text('Original message · Unavailable'), findsOneWidget);
+      expect(tester.widget<InkWell>(quote).onTap, isNull);
+      expect(native.cursors, end == 'removed' ? [] : ['before']);
+      expect(native.reads, isEmpty);
+    });
+  }
+
+  testWidgets('a failed Matrix quote page needs another explicit tap', (
+    tester,
+  ) async {
+    final (native, _) = await showUnloadedQuote(tester);
+    final page = native.hold('messages');
+    await tester.tap(quote);
+    page.completeError(StateError('offline'));
+    await tester.pumpAndSettle();
+    expect(native.cursors, ['before']);
+    expect(target('answer'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pumpAndSettle();
+    expect(native.cursors, ['before']);
+    final retry = native.hold('messages');
+    await tester.tap(quote);
+    retry.complete({
+      'events': [earlier],
+    });
+    await tester.pumpAndSettle();
+    expect(target(r'$before'), findsOneWidget);
+    expect(native.cursors, ['before', 'before']);
+    expect(native.reads, isEmpty);
+  });
+
+  for (final end in [
+    'latest',
+    'redaction',
+    'sign out',
+    'covered',
+    'inactive',
+    'gap',
+  ]) {
+    testWidgets('a pending Matrix quote page cannot jump after $end', (
+      tester,
+    ) async {
+      final (native, client) = await showUnloadedQuote(tester);
+      final page = native.hold('messages');
+      await tester.tap(quote);
+      await tester.pumpAndSettle();
+      expect(native.cursors, ['before']);
+      final navigator = Navigator.of(tester.element(quote));
+      switch (end) {
+        case 'latest':
+          await tester.tap(latest);
+        case 'redaction':
+          native.emit({
+            'type': 'timeline',
+            'roomId': _roomId,
+            'events': [
+              {
+                'event_id': 'gone',
+                'type': 'm.room.redaction',
+                'redacts': 'answer',
+              },
+            ],
+          });
+        case 'sign out':
+          await client.signOut();
+        case 'inactive':
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.inactive,
+          );
+          addTearDown(
+            () => tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.resumed,
+            ),
+          );
+        case 'covered':
+          unawaited(
+            navigator.push<void>(
+              MaterialPageRoute(builder: (_) => const Scaffold()),
+            ),
+          );
+        case 'gap':
+          native.emit({
+            'type': 'timeline',
+            'roomId': _roomId,
+            'limited': true,
+            'events': [_message],
+          });
+      }
+      await tester.pumpAndSettle();
+      page.complete({
+        'events': [earlier],
+      });
+      await tester.pumpAndSettle();
+      if (end == 'covered') {
+        navigator.pop();
+        await tester.pumpAndSettle();
+      } else if (end == 'inactive') {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+      }
+      expect(target(r'$before'), findsNothing);
+      expect(backToReply, findsNothing);
+      expect(native.cursors, ['before']);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets(
     'a Matrix quote jumps both ways without reading or loading history',
     (tester) async {
@@ -1500,6 +1709,154 @@ void main() {
       expect(field, findsNothing);
     },
   );
+
+  Future<void> startTarget(WidgetTester tester, {bool edit = false}) async {
+    tester.widget<CourierRoomBubble>(find.byType(CourierRoomBubble)).onMenu!();
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.widgetWithIcon(ListTile, edit ? Icons.edit_outlined : Icons.reply),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  final cancelTarget = find.widgetWithIcon(IconButton, Icons.close);
+  final fileButton = find.widgetWithIcon(IconButton, Icons.attach_file);
+  String composerText(WidgetTester tester) =>
+      tester.widget<TextField>(field).controller!.text;
+
+  for (final action in [
+    'file picker',
+    'cancel edit',
+    'send edit',
+    'cancel reply',
+    'send reply',
+  ]) {
+    testWidgets('Matrix composer preserves a late plain draft across $action', (
+      tester,
+    ) async {
+      final native = _Native()
+        ..messageCommands = true
+        ..localDrafts = true;
+      final client = await _client(native);
+      final edit = action.endsWith('edit');
+      client.timeline(_roomId).appendAll([
+        {..._message, if (edit) 'sender': client.userId!},
+      ]);
+      final read = native.hold('draft_read');
+      final picker = Completer<FilePickerResult?>();
+      await _show(tester, client, pick: () => picker.future);
+      final picking = action == 'file picker';
+      final submitting = action.startsWith('send');
+      if (picking) {
+        await tester.tap(attach);
+      } else {
+        await startTarget(tester, edit: edit);
+        if (submitting) await tester.enterText(field, 'targeted text');
+      }
+      await tester.pump();
+      const revision = '12345678901234567890123456789012';
+      read.complete({
+        'membership': r'$join',
+        'body': 'saved plain text',
+        'revision': revision,
+      });
+      await tester.pump();
+      if (picking) {
+        picker.complete(null);
+      } else if (submitting) {
+        expect(composerText(tester), 'targeted text');
+        final sent = native.hold('send_message');
+        await tester.tap(send);
+        await tester.pump();
+        final command = native.commands.single;
+        expect(command['kind'], edit ? 'edit' : 'reply');
+        expect(command['target'], 'original');
+        expect(command['body'], 'targeted text');
+        sent.complete({'eventId': r'$sent'});
+      } else {
+        expect(composerText(tester), edit ? 'Hello' : '');
+        await tester.tap(cancelTarget);
+      }
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 1));
+      expect(composerText(tester), 'saved plain text');
+      expect(native.draftWrites, isEmpty);
+      final sent = native.hold('send_message');
+      await tester.tap(send);
+      await tester.pump();
+      expect(native.commands.last['kind'], 'text');
+      expect(native.transactions.last, revision);
+      sent.complete({'eventId': r'$plain'});
+      await tester.pumpAndSettle();
+      expect(composerText(tester), isEmpty);
+      expect(native.draftWrites.single['expected'], revision);
+    });
+  }
+
+  testWidgets('Matrix composer retires controls with the selected reply', (
+    tester,
+  ) async {
+    final native = _Native();
+    final client = await _client(native);
+    client.timeline(_roomId).appendAll([_message]);
+    var picks = 0;
+    await _show(
+      tester,
+      client,
+      pick: () async {
+        picks++;
+        return null;
+      },
+    );
+    final plainAttach = tester.widget<IconButton>(fileButton).onPressed!;
+    await startTarget(tester);
+    await tester.enterText(field, 'only a reply');
+    final oldSend = tester
+        .widget<CourierComposer>(find.byType(CourierComposer))
+        .onSend!;
+    final oldCancel = tester.widget<IconButton>(cancelTarget).onPressed!;
+    await tester.tap(cancelTarget);
+    await tester.pumpAndSettle();
+    oldSend();
+    await tester.pumpAndSettle();
+    expect(native.sentMessages, isEmpty);
+    expect(composerText(tester), 'only a reply');
+    await startTarget(tester);
+    oldCancel();
+    plainAttach();
+    await tester.pumpAndSettle();
+    expect(picks, 0);
+    expect(find.textContaining('Reply to'), findsOneWidget);
+    expect(tester.widget<IconButton>(fileButton).onPressed, isNull);
+    await tester.tap(send);
+    await tester.pumpAndSettle();
+    expect(native.sentMessages, hasLength(1));
+    await tester.tap(attach);
+    await tester.pumpAndSettle();
+    expect(picks, 1);
+  });
+
+  testWidgets('Matrix composer keeps a pending reply out of plain drafts', (
+    tester,
+  ) async {
+    final native = _Native()..messageCommands = true;
+    final client = await _client(native);
+    client.timeline(_roomId).appendAll([_message]);
+    await _show(tester, client);
+    await startTarget(tester);
+    await tester.enterText(field, 'reply in flight');
+    final cancel = tester.widget<IconButton>(cancelTarget).onPressed!;
+    final result = native.hold('send_message');
+    await tester.tap(send);
+    await tester.pump();
+    cancel();
+    await tester.pump();
+    result.complete({'eventId': r'$sent'});
+    await tester.pumpAndSettle();
+    expect(native.commands.single['kind'], 'reply');
+    expect(composerText(tester), isEmpty);
+    expect(cancelTarget, findsNothing);
+  });
 
   for (final typed in [false, true]) {
     testWidgets(

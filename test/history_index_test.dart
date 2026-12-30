@@ -26,6 +26,73 @@ class _Rows extends ListBase<String> {
 }
 
 void main() {
+  test('history import extends warmed IDs and delivery totals by one page', () {
+    final old = _Rows(2048);
+    final next = _Rows(2100);
+    final index = HistoryIndex<String>((row) => row);
+    expect(index.uniqueOrdinal(old, 'missing', immutable: true), -1);
+    index.appended(old, next, count: 52);
+    expect(index.hasCompleteOrdinals(old), isFalse);
+    expect(index.uniqueOrdinal(next, 'id-2099', immutable: true), 2099);
+    expect(next.reads, 52);
+    expect(index.indexOf(old, 'id-2099', immutable: true), -1);
+    var visits = 0;
+    final totals = HistoryDeliveryCounts<int>(
+      pending: (i) {
+        visits++;
+        return i == 1;
+      },
+      awaiting: (i) => i != 0,
+    );
+    final before = List<int>.filled(2048, 0);
+    final page = [1, 2, 0];
+    final after = [...before, ...page];
+    totals.forRows(before, immutable: true);
+    visits = 0;
+    totals.appendedBatch(before, after, page);
+    expect(totals.forRows(after, immutable: true), (pending: 1, awaiting: 2));
+    expect(totals.knownSettled(before), isTrue);
+    expect(totals.knownSettled(after), isFalse);
+    expect(visits, 3);
+  });
+
+  test('complete ordinals require the exact fully indexed history', () {
+    final index = HistoryIndex<String>((row) => row);
+    final rows = _Rows(4096, overrides: {700: 'dup', 900: 'dup'});
+    expect(index.hasCompleteOrdinals(rows), isFalse);
+    expect(rows.reads, 0);
+    expect(index.indexOf(rows, 'id-4095', immutable: true), 4095);
+    final probes = rows.reads;
+    expect(index.hasCompleteOrdinals(rows), isFalse);
+    expect(rows.reads, probes);
+    expect(index.uniqueOrdinal(rows, 'dup', immutable: true), isNull);
+    final warmed = rows.reads;
+    expect(index.hasCompleteOrdinals(rows), isTrue);
+    expect(index.hasCompleteOrdinals(_Rows(4096)), isFalse);
+    expect(rows.reads, warmed);
+    final receipted = _Rows(4096, overrides: rows.overrides);
+    index.receipted(rows, receipted);
+    expect(index.hasCompleteOrdinals(rows), isFalse);
+    expect(index.hasCompleteOrdinals(receipted), isTrue);
+    expect(index.uniqueOrdinals(receipted, ['dup'], immutable: true), isNull);
+    expect(receipted.reads, 0);
+    final appended = _Rows(4097, overrides: rows.overrides);
+    index.appended(receipted, appended);
+    expect(index.hasCompleteOrdinals(receipted), isFalse);
+    expect(index.hasCompleteOrdinals(appended), isFalse);
+    expect(appended.reads, 0);
+    expect(index.uniqueOrdinal(appended, 'id-4096', immutable: true), 4096);
+    expect(appended.reads, 1);
+    expect(index.hasCompleteOrdinals(appended), isTrue);
+    index.clear();
+    expect(index.hasCompleteOrdinals(appended), isFalse);
+    for (final n in [63, 64, 131072, 131073]) {
+      final held = _Rows(n);
+      index.uniqueOrdinal(held, 'missing', immutable: true);
+      expect(index.hasCompleteOrdinals(held), n == 64 || n == 131072);
+    }
+  });
+
   test('batch lookup uses one snapshot and never resolves ambiguous IDs', () {
     for (final length in [30, 4096, 131073]) {
       final ids = HistoryIndex<String>((row) => row);
@@ -206,6 +273,32 @@ void main() {
     expect(search.candidates(rows, ['aa']), isEmpty);
     search.remember(rows, ['a'], List.filled(4097, 0));
     expect(search.candidates(rows, ['aa']), isNull);
+  });
+
+  test('settled direct history requires a warm immutable delivery count', () {
+    var probes = 0;
+    final totals = HistoryDeliveryCounts<int>(
+      pending: (flags) {
+        probes++;
+        return flags & 1 != 0;
+      },
+      awaiting: (flags) => flags & 2 != 0,
+    );
+    final delivered = List<int>.unmodifiable([0, 1, 2, 0, 0]);
+    final settled = List<int>.unmodifiable([0, 1, 0, 0, 0]);
+    expect(totals.knownSettled(settled), isFalse);
+    expect(probes, 0);
+    totals.forRows(delivered, immutable: true);
+    totals.replaced(delivered, settled, 2);
+    expect(totals.knownSettled(delivered), isFalse);
+    expect(totals.knownSettled(settled), isTrue);
+    expect(totals.knownSettled([...settled]), isFalse);
+    expect(probes, 7);
+    totals.clear();
+    expect(totals.knownSettled(settled), isFalse);
+    final view = UnmodifiableListView([0]);
+    totals.forRows(view, immutable: false);
+    expect(totals.knownSettled(view), isFalse);
   });
 
   test('delivery totals follow the precise list across edits and resets', () {

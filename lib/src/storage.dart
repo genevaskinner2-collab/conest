@@ -387,6 +387,11 @@ class VaultStore {
       ? _syncAccounting.open(owner, saved)
       : SyncQuota(owner, saved);
 
+  HistoryService openHistoryService(String owner, Object? saved) =>
+      enableSyncAccountingTrial
+      ? _syncAccounting.openService(owner, saved)
+      : HistoryService(owner, saved);
+
   final bool enableSavedDeletionTrial;
   final bool enrollFreshSavedProfiles;
   final bool enableProviderReservationTrial;
@@ -800,11 +805,18 @@ class VaultStore {
     }
     await file.parent.create(recursive: true);
     final key = await _readOrCreateVaultKey();
+    _AccountingCommit? accounting;
     if (accountingOwner != null) {
       // Use this publication's path and key once, including hardware-backed
       // storage. An unrelated protected-restore refusal must precede any debit.
       _requireCurrent(current);
-      await _syncAccounting.prepare(file, key, accountingOwner, snapshotJson);
+      accounting = await _syncAccounting.prepare(
+        file, key, accountingOwner, snapshotJson,
+      );
+      // Contact reviews keep their ordered checks around the durable debit.
+      if (current != null && accounting != null && !await accounting()) {
+        snapshotJson['syncAccountingV2'] = _syncAccounting._witness;
+      }
       _requireCurrent(current);
     }
     final selected = appendOwner == null
@@ -820,10 +832,11 @@ class VaultStore {
     );
     _lastValidated = null;
     if (current == null) {
-      // Ordinary saves keep both preparation and publication on one worker.
-      final (validated, encoded) = await compute(
-        _commitVault, request, debugLabel: 'conest-vault-save',
-      );
+      final (validated, encoded) = accounting == null
+          ? await compute(
+              _commitVault, request, debugLabel: 'conest-vault-save',
+            )
+          : await _commitWithAccounting(request, accounting);
       _lastValidated = validated;
       if (encoded == null || selected == null) return null;
       return (
@@ -933,12 +946,60 @@ class VaultStore {
     }
   }
 
-  static Future<(_CheckedRows?, _AppendResult?)> _commitVault(
+  // Prepare the encrypted primary and its rotation on the same worker as
+  // a normal save. No canonical vault names change until both accounting
+  // records have committed. Join both jobs on failure before the next save.
+  Future<(_CheckedRows?, _AppendResult?)> _commitWithAccounting(
+    _VaultEncryptRequest request,
+    _AccountingCommit commit,
+  ) async {
+    late (_CheckedRows?, _AppendResult?) staged;
+    late bool committed;
+    await Future.wait<void>([
+      compute(_stageCommit, request, debugLabel: 'conest-vault-save')
+          .then<void>((result) {
+            staged = result;
+          }),
+      commit().then<void>((ok) {
+        committed = ok;
+      }),
+    ]);
+    if (committed) {
+      await _publishVault(request.path, staged.$1);
+      return staged;
+    }
+
+    // The optimistic generation was never authorized. Prepare new bytes
+    // with an explicit hold and a fresh nonce, including the append proof.
+    final nonce = _secureRandomBytes(request.nonce.length);
+    if (listEquals(nonce, request.nonce)) {
+      throw StateError('Cannot safely restage this vault.');
+    }
+    request.snapshotJson['syncAccountingV2'] = _syncAccounting._witness;
+    final held = _VaultEncryptRequest(
+      path: request.path,
+      snapshotJson: request.snapshotJson,
+      previousRows: request.previousRows,
+      append: request.append,
+      key: request.key,
+      nonce: nonce,
+    );
+    return compute(_commitVault, held, debugLabel: 'conest-vault-held');
+  }
+
+  static Future<(_CheckedRows?, _AppendResult?)> _stageCommit(
     _VaultEncryptRequest request,
   ) async {
     final ready = await _prepareVault(request);
-    await _publishVault(request.path, ready);
     return (ready, request.encoded);
+  }
+
+  static Future<(_CheckedRows?, _AppendResult?)> _commitVault(
+    _VaultEncryptRequest request,
+  ) async {
+    final staged = await _stageCommit(request);
+    await _publishVault(request.path, staged.$1);
+    return staged;
   }
 
   static Future<_CheckedRows?> _prepareVault(_VaultEncryptRequest request) async {

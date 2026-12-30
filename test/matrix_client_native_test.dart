@@ -91,6 +91,12 @@ void main() {
           .map((command) => (command['op'], command['displayEvents'])),
       [('start_sync', 1), ('messages', 1), ('recent_history', 1)],
     );
+    expect(
+      bridge.commands
+          .where((command) => command.containsKey('readPosition'))
+          .map((command) => (command['op'], command['readPosition'])),
+      [('rooms', 1)],
+    );
     // Older clients ignore this flag. Their full events still reach the
     // service unchanged, with the normal reader ownership checks.
     final next = client.events.first;

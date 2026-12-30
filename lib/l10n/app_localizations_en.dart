@@ -7567,4 +7567,12 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get devicesSyncHistoryAccounting =>
       'Automatic history sync is waiting for a verified data allowance. You can use an unmetered network.';
+
+  @override
+  String get telegramRelayPaused =>
+      'Previous Telegram relay choices are paused.';
+
+  @override
+  String get telegramRelayReview =>
+      'Choose the chats to relay from this account. Saving replaces previous choices, including chats unavailable here.';
 }

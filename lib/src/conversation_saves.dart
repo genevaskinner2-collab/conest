@@ -53,7 +53,8 @@ final class _Deferred {
 }
 
 /// The queue holds no snapshot. Every attempt asks its owner for the latest
-/// rows, including a lifecycle retry after a failed timer write.
+/// rows, including lifecycle retries of deferred writes and explicitly
+/// retained changes. A staged decision is never retried this way.
 final class SnapshotSaves {
   SnapshotSaves(this.window);
 
@@ -134,6 +135,7 @@ final class SnapshotSaves {
     required bool debounce,
     required bool staged,
     required bool notify,
+    bool retryOnFlush = false,
     required Future<void> Function() write,
     required void Function() committed,
     required void Function() changed,
@@ -168,7 +170,9 @@ final class SnapshotSaves {
           _Event.finish,
           ticket: ticket,
           staged: staged,
-          claimed: batch != null,
+          // Explicit callers opt in only for changes that remain in
+          // memory on failure. The failed ticket retains no callback.
+          claimed: batch != null || retryOnFlush,
         );
         if (result == _Action.retry) _failed = ticket;
         batch?.done.completeError(error, stack);

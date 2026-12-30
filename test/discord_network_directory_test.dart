@@ -98,8 +98,42 @@ class _Connection extends Fake
   void close() {}
 }
 
+class _ServerList extends _Connection {
+  final requests = <String>[];
+  final next = Completer<DiscordDirectory>();
+
+  @override
+  Future<DiscordDirectory> authorize(
+    String applicationId,
+    DiscordBrowser open, {
+    required bool includeConnections,
+  }) async => DiscordDirectory.fromResponses(
+    {'id': '42', 'username': 'person'},
+    [
+      for (var i = 0; i < 100; i++)
+        {
+          'id': '${1000 + i}',
+          'name': 'Community ${i.toString().padLeft(3, '0')}',
+          'owner': false,
+          'permissions': '0',
+        },
+    ],
+  );
+
+  @override
+  Future<DiscordDirectory> refresh(String userId) => next.future;
+
+  @override
+  Future<DiscordMembership> membership(String userId, String guildId) {
+    requests.add(guildId);
+    return super.membership(userId, guildId);
+  }
+}
+
 class _Channel extends _Connection
-    implements DiscordChannelAccess, DiscordChannelGateway {
+    implements DiscordChannelAccess, DiscordChannelGateway, DiscordRetryInfo {
+  @override
+  Duration? retryIn;
   @override
   DiscordChannelGateway get posting => this;
   final chosen = const DiscordPostTarget(
@@ -113,6 +147,7 @@ class _Channel extends _Connection
   int cancelled = 0;
   bool lateResponse = false;
   int removed = 0;
+  final forgotten = <DiscordPostTarget>[];
   Completer<DiscordPostTarget>? pending;
   Completer<String>? sending;
   final posts = <String>[];
@@ -120,6 +155,21 @@ class _Channel extends _Connection
   final deletions = <String>[];
   int revision = 0;
   bool postControls = false;
+  @override
+  bool supportsPostReactions = true;
+  final checks = <DiscordPostReceipt>[];
+  Completer<List<DiscordPostReaction>>? counts;
+  @override
+  Future<List<DiscordPostReaction>> reactions(
+    DiscordDirectory current,
+    DiscordPostTarget target,
+    DiscordPostReceipt original,
+  ) async {
+    checks.add(original);
+    if (issue case final error?) throw error;
+    return await counts?.future ?? const [];
+  }
+
   Completer<void>? editing;
   DiscordPostingError? issue;
   @override
@@ -145,6 +195,7 @@ class _Channel extends _Connection
     String text,
   ) async {
     posts.add(text);
+    if (retryIn != null) throw DiscordSignInError.rateLimited;
     if (issue case final error?) throw error;
     final id = await (sending?.future ?? Future.value('${87 + posts.length}'));
     return DiscordPostReceipt(
@@ -183,6 +234,15 @@ class _Channel extends _Connection
     DiscordPostTarget target,
   ) async {
     removed++;
+  }
+
+  @override
+  Future<void> forget(
+    DiscordDirectory current,
+    DiscordPostTarget target,
+  ) async {
+    forgotten.add(target);
+    if (issue case final error?) throw error;
   }
 }
 
@@ -404,6 +464,129 @@ void main() {
   }
 
   testWidgets(
+    'checking one webhook post shows reaction counts only on demand',
+    (tester) async {
+      final api = _Channel();
+      final controller = await posted(tester, api);
+      final account = controller.discord.oauth;
+      final original = account.sentChannelPosts.single;
+      await tester.enterText(control('text'), 'unsent');
+      await tester.pump(const Duration(minutes: 5));
+      expect(api.checks, isEmpty);
+      final reply = api.counts = Completer<List<DiscordPostReaction>>();
+      final refresh = tester
+          .widget<TextButton>(control('reactions-88'))
+          .onPressed!;
+      refresh();
+      refresh();
+      await tester.pump();
+      expect(api.checks, [original]);
+      expect(tester.widget<TextButton>(control('open-88')).onPressed, isNull);
+      reply.complete(const [
+        (name: '👍', custom: false, count: 2),
+        (name: 'wave', custom: true, count: 1),
+        (name: null, custom: true, count: 3),
+      ]);
+      await tester.pumpAndSettle();
+      expect(find.text('👍 × 2'), findsOneWidget);
+      expect(find.text(':wave: × 1'), findsOneWidget);
+      expect(find.text('Custom emoji × 3'), findsOneWidget);
+      expect(controller.opened, hasLength(1));
+      await tapAction(tester, 'open-88');
+      expect(
+        controller.opened.last.toString(),
+        'https://discord.com/channels/53/71/88',
+      );
+      expect(
+        tester.widget<TextField>(control('text')).controller!.text,
+        'unsent',
+      );
+      api.counts = null;
+      await tapAction(tester, 'reactions-88');
+      expect(find.text('Discord returned no reactions.'), findsOneWidget);
+      expect(find.text('👍 × 2'), findsNothing);
+      await tester.pump(const Duration(minutes: 5));
+      expect(api.checks, [original, original]);
+      expect(api.posts, ['first post']);
+      expect(api.edits, isEmpty);
+      expect(api.deletions, isEmpty);
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'a missing webhook post retires its review and Discord link',
+    (tester) async {
+      final api = _Channel();
+      final controller = await posted(tester, api);
+      final open = tester.widget<TextButton>(control('open-88')).onPressed!;
+      final check = tester
+          .widget<TextButton>(control('reactions-88'))
+          .onPressed!;
+      api.issue = DiscordPostingError.postChanged;
+      await tapAction(tester, 'reactions-88');
+      expect(find.textContaining('That post changed'), findsOneWidget);
+      expect(controller.discord.oauth.sentChannelPosts, isEmpty);
+      open();
+      check();
+      await tester.pump();
+      expect(api.checks, hasLength(1));
+      expect(controller.opened, hasLength(1));
+      expect(control('edit-88'), findsNothing);
+      expect(api.removed, 0);
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'a late reaction snapshot cannot appear after sign-out',
+    (tester) async {
+      final api = _Channel();
+      final controller = await posted(tester, api);
+      final account = controller.discord.oauth;
+      final reply = api.counts = Completer<List<DiscordPostReaction>>();
+      final check = tester
+          .widget<TextButton>(control('reactions-88'))
+          .onPressed!;
+      check();
+      await tester.pump();
+      expect(api.checks, hasLength(1));
+      await controller.discord.accounts.signOutAll(account.selection);
+      await tester.pump();
+      reply.complete(const [(name: '👍', custom: false, count: 3)]);
+      await tester.pumpAndSettle();
+      check();
+      expect(find.text('👍 × 3'), findsNothing);
+      expect(account.sentChannelPosts, isEmpty);
+      expect(api.checks, hasLength(1));
+      expect(tester.takeException(), isNull);
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'older webhook clients still expose edits without a reaction check',
+    (tester) async {
+      final api = _Channel()..supportsPostReactions = false;
+      final controller = await posted(tester, api);
+      final account = controller.discord.oauth;
+      expect(control('reactions-88'), findsNothing);
+      expect(control('edit-88'), findsOneWidget);
+      expect(
+        await account.readPostReactions(
+          account.incarnation!,
+          account.directory!,
+          account.postTarget!,
+          account.sentChannelPosts.single,
+        ),
+        isNull,
+      );
+      expect(api.checks, isEmpty);
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
     'edited webhook posts keep unsent drafts and require a new confirmation to delete',
     (tester) async {
       final api = _Channel();
@@ -588,6 +771,158 @@ void main() {
   );
 
   testWidgets(
+    'disconnecting a channel clears local drafts and posts without deleting the webhook',
+    (tester) async {
+      final api = _Channel();
+      final controller = await posted(tester, api);
+      final account = controller.discord.oauth;
+      final login = account.directory!;
+      final owner = account.incarnation!;
+      final post = account.sentChannelPosts.single;
+      await tester.enterText(control('text'), 'private draft');
+      await tester.pump();
+      final send = tester.widget<FilledButton>(control('send')).onPressed!;
+      await tapAction(tester, 'remove');
+      final remove = tester
+          .widget<FilledButton>(control('remove-confirm'))
+          .onPressed!;
+      await tapAction(tester, 'end-cancel');
+      await tapAction(tester, 'disconnect');
+      expect(find.textContaining('webhook and posts stay'), findsOneWidget);
+      final first = tester
+          .widget<FilledButton>(control('disconnect-confirm'))
+          .onPressed!;
+      await tapAction(tester, 'end-cancel');
+      await tapAction(tester, 'disconnect');
+      first();
+      remove();
+      send();
+      expect(api.forgotten, isEmpty);
+      expect(api.removed, 0);
+      await tapAction(tester, 'disconnect-confirm');
+      expect(api.forgotten, [api.chosen]);
+      expect(account.directory, same(login));
+      expect(account.postTarget, isNull);
+      expect(account.sentChannelPosts, isEmpty);
+      expect(find.textContaining('Channel disconnected.'), findsOneWidget);
+      expect(find.text('private draft'), findsNothing);
+      expect(api.prompts, 1);
+      api.pending = Completer<DiscordPostTarget>()
+        ..complete(
+          const DiscordPostTarget(
+            owner: '42',
+            guild: '53',
+            channel: '72',
+            hook: '70',
+            name: 'Another',
+          ),
+        );
+      await tapAction(tester, 'choose');
+      expect(find.text('Channel ID · 72'), findsOneWidget);
+      expect(
+        tester.widget<TextField>(control('text')).controller!.text,
+        isEmpty,
+      );
+      expect(control('recent'), findsNothing);
+      send();
+      remove();
+      first();
+      expect(await account.removeChannel(owner, login, api.chosen), isFalse);
+      expect(
+        await account.disconnectChannel(owner, login, api.chosen),
+        isFalse,
+      );
+      expect(
+        await account.deleteChannelPost(owner, login, api.chosen, post),
+        isFalse,
+      );
+      expect(api.forgotten, hasLength(1));
+      expect(api.posts, ['first post']);
+      expect(api.removed, 0);
+      expect(api.deletions, isEmpty);
+      expect(api.prompts, 2);
+      expect(tester.takeException(), isNull);
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'local channel disconnect preserves a provider retry deadline',
+    (tester) async {
+      final api = _Channel();
+      final controller = await posted(tester, api);
+      final account = controller.discord.oauth;
+      final login = account.directory!;
+      final owner = account.incarnation!;
+      api.retryIn = const Duration(minutes: 2);
+      await tester.enterText(control('text'), 'pending draft');
+      await tester.pump();
+      await tapAction(tester, 'send');
+      final deadline = account.retryAt;
+      expect(deadline, isNotNull);
+      expect(tester.widget<TextButton>(control('remove')).onPressed, isNull);
+      expect(await account.removeChannel(owner, login, api.chosen), isFalse);
+      expect(
+        await account.sendChannelText(owner, login, api.chosen, 'stale'),
+        isNull,
+      );
+      expect(
+        tester.widget<TextButton>(control('disconnect')).onPressed,
+        isNotNull,
+      );
+      await tapAction(tester, 'disconnect');
+      await tapAction(tester, 'disconnect-confirm');
+      expect(api.forgotten, [api.chosen]);
+      expect(account.directory, same(login));
+      expect(account.postTarget, isNull);
+      expect(account.sentChannelPosts, isEmpty);
+      expect(account.retryAt, deadline);
+      expect(find.text('pending draft'), findsNothing);
+      expect(tester.widget<FilledButton>(control('choose')).onPressed, isNull);
+      await account.chooseChannel(owner, login, Object(), (_) async {});
+      expect(api.prompts, 1);
+      expect(api.posts, ['first post', 'pending draft']);
+      expect(api.removed, 0);
+      await tester.pump(const Duration(minutes: 2, seconds: 1));
+      expect(account.retryAt, isNull);
+      expect(
+        tester.widget<FilledButton>(control('choose')).onPressed,
+        isNotNull,
+      );
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'unconfirmed channel disconnection keeps the current target and draft',
+    (tester) async {
+      final api = _Channel();
+      final controller = await posted(tester, api);
+      final account = controller.discord.oauth;
+      final original = account.sentChannelPosts.single;
+      await tester.enterText(control('text'), 'keep this');
+      await tester.pump();
+      api.issue = DiscordPostingError.disconnect;
+      await tapAction(tester, 'disconnect');
+      await tapAction(tester, 'disconnect-confirm');
+      expect(
+        find.textContaining('Could not confirm disconnection'),
+        findsOneWidget,
+      );
+      expect(account.postTarget, same(api.chosen));
+      expect(account.sentChannelPosts.single, same(original));
+      expect(api.removed, 0);
+      expect(api.forgotten, [api.chosen]);
+      expect(api.prompts, 1);
+      expect(
+        tester.widget<TextField>(control('text')).controller!.text,
+        'keep this',
+      );
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
     'channel consent cancellation leaves the directory signed in',
     (tester) async {
       final api = _Channel()..pending = Completer<DiscordPostTarget>();
@@ -625,6 +960,7 @@ void main() {
       expect(account.directory?.userId, '42');
       expect(account.busy, isFalse);
       expect(account.postTarget, isNull);
+      expect(api.forgotten, [api.chosen]);
       expect(api.posts, isEmpty);
       expect(api.removed, 0);
     },
@@ -1293,6 +1629,10 @@ void main() {
       await tester.tap(maple);
       await tester.pumpAndSettle();
       expect(find.text('Load server icon'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('discord-avatar'), skipOffstage: false),
+        findsNothing,
+      );
       final icon = tester
           .widget<TextButton>(find.byKey(const ValueKey('discord-server-icon')))
           .onPressed!;
@@ -1416,6 +1756,130 @@ void main() {
       await tester.pumpAndSettle();
       expect(select, findsNothing);
       expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  Future<_Controller> directory(WidgetTester tester, _ServerList api) async {
+    final controller = _Controller(null, () => api);
+    final account = controller.discord.oauth;
+    addTearDown(controller.discord.accounts.dispose);
+    addTearDown(controller.changes.dispose);
+    await account.connect(
+      clientId: '100000000000000001',
+      owner: account.selection,
+      acceptedRisk: true,
+      open: (_) async => throw StateError('unexpected browser request'),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: ListenableBuilder(
+          listenable: controller,
+          builder: (context, _) => discordDirectoryHome(
+            controller,
+            settings: () => const SizedBox.shrink(),
+          )!,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    return controller;
+  }
+
+  testWidgets(
+    'Discord server list reuses rows until the directory or controls change',
+    (tester) async {
+      final api = _ServerList();
+      final controller = await directory(tester, api);
+      final first = find.byKey(const ValueKey('1000'));
+      final row = tester.widget<ListTile>(first);
+      expect(row.onTap, isNotNull);
+      controller.changes.notify();
+      await tester.pump();
+      expect(tester.widget<ListTile>(first), same(row));
+      await tester.tap(find.byTooltip('Refresh'));
+      await tester.pump();
+      expect(tester.widget<ListTile>(first).onTap, isNull);
+      api.next.complete(
+        DiscordDirectory.fromResponses(
+          {'id': '42', 'username': 'person'},
+          [
+            {
+              'id': '1000',
+              'name': 'Renamed',
+              'owner': false,
+              'permissions': '0',
+            },
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Renamed'), findsOneWidget);
+      expect(tester.widget<ListTile>(first).onTap, isNotNull);
+      expect(api.requests, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'Discord server list restores the filtered scroll position after details',
+    (tester) async {
+      final api = _ServerList();
+      await directory(tester, api);
+      final search = find.byKey(const ValueKey('discord-oauth-search'));
+      await tester.enterText(search, 'Community 0');
+      await tester.pumpAndSettle();
+      final target = find.byKey(const ValueKey('1045'));
+      await tester.scrollUntilVisible(
+        target,
+        360,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      final before = tester.getTopLeft(target).dy;
+      final mounted = tester.element(target);
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+      expect(api.requests, ['1045']);
+      expect(find.text('My membership').hitTestable(), findsOneWidget);
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(target.hitTestable(), findsOneWidget);
+      expect(tester.element(target), same(mounted));
+      expect(tester.getTopLeft(target).dy, closeTo(before, 1));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'Discord server list ignores a row removed by search',
+    (tester) async {
+      final api = _ServerList();
+      final controller = await directory(tester, api);
+      final old = tester.widget<ListTile>(find.byKey(const ValueKey('1000')));
+      final favorite = find.byKey(const ValueKey('discord-favorite-1000'));
+      final stale = DiscordDirectory.features.favorites
+          ? tester.widget<IconButton>(favorite).onPressed
+          : null;
+      await tester.enterText(
+        find.byKey(const ValueKey('discord-oauth-search')),
+        'Community 001',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Community 000'), findsNothing);
+      old.onTap!();
+      stale?.call();
+      await tester.pumpAndSettle();
+      expect(api.requests, isEmpty);
+      expect(controller.discord.oauth.favorites?.ids ?? [], isEmpty);
+      await tester.tap(find.byKey(const ValueKey('1001')));
+      await tester.pumpAndSettle();
+      expect(api.requests, ['1001']);
       await tester.pumpWidget(const SizedBox.shrink());
     },
     skip: !DiscordDirectory.available,
@@ -1659,6 +2123,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Private Name'), findsNothing);
       expect(find.text('Profile Name'), findsOneWidget);
+      final result = tester.widget<Text>(find.text('Profile Name'));
+      controller.changes.notify();
+      await tester.pump();
+      expect(tester.widget<Text>(find.text('Profile Name')), same(result));
       await account.disconnect(account.selection);
       await tester.pumpAndSettle();
       expect(find.text('Profile Name'), findsNothing);

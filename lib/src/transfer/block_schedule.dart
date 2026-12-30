@@ -22,6 +22,7 @@ extension type const BlockFeedback._(int code) {
 
 typedef _Planner = ({
   _Plan refill,
+  _Plan? limited,
   _Plan? choice,
   _Hedge? hedge,
   _Route? route,
@@ -40,6 +41,7 @@ abstract final class BlockSchedule {
   );
   static final _native = _enabled ? _load() : null;
   static bool get isNative => _native != null;
+  static bool get hasNativeLimits => _native?.limited != null;
   static bool get hasNativeChoice => _native?.choice != null;
   static bool get hasNativeHedge => _native?.hedge != null;
   static bool get hasNativeRoute =>
@@ -51,6 +53,7 @@ abstract final class BlockSchedule {
 
   static _Planner? _load() {
     const symbol = 'conest_block_schedule_v1';
+    const limitedName = 'conest_block_schedule_v2';
     const choiceName = 'conest_block_choice_v1';
     const hedgeName = 'conest_block_hedge_v1';
     const routeName = 'conest_block_route_v1';
@@ -75,6 +78,18 @@ abstract final class BlockSchedule {
           call(header, 1, 1, 0, 0) != (1 | 2 << 3 | 1 << 6 | 2 << 9) ||
           call(0, 1, 1, 0, 0) != -1) {
         throw StateError('Attachment scheduler ABI mismatch.');
+      }
+      final limited = library.providesSymbol(limitedName)
+          ? library.lookupFunction<_PlanNative, _Plan>(
+              limitedName,
+              isLeaf: true,
+            )
+          : null;
+      if (limited != null &&
+          (limited(header | 3 << 48 | 1 << 52, 1, 1, 0, 0) != (1 | 1 << 3) ||
+              limited(header | 0x8000 | 1 << 44 | 2 << 55, 1, 1, 0, 0) != 0 ||
+              limited(header | 1 << 55, 1, 1, 0, 0) != -1)) {
+        throw StateError('Attachment window limits ABI mismatch.');
       }
       final choice = library.providesSymbol(choiceName)
           ? library.lookupFunction<_PlanNative, _Plan>(choiceName, isLeaf: true)
@@ -168,6 +183,7 @@ abstract final class BlockSchedule {
       }
       return (
         refill: call,
+        limited: limited,
         choice: choice,
         hedge: hedge,
         route: route,
@@ -308,6 +324,7 @@ abstract final class BlockSchedule {
 
   /// One byte per current source (load and flags), then count, capacity
   /// and aggregate provider limit. The rates follow the same source order.
+  /// Never submit a restricted window to the older unrestricted planner.
   static int refill(
     int rows,
     int count,
@@ -316,11 +333,25 @@ abstract final class BlockSchedule {
     double a,
     double b,
     double c,
-    double d,
-  ) {
+    double d, {
+    int held = 0,
+    int linked = 0,
+    int maxPaths = 0,
+    int retained = 0,
+    int readsPerAccount = 0,
+  }) {
     final native = _native;
     if (native == null) return -1;
     final flags = rows | count << 32 | capacity << 36 | providerLimit << 40;
+    if (held != 0 || linked != 0 || retained != 0) {
+      final limits =
+          held << 44 |
+          linked << 48 |
+          maxPaths << 52 |
+          retained << 55 |
+          readsPerAccount << 59;
+      return native.limited?.call(flags | limits, a, b, c, d) ?? -1;
+    }
     return native.refill(flags, a, b, c, d);
   }
 

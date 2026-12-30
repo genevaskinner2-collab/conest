@@ -118,11 +118,310 @@ class _LocalCarrierRestore {
   }
 }
 
+class _InterruptedForwardCleanup extends _ForwardVault {
+  var published = false;
+  var recovering = false;
+  var refused = 0;
+
+  @override
+  Future<void> save(VaultSnapshot snapshot) async {
+    if (published && !recovering && snapshot.pendingForwards.isEmpty) {
+      refused++;
+      throw const FileSystemException('Cannot finish withdrawal');
+    }
+    await super.save(snapshot);
+    if (snapshot.pendingForwards.isNotEmpty) published = true;
+  }
+}
+
+class _HeldHolderReload extends _HolderDecisionVault {
+  final reading = Completer<void>();
+  final resume = Completer<void>();
+
+  @override
+  Future<VaultSnapshot> load() async {
+    final loaded = await super.load();
+    if (hold && !reading.isCompleted) {
+      reading.complete();
+      await resume.future;
+    }
+    return loaded;
+  }
+}
+
 void registerM45LocalSessionCases() {
   const firstBridge = '192.0.2.1:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413';
   const secondBridge = '192.0.2.2:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413';
 
   group('M45 local carrier restoration', () {
+    test(
+      'a reload interrupts a withdrawal queued behind old consent',
+      () async {
+        final vault = _HeldHolderReload();
+        addTearDown(vault.unblock);
+        final f = _ForwardFixture();
+        await f.startXmppSiblings(vault);
+        final holder = f.holder;
+        final id = f.client.identity!.deviceId;
+        await holder.flushPendingChanges();
+        final review = f.review(PrivateHolderMode.relay)!;
+        vault.hold = true;
+        final earlier = holder.confirmPrivateHolder(review, consent: true);
+        await vault.staged.future.timeout(const Duration(seconds: 5));
+        final interrupted = expectLater(
+          holder.withdrawPrivateHolder(id),
+          throwsA(isA<StateError>()),
+        );
+        final reload = holder.initialize(requireUnlock: true);
+        try {
+          await vault.reading.future.timeout(const Duration(seconds: 5));
+          vault.unblock();
+          expect(await earlier, isFalse);
+          await interrupted;
+        } finally {
+          vault.resume.complete();
+        }
+        await reload;
+        expect(holder.ownDevices.single.routing.privateHolder.denied, isTrue);
+        await holder.flushPendingChanges();
+        final saved = vault._snapshot.contacts.singleWhere(
+          (contact) => contact.deviceId == id,
+        );
+        expect(saved.routing.privateHolder.denied, isTrue);
+        expect(vault.commits, 0);
+      },
+    );
+
+    test(
+      'a failed route withdrawal cannot discard independent work on reload',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.startXmppSiblings(vault);
+        f.unblock();
+        final holder = f.holder;
+        final id = f.client.identity!.deviceId;
+        await f.request(
+          route: MessageRoute.conestRelay,
+          onlyFirst: true,
+          messageId: 'independent',
+        );
+        await f.request(route: MessageRoute.xmppCarrier, onlyFirst: true);
+        await _waitForIroh(() {
+          final rows = holder.pendingForwardsForTesting;
+          return rows.length == 2 && rows.every((row) => row.attempts == 1);
+        });
+        await holder.flushPendingChanges();
+        final usage = vault._snapshot.forwardUsage!.usageOf(id);
+        final review = f.review(PrivateHolderMode.off)!;
+        vault.failSaves = true;
+        try {
+          await expectLater(
+            holder.confirmPrivateHolder(review, consent: true),
+            throwsA(isA<FileSystemException>()),
+          );
+        } finally {
+          vault.failSaves = false;
+        }
+        expect(vault._snapshot.pendingForwards, hasLength(2));
+        vault._snapshot = VaultSnapshot.fromJson(
+          jsonDecode(jsonEncode(vault._snapshot.toJson())),
+        );
+        await holder.initialize(requireUnlock: true);
+        expect(
+          holder.privateHolderMode(id, TransportKind.xmpp),
+          PrivateHolderMode.off,
+        );
+        expect(holder.ownDevices.single.routing.privateHolder.denied, isFalse);
+        expect(
+          holder.pendingForwardsForTesting.single.envelope.messageId,
+          'independent',
+        );
+        await holder.flushPendingChanges();
+        expect(
+          vault._snapshot.pendingForwards.single.envelope.messageId,
+          'independent',
+        );
+        expect(vault._snapshot.forwardUsage!.usageOf(id), usage);
+        final fresh = f.review(PrivateHolderMode.relay)!;
+        expect(await holder.confirmPrivateHolder(fresh, consent: true), isTrue);
+        await holder.initialize(requireUnlock: true);
+        expect(
+          holder.privateHolderMode(id, TransportKind.xmpp),
+          PrivateHolderMode.relay,
+        );
+        expect(
+          holder.pendingForwardsForTesting.single.envelope.messageId,
+          'independent',
+        );
+      },
+    );
+
+    test('a fresh consent supersedes an unflushed withdrawal', () async {
+      final vault = _MemoryVaultStore();
+      final f = _ForwardFixture();
+      await f.startXmppSiblings(vault);
+      final holder = f.holder;
+      final id = f.client.identity!.deviceId;
+      await holder.flushPendingChanges();
+      vault.failSaves = true;
+      try {
+        await expectLater(
+          holder.withdrawPrivateHolder(id),
+          throwsA(isA<FileSystemException>()),
+        );
+      } finally {
+        vault.failSaves = false;
+      }
+      final fresh = f.review(PrivateHolderMode.relay)!;
+      expect(await holder.confirmPrivateHolder(fresh, consent: true), isTrue);
+      await holder.initialize(requireUnlock: true);
+      expect(
+        holder.privateHolderMode(id, TransportKind.xmpp),
+        PrivateHolderMode.relay,
+      );
+      expect(
+        holder.ownDevices.single.routing.privateHolder.permitsUnscoped,
+        isFalse,
+      );
+    });
+
+    test('a reload cannot erase a failed withdrawal before flush', () async {
+      final vault = _MemoryVaultStore();
+      final f = _ForwardFixture();
+      await f.start(sibling: true, vault: vault);
+      f.unblock();
+      final holder = f.holder;
+      final id = f.client.identity!.deviceId;
+      await f.request(route: MessageRoute.conestRelay, onlyFirst: true);
+      await _waitForIroh(
+        () => holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+      );
+      await holder.flushPendingChanges();
+      final usage = vault._snapshot.forwardUsage!.usageOf(id);
+      vault.failSaves = true;
+      try {
+        await expectLater(
+          holder.withdrawPrivateHolder(id),
+          throwsA(isA<FileSystemException>()),
+        );
+      } finally {
+        vault.failSaves = false;
+      }
+      expect(vault._snapshot.pendingForwards, hasLength(1));
+      vault._snapshot = VaultSnapshot.fromJson(
+        jsonDecode(jsonEncode(vault._snapshot.toJson())),
+      );
+      await holder.initialize(requireUnlock: true);
+      expect(holder.ownDevices.single.routing.privateHolder.denied, isTrue);
+      expect(holder.pendingForwardsForTesting, isEmpty);
+      await holder.flushPendingChanges();
+      expect(vault._snapshot.pendingForwards, isEmpty);
+      expect(vault._snapshot.forwardUsage!.usageOf(id), usage);
+      await f.request(route: MessageRoute.conestRelay, onlyFirst: true);
+      expect(holder.pendingForwardsForTesting, isEmpty);
+      expect(f.attempts, [_ForwardFixture.first]);
+    });
+
+    test('a cancelled publication retries cleanup without a refund', () async {
+      final vault = _InterruptedForwardCleanup();
+      final f = _ForwardFixture();
+      await f.start(sibling: true, vault: vault);
+      f.unblock();
+      final holder = f.holder;
+      final id = f.client.identity!.deviceId;
+      await holder.flushPendingChanges();
+      final request = f.request(
+        route: MessageRoute.conestRelay,
+        onlyFirst: true,
+      );
+      try {
+        await vault.queued.future.timeout(const Duration(seconds: 5));
+        holder.clearOwnDeviceRoleForTesting(id);
+      } finally {
+        vault.release.complete();
+      }
+      await request;
+      expect(vault.refused, greaterThan(0));
+      expect(vault._snapshot.pendingForwards, hasLength(1));
+      final usage = vault._snapshot.forwardUsage!.usageOf(id);
+      expect(usage?.$1, 1);
+      expect(holder.pendingForwardsForTesting, isEmpty);
+      expect(f.entered.isCompleted, isFalse);
+      vault.recovering = true;
+      await holder.flushPendingChanges();
+      expect(vault._snapshot.pendingForwards, isEmpty);
+      expect(vault._snapshot.forwardUsage!.usageOf(id), usage);
+      expect(f.attempts, isEmpty);
+    });
+
+    for (final all in [true, false]) {
+      test(
+        'a failed holder withdrawal retries at lifecycle flush, all=$all',
+        () async {
+          final vault = _MemoryVaultStore();
+          final f = _ForwardFixture();
+          if (all) {
+            await f.start(sibling: true, vault: vault);
+          } else {
+            await f.startXmppSiblings(vault);
+          }
+          f.unblock();
+          final holder = f.holder;
+          final id = f.client.identity!.deviceId;
+          final route = all
+              ? MessageRoute.conestRelay
+              : MessageRoute.xmppCarrier;
+          await f.request(route: route, onlyFirst: true);
+          await _waitForIroh(
+            () => holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+          );
+          await holder.flushPendingChanges();
+          final usage = vault._snapshot.forwardUsage!.usageOf(id)!;
+          expect(vault._snapshot.pendingForwards, hasLength(1));
+          expect(usage.$1, 1);
+          final review = all ? null : f.review(PrivateHolderMode.off)!;
+          vault.failSaves = true;
+          try {
+            final save = review == null
+                ? holder.withdrawPrivateHolder(id)
+                : holder.confirmPrivateHolder(review, consent: true);
+            await expectLater(save, throwsA(isA<FileSystemException>()));
+            expect(holder.pendingForwardsForTesting, isEmpty);
+            expect(
+              holder.ownDevices.single.routing.privateHolder.isLegacy,
+              isFalse,
+            );
+            expect(vault._snapshot.pendingForwards, hasLength(1));
+            await expectLater(
+              holder.flushPendingChanges(),
+              throwsA(isA<FileSystemException>()),
+            );
+          } finally {
+            vault.failSaves = false;
+          }
+          await holder.flushPendingChanges();
+          final saved = VaultSnapshot.fromJson(
+            jsonDecode(jsonEncode(vault._snapshot.toJson())),
+          );
+          final settings = saved.contacts
+              .singleWhere((contact) => contact.deviceId == id)
+              .routing
+              .privateHolder;
+          expect(settings.denied, all);
+          expect(settings.isLegacy, isFalse);
+          expect(saved.pendingForwards, isEmpty);
+          expect(saved.forwardUsage!.usageOf(id), usage);
+          vault._snapshot = saved;
+          await holder.initialize(requireUnlock: true);
+          await f.request(route: route, onlyFirst: true);
+          await holder.retryUnacknowledgedMessagesNow();
+          expect(holder.pendingForwardsForTesting, isEmpty);
+          expect(f.attempts, [_ForwardFixture.first]);
+        },
+      );
+    }
+
     test('a Telegram bot switch keeps waits with the original bot', () async {
       final telegram = FakeTelegramBots();
       final first = telegram.addBot('first_conest_bot');

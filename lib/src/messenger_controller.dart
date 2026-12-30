@@ -18,6 +18,7 @@ import 'conversation_flights.dart';
 import 'conversation_inbound.dart';
 import 'conversation_json.dart';
 import 'conversation_saves.dart';
+import 'conversation_transfer_plan.dart';
 import 'conversation_cache_plan.dart';
 import 'conversation_search.dart' show searchTimeline;
 import 'crypto_service.dart';
@@ -208,7 +209,6 @@ import 'transfer/cache_inventory.dart';
 import 'transfer/file_providers/email_cleanup.dart';
 import 'transfer/file_providers/email_object_io.dart'
     show AccountSmtp, MailSubmission, ObjectImap;
-import 'transfer/file_providers/owned_piece.dart' show PieceAttempt;
 import 'transfer/file_providers/provider.dart';
 import 'transfer/file_providers/provider_coordinator.dart';
 import 'transfer/file_providers/provider_session.dart';
@@ -258,6 +258,7 @@ part 'conversation_contact_lifecycle.dart';
 part 'conversation_contact_settings.dart';
 part 'conversation_profile_broadcast.dart';
 part 'conversation_delivery.dart';
+part 'conversation_transfers.dart';
 part 'bot_carrier_controller.dart';
 part 'telegram/telegram_carrier_controller.dart';
 part 'discord/discord_carrier_controller.dart';
@@ -3230,6 +3231,7 @@ class MessengerController extends ChangeNotifier {
       vault: _vaultStore,
       identity: _requireIdentity,
       group: _requireGroupOrPending,
+      contactFor: _groupMemberContact,
       lists: _pinnedLists,
       viewFor: _viewOf,
       persistLists: _savePinnedListsNow,
@@ -5726,7 +5728,7 @@ class MessengerController extends ChangeNotifier {
         }
       }
       _retireMailboxPolling();
-      _snapshot = restored;
+      _restoreHolderWithdrawals(restored);
       _rebuildSeenEnvelopeIdSet();
       if (!_syncContactsAllowed) _withdrawContactReports();
       _relayOwner = identity == null ? null : Object();
@@ -7206,6 +7208,7 @@ class MessengerController extends ChangeNotifier {
     canConnect: () => _telegramClientAllowed,
     canAutoRecover: () => _appInForeground && _telegramClientAllowed,
     canBridge: () => identity != null && conestActive,
+    reviewLegacyBridge: true,
     notificationsAllowed: () =>
         !_disposed &&
         (identity?.notificationsEnabled ?? true) &&
@@ -7230,6 +7233,16 @@ class MessengerController extends ChangeNotifier {
             _queuedSyncEvent(entry)?['type'] == 'tgx',
       );
     },
+    onRevokeBridgeChoice: () => _withdrawSyncControls((entry) {
+      if (entry.kind != PendingAckKind.accountSync ||
+          !(entry.payload?.plaintext.contains('"tgx"') ?? false)) {
+        return false;
+      }
+      final event = _queuedSyncEvent(entry);
+      return event != null &&
+          event['type'] == 'tgx' &&
+          !(_telegramService?.bridgeEventAllowed(event) ?? false);
+    }),
     readAccount: () => _snapshot.carrierAccounts['telegramClient'],
     writeAccount: _writeTelegramAccount,
     writeRemoval: _writeTelegramAccount,
@@ -7237,6 +7250,12 @@ class MessengerController extends ChangeNotifier {
     writeMods: _writeTelegramMods,
     readBridge: () => _snapshot.networkChats['telegramBridgeSettings'],
     writeBridge: _writeTelegramBridgeSettings,
+    commitBridgeReview: (settings, current) => _publishVaultDecision(
+      current: current,
+      apply: (source) => source.copyWith(
+        networkChats: {...source.networkChats, 'telegramBridgeSettings': settings},
+      ),
+    ),
     bridgeOut: (event) {
       if (identity != null && conestActive) _syncToOwnDevices(event);
     },
@@ -16619,13 +16638,22 @@ class MessengerController extends ChangeNotifier {
     final attachmentId = descriptor.id;
     final outbound = _outboundAttachments[attachmentId];
     final inbound = _inboundAttachments[attachmentId];
-    final pause = pauseStateFor(attachmentId);
-    final int bytes =
-        _preparationProgressBytes[attachmentId] ??
-        outbound?.peerReceivedBytes ??
-        inbound?.receivedBytes ??
-        session?.bytesTransferred ??
-        (attachmentAvailableLocally(attachmentId) ? descriptor.sizeBytes : 0);
+    final _AttachmentPause? pause = outbound ?? inbound;
+    final preparing = _preparationProgressBytes[attachmentId];
+    final projection = _transferProjection(
+      message,
+      session,
+      outbound,
+      inbound,
+      preparing: preparing,
+    );
+    final bytes = projection.bytes(
+      local: descriptor.sizeBytes,
+      session: session?.bytesTransferred,
+      received: inbound?.receivedBytes,
+      peer: outbound?.peerReceivedBytes,
+      preparing: preparing,
+    );
     final speed = outbound?.bytesPerSecond ?? inbound?.bytesPerSecond;
     final remaining = max(0, descriptor.sizeBytes - bytes);
     final eta = speed != null && speed > 1
@@ -16661,7 +16689,7 @@ class MessengerController extends ChangeNotifier {
     };
     return TransferSnapshot(
       id: attachmentId,
-      phase: _transferPhase(message, session),
+      phase: TransferPhase.values[projection.phase],
       direction: message.outbound
           ? TransferDirection.outbound
           : TransferDirection.inbound,
@@ -16680,102 +16708,7 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  static TransferPhase _sessionPhase(TransferState state) => switch (state) {
-    TransferState.preparing => TransferPhase.preparing,
-    TransferState.queued => TransferPhase.queued,
-    TransferState.transferring => TransferPhase.transferring,
-    TransferState.reconnecting => TransferPhase.reconnecting,
-    TransferState.paused => TransferPhase.paused,
-    TransferState.completed => TransferPhase.completed,
-    TransferState.failed => TransferPhase.failed,
-    TransferState.canceled => TransferPhase.canceled,
-    TransferState.waitingForLan ||
-    TransferState.pending => TransferPhase.waitingForPeer,
-    TransferState.waitingForStorage => TransferPhase.awaitingApproval,
-  };
-
-  TransferPhase _transferPhase(ChatMessage message, TransferSession? session) {
-    final attachmentId = message.attachment!.id;
-    if (_recoveringRelaySpools.containsKey(attachmentId)) {
-      return TransferPhase.preparing;
-    }
-    final outbound = _outboundAttachments[attachmentId];
-    final inbound = _inboundAttachments[attachmentId];
-    final pause = pauseStateFor(attachmentId);
-    final delivered =
-        message.state == DeliveryState.delivered ||
-        message.state == DeliveryState.read;
-    return delivered && inbound == null && outbound == null
-        ? TransferPhase.completed
-        : pause != null && (pause.pausedByMe || pause.pausedByPeer)
-        ? TransferPhase.paused
-        : inbound?.finalizing == true ||
-              (outbound?.peerVerifying == true && !delivered)
-        ? TransferPhase.verifying
-        : inbound?.awaitingAcceptance == true
-        ? TransferPhase.awaitingApproval
-        : switch (session?.state) {
-            final TransferState state => _sessionPhase(state),
-            null when attachmentAvailableLocally(attachmentId) =>
-              TransferPhase.completed,
-            null when message.state == DeliveryState.failed =>
-              TransferPhase.failed,
-            null when message.state == DeliveryState.canceled =>
-              TransferPhase.canceled,
-            null => TransferPhase.unavailable,
-          };
-  }
-
-  /// Home only needs the badge count. Without a live transfer or a session
-  /// that can contribute, there is no reason to visit any chat history.
-  int get transferBadgeCount {
-    final snapshot = _snapshot;
-    bool counted(TransferPhase phase) =>
-        phase.isActive || phase == TransferPhase.paused;
-    if (_outboundAttachments.isEmpty &&
-        _inboundAttachments.isEmpty &&
-        snapshot.transferSessions.isEmpty) {
-      return 0;
-    }
-
-    // Traverse sessions backwards so the first state wins on duplicate IDs.
-    // Saved rows can be the first message but never add an ID on their own.
-    final candidates = <String, TransferSession?>{
-      for (final id in _outboundAttachments.keys) id: null,
-      for (final id in _inboundAttachments.keys) id: null,
-    };
-    for (final session in snapshot.transferSessions.reversed) {
-      final id = session.id;
-      if (_outboundAttachments.containsKey(id) ||
-          _inboundAttachments.containsKey(id) ||
-          counted(_sessionPhase(session.state))) {
-        candidates[id] = session;
-      } else {
-        candidates.remove(id);
-      }
-    }
-    candidates.removeWhere((id, _) => _dismissedTransferIds.contains(id));
-    if (candidates.isEmpty) return 0;
-    final firstSaved = <String, ChatMessage>{};
-    var count = 0;
-    for (final conversation in snapshot.conversations) {
-      final saved = isSavedMessages(conversation.peerDeviceId);
-      for (final message in conversation.messages) {
-        final id = message.attachment?.id;
-        if (id == null || !candidates.containsKey(id)) continue;
-        if (saved) {
-          firstSaved.putIfAbsent(id, () => message);
-          continue;
-        }
-        final session = candidates.remove(id);
-        if (counted(_transferPhase(firstSaved[id] ?? message, session))) {
-          count++;
-        }
-        if (candidates.isEmpty) return count;
-      }
-    }
-    return count;
-  }
+  int get transferBadgeCount => _countTransferBadge();
 
   // The list is ordered by the last occurrence in each chat, but the
   // first message with an ID supplies its descriptor and transfer state.
@@ -16791,55 +16724,19 @@ class MessengerController extends ChangeNotifier {
 
   Map<String, ChatMessage> _attachmentsIn(ConversationRecord chat) {
     final messages = chat.messages;
-    final cached = _attachmentRows[messages];
+    final immutable = _hasImmutableHistory(chat);
+    final cached = immutable ? _attachmentRows[messages] : null;
     if (cached != null) return cached;
+    final startup = immutable ? _startupAttachmentRows[messages] : null;
     final rows = <String, ChatMessage>{};
-    for (final message in messages) {
+    for (final message in startup ?? messages) {
       _indexAttachment(rows, message);
     }
-    if (chat.hasDecodedHistory || messages is _OwnedChatHistory) {
-      _attachmentRows[messages] = rows;
-    }
+    if (immutable) _attachmentRows[messages] = rows;
     return rows;
   }
 
-  List<TransferSnapshot> get transferSnapshots {
-    final sessions = {
-      for (final session in _snapshot.transferSessions.reversed)
-        session.id: session,
-    };
-    final positions = <String, int>{};
-    for (final queue in _outboundQueueByContact.values) {
-      for (final (index, id) in queue.indexed) {
-        positions[id] ??= index + 1;
-      }
-    }
-    final seen = <String>{};
-    final firstSaved = <String, ChatMessage>{};
-    final snapshots = <TransferSnapshot>[];
-    for (final conversation in _snapshot.conversations) {
-      final rows = _attachmentsIn(conversation);
-      if (rows.isEmpty) continue;
-      if (isSavedMessages(conversation.peerDeviceId)) {
-        // Saved rows can win a lookup but cannot introduce a transfer.
-        for (final entry in rows.entries) {
-          firstSaved[entry.key] ??= entry.value;
-        }
-        continue;
-      }
-      for (final id in rows.keys.toList(growable: false).reversed) {
-        if (_dismissedTransferIds.contains(id) || !seen.add(id)) continue;
-        snapshots.add(
-          _transferSnapshot(
-            firstSaved[id] ?? rows[id]!,
-            sessions[id],
-            positions[id] ?? 0,
-          ),
-        );
-      }
-    }
-    return List.unmodifiable(snapshots);
-  }
+  List<TransferSnapshot> get transferSnapshots => _visibleTransferSnapshots();
 
   ChatMessage? messageForAttachment(String attachmentId) {
     for (final conversation in _snapshot.conversations) {
@@ -21651,6 +21548,16 @@ class MessengerController extends ChangeNotifier {
           );
           return;
         }
+        if (_vaultStore.enableProviderReservationTrial &&
+            payload.length == 1 &&
+            payload['retainedXmppV2'] is Map<String, dynamic>) {
+          _stageRetainedXmpp(
+            contact,
+            payload['retainedXmppV2'] as Map<String, dynamic>,
+            packed: true,
+          );
+          return;
+        }
         await _handleAttachmentBlobs(contact, payload);
         return;
     }
@@ -26314,7 +26221,7 @@ class MessengerController extends ChangeNotifier {
     if (telegramTurn != null &&
         (!identical(telegramTurn, _telegramBridgeTurn) ||
             !conestActive ||
-            !telegram.bridgeAvailable)) {
+            !telegram.bridgeSendAllowed)) {
       return;
     }
     if (editCurrent?.call() == false) return;
@@ -28585,7 +28492,7 @@ class MessengerController extends ChangeNotifier {
     'message_delete',
     'message_reaction',
   };
-  static const int _maxForwardEnvelopeBytes = 64 * 1024;
+  static const int _maxForwardEnvelopeBytes = MeshOwner.maxEnvelopeBytes;
   static const int _maxForwardsPerSenderPerDay = MeshOwner.maxForwardCount;
   static const int _maxPendingForwards = 500;
   static const int _maxForwardAttempts = 40;
@@ -28772,8 +28679,7 @@ class MessengerController extends ChangeNotifier {
         _forwardPermission(contact, reply: true) == null ||
         carriedAt == null ||
         _now().difference(carriedAt) > _forwardLifetime ||
-        utf8.encode(jsonEncode(inner.toJson())).length >
-            _maxForwardEnvelopeBytes) {
+        _forwards.wireSize(inner) > _maxForwardEnvelopeBytes) {
       return;
     }
     await _queueForward(
@@ -37854,8 +37760,9 @@ class MessengerController extends ChangeNotifier {
     for (final contact in _snapshot.contacts) {
       if (knownIds.contains(contact.deviceId)) {
         profilesByDeviceId[contact.deviceId] =
-            _retainMissingGroupTransportIdentity(
-              _groupProfileForContact(contact),
+            _refreshGroupContact(
+              group,
+              contact,
               profilesByDeviceId[contact.deviceId],
             );
       }
@@ -37905,8 +37812,9 @@ class MessengerController extends ChangeNotifier {
       if (incoming.memberDeviceIds.contains(contact.deviceId) ||
           incoming.removedDeviceIds.contains(contact.deviceId)) {
         profilesByDeviceId[contact.deviceId] =
-            _retainMissingGroupTransportIdentity(
-              _groupProfileForContact(contact),
+            _refreshGroupContact(
+              incoming,
+              contact,
               profilesByDeviceId[contact.deviceId],
             );
       }
@@ -38101,10 +38009,14 @@ class MessengerController extends ChangeNotifier {
     GroupRecord group,
     String deviceId, {
     ContactRecord? Function(String)? lookup,
+    bool forReservation = false,
   }) {
     if (_isRevokedGroupMember(group, deviceId)) return null;
     final contact = (lookup ?? _contactByDeviceId)(deviceId);
     final profile = group.memberProfileFor(deviceId);
+    if (contact != null && !_matchesGroupContact(group, profile, contact)) {
+      return forReservation ? contact.copyWith(pendingVerification: true) : null;
+    }
     // A contact that removed us, or one not (or no longer) accepted, is
     // still a member: group traffic goes on through the group's profile of
     // them. A replaced or unverified identity stays blocked.
@@ -38215,7 +38127,8 @@ class MessengerController extends ChangeNotifier {
     }
     return group.activeMemberDeviceIds
         .where((deviceId) => deviceId != me.deviceId)
-        .map((deviceId) => _groupMemberContact(group, deviceId))
+        .map((deviceId) =>
+            _groupMemberContact(group, deviceId, forReservation: true))
         .whereType<ContactRecord>()
         .toList(growable: false);
   }
@@ -38414,9 +38327,9 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  Future<void> _persist(String? status) async {
+  Future<void> _persist(String? status, {bool retryOnFlush = false}) async {
     _statusMessage = status;
-    await _saveSnapshotSilently();
+    await _saveSnapshotSilently(retryOnFlush: retryOnFlush);
     // Contacts, their policies or connectivity may have changed: carriers
     // that keep their own contact list (MeshCore radios) follow.
     _syncCarrierPeers();

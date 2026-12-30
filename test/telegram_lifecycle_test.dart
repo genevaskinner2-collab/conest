@@ -29,6 +29,7 @@ class _Engine extends FakeTdEngine {
   }
 
   bool malformedActor = false;
+  Object? actorId;
   bool refuseSubscription = false;
   bool refuseClose = false;
   bool refuseLogout = false;
@@ -83,6 +84,9 @@ class _Engine extends FakeTdEngine {
     }
     if (type == 'getMe' && malformedActor) {
       return {...answer, '@type': 'chat'};
+    }
+    if (type == 'getMe' && actorId != null) {
+      return {...answer, 'id': actorId};
     }
     if (type == 'getChatHistory' && holdHistory) {
       historyStarted.complete();
@@ -534,6 +538,35 @@ void main() {
     expect(client.firstUnreadAnchor(10), 2);
     expect(client.chats[10]!.unread, 2);
   });
+
+  for (final actor in [1 << 53, '${1 << 53}', '001']) {
+    test(
+      'M30 getMe rejects ${actor.runtimeType} $actor before opening chats',
+      () async {
+        make(engine: () => _Engine()..actorId = actor);
+        addTearDown(service.dispose);
+        await service.start();
+        final client = service.client!;
+        await _until(
+          service,
+          () => client.retryChats != null || client.bridgeLogin != null,
+        );
+        expect(client.selfUserId, 0);
+        expect(client.bridgeLogin, isNull);
+        expect(client.chatList(), isEmpty);
+        expect(
+          engines.single.requests.map((row) => row['@type']),
+          isNot(contains('loadChats')),
+        );
+        final max = (1 << 53) - 1;
+        engines.single.actorId = '$max';
+        client.retryChats!();
+        await ready();
+        expect(client.selfUserId, max);
+        expect(client.bridgeLogin, isNotNull);
+      },
+    );
+  }
 
   test('M30 failed startup and closed clients can be restarted', () async {
     make(engine: () => _Engine()..refuseSubscription = engines.isEmpty);

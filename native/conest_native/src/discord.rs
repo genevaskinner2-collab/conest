@@ -234,7 +234,7 @@ fn project(data: &Value) -> Option<Value> {
     match data["kind"].as_str()? {
         "capabilities" => Some(json!({
             "version":1,
-            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp","localExport","oauthRecovery","completeSignIn","membershipStatus","memberAvatar","memberChecks","serverInvite","nativePictures","channelPosting"]
+            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp","localExport","oauthRecovery","completeSignIn","membershipStatus","memberAvatar","memberChecks","serverInvite","nativePictures","channelPosting","channelReactions"]
         })),
         "inviteLink" => Some(json!({"code":discord::invite_code(data["raw"].as_str()?)?})),
         "serverInvite" => server_invite(data["code"].as_str()?, &data["invite"]),
@@ -837,6 +837,7 @@ mod tests {
             "serverInvite",
             "nativePictures",
             "channelPosting",
+            "channelReactions",
         ] {
             assert!(features.iter().any(|entry| entry == kind));
         }

@@ -124,6 +124,7 @@ final class RelayPollSlot {
   String? _host;
   String? _route;
   StreamIterator<Object?>? _subscription;
+  StreamIterator<Object?>? _advancing;
   bool watching(String host) => _host == host;
 
   Completer<void>? _pending;
@@ -196,7 +197,7 @@ final class RelayPollSlot {
     _host = host;
     _route = route;
     try {
-      while (identical(_subscription, iterator) && await iterator.moveNext()) {
+      while (identical(_subscription, iterator) && await _advance(iterator)) {
         if (!identical(_subscription, iterator)) return;
         yield iterator.current;
       }
@@ -209,13 +210,28 @@ final class RelayPollSlot {
     }
   }
 
+  Future<bool> _advance(StreamIterator<Object?> iterator) {
+    // The first moveNext calls the producer's onListen before the iterator
+    // has its subscription. Retire our ownership immediately on a route
+    // change, then cancel as soon as the producer hands back that listener.
+    _advancing = iterator;
+    try {
+      return iterator.moveNext();
+    } finally {
+      _advancing = null;
+      if (!identical(_subscription, iterator)) _cancel(iterator);
+    }
+  }
+
+  void _cancel(StreamIterator<Object?> iterator) {
+    unawaited(iterator.cancel().catchError((Object _) {}));
+  }
+
   void _unsubscribe() {
     final iterator = _subscription;
     _subscription = null;
     _host = _route = null;
-    if (iterator != null) {
-      unawaited(iterator.cancel().catchError((Object _) {}));
-    }
+    if (iterator != null && !identical(_advancing, iterator)) _cancel(iterator);
   }
 
   void stop() {

@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 
+#include "network_cost.h"
 #include "win32_window.h"
 #if defined(CONEST_LAB_NATIVE_FRAME_OBSERVER)
 #include "lab_frame_observer.h"
@@ -55,6 +56,13 @@ class FlutterWindow : public Win32Window {
   // and quit; "quitRequested" goes to Dart from the tray menu.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       window_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      network_cost_channel_;
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+      network_cost_reply_;
+  WindowsNetworkCost::Owner network_cost_;
+  void ReplyNetworkCost(DWORD value);
+
   // A queued redraw belongs to this HWND and the current Dart listener.
   int64_t redraw_generation_ = 0;
   bool redraw_listener_ = false;

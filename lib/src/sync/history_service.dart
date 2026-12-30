@@ -72,7 +72,11 @@ final class HistoryOffer {
 /// Keep the compact debit journal inside the single encrypted snapshot. A
 /// malformed journal cannot silently reload a fresh allowance.
 final class HistoryService {
-  HistoryService(this.owner, Object? record) {
+  HistoryService(
+    this.owner,
+    Object? record, {
+    void Function(List<Object>)? captured,
+  }) : _captured = captured {
     if (record == null) return;
     if (record is! List ||
         record.length != 3 ||
@@ -181,6 +185,7 @@ final class HistoryService {
   static bool get isNative => _native != null;
   static const _maxPeers = 32;
   final String owner;
+  final void Function(List<Object>)? _captured;
   final _rows = <String, List<int>>{};
   final _turns = <String, HistoryOffer>{};
   bool _closed = false;
@@ -202,7 +207,8 @@ final class HistoryService {
   List<Object>? get snapshot {
     if (_closed || _version == 0) return null;
     // VaultSnapshot shares the exact revision with queued writes.
-    return _record ??= List<Object>.unmodifiable([
+    if (_record != null) return _record;
+    final result = _record = List<Object>.unmodifiable([
       1,
       owner,
       Map<String, List<int>>.unmodifiable({
@@ -211,6 +217,8 @@ final class HistoryService {
             entry.key: List<int>.unmodifiable(entry.value),
       }),
     ]);
+    _captured?.call(result);
+    return result;
   }
 
   void saved(int revision) {

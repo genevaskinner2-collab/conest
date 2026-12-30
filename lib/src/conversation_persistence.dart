@@ -9,6 +9,7 @@ extension _ConversationPersistence on MessengerController {
   Future<void> _saveSnapshotSilently({
     bool notify = true,
     bool debounce = false,
+    bool retryOnFlush = false,
     _HistoryWrite? historyWrite,
     _VaultDecision? stageDecision,
   }) {
@@ -17,6 +18,7 @@ extension _ConversationPersistence on MessengerController {
       debounce: debounce,
       staged: stageDecision != null,
       notify: notify,
+      retryOnFlush: retryOnFlush && historyWrite == null,
       write: () async {
         if (!identical(owner, _snapshotSaves)) {
           throw StateError('The profile changed before the snapshot save.');

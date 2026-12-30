@@ -18,6 +18,11 @@
 # replaces it (a dated copy stays). Exit 1 on a regression (gate.py says
 # why). The private adapter validates existing lab accounts and the
 # authorized candidate profiles without writing anything on preflight.
+#
+# For a quick trial without promotion, set CONEST_GATE_EVIDENCE_DIR to a
+# new absolute directory and CONEST_GATE_BUILD to the packaged Debug ID.
+# Use an absolute LINUX_BUNDLE. Trial logs, reports, statuses.json and
+# observations.json stay with a private copy of the original comparator.
 set -uo pipefail
 umask 077
 unset MATRIX_PASSWORD
@@ -30,6 +35,7 @@ labels=()
 planned=()
 planning=1
 lab_failures=()
+trial_dir=${CONEST_GATE_EVIDENCE_DIR-}
 
 # These values participate in shell arithmetic and must fit the app's parser.
 wait_seconds=${WAIT:-20}
@@ -68,17 +74,43 @@ run_lab() { # label, then env assignments for lab.sh
   elif [[ "$label" == deltaChat-* ]] && (( linger < 600 )); then
     linger=600
   fi
+  # Bash defers these signals until the foreground runner returns. Preserve
+  # that run's status, even if only the gate received the interruption.
+  local interrupted=0 log="gate-$label.log"
+  trap 'interrupted=1' HUP INT QUIT TERM
   env -u ANDROID_CARRIERS -u LINUX_CARRIERS -u WINDOWS_CARRIERS \
     EXISTING_ACCOUNTS_ONLY=1 CONEST_LAB_RUN_ID="$run" \
     LINGER="$linger" WAIT="$wait_seconds" "$@" \
-    "$here/lab.sh" >"gate-$label.log" 2>&1 || status=$?
+    "$here/lab.sh" >"$log" 2>&1 || status=$?
+  # lab.sh preserves the workload status when cleanup also fails. Detect
+  # even a partial diagnostic after binary output. Only grep's no-match
+  # result permits another launch. A signal can bypass the cleanup trap.
+  local scan=0 stop=
+  if [[ -f "$log" && ! -L "$log" ]]; then
+    LC_ALL=C grep -aFq LAB_CLEANUP_FAILURE "$log" || scan=$?
+  fi
+  trap - HUP INT QUIT TERM
+  if (( interrupted || (status > 128 && status <= 192) )); then
+    stop=interrupted
+  elif (( scan != 1 )); then
+    stop='cleanup unverified'
+  fi
+  # A zero exit can accompany a failed cleanup. Preserve both before
+  # checking report presence so a later audit reaches the same verdict.
+  if [ -n "$trial_dir" ]; then
+    python3 -B "$here/nightly_evidence.py" record "$trial_dir" "$CONEST_GATE_BUILD" \
+      "$label" "$run" "$status" "$deadline_seconds" "$stop" || exit 1
+  fi
+  if [ -n "$stop" ]; then
+    echo "$label: interrupted or cleanup unverified. Gate stopped without promotion." >&2
+    exit 1
+  fi
   if [[ ! -d "device-lab-reports/$run" || -L "device-lab-reports/$run" ]]; then
     (( status != 0 )) || status=1
     echo "$label: no reports (see gate-$label.log)"
-    labels+=("$label=device-lab-reports/missing-$label")
-  else
-    labels+=("$label=device-lab-reports/$run")
+    if [ -z "$trial_dir" ]; then run="missing-$label"; fi
   fi
+  labels+=("$label=device-lab-reports/$run")
   if [ "$status" -ne 0 ]; then
     echo "$label: lab.sh exited $status; reports retained (see gate-$label.log)" >&2
     lab_failures+=("$label=$status")
@@ -141,6 +173,14 @@ if ! python3 -I -B "$here/lab_endpoint.py"; then
   exit 1
 fi
 python3 "$here/gate.py" preflight "$baseline" "${planned[@]}" || exit 1
+if [[ -v CONEST_GATE_EVIDENCE_DIR ]]; then
+  if [[ "$mode" != quick || "$trial_dir" != /* || "${LINUX_BUNDLE:-}" != /* ]]; then
+    echo 'Quick evidence requires a new absolute directory and absolute bundle path.' >&2
+    exit 1
+  fi
+  python3 -B "$here/nightly_evidence.py" begin "$trial_dir" "${CONEST_GATE_BUILD-}" \
+    "$baseline" "${planned[@]}" || exit 1
+fi
 helper=${CONEST_LAB_ACCOUNT_HELPER:-}
 if [[ "$helper" != /* || ! -f "$helper" || ! -x "$helper" || -L "$helper" ]] ||
    ! trial=$("$helper" preflight </dev/null 2>/dev/null) ||
@@ -149,8 +189,20 @@ if [[ "$helper" != /* || ! -f "$helper" || ! -x "$helper" || -L "$helper" ]] ||
   exit 1
 fi
 export CONEST_WINDOWS_TRIAL_PIN=$trial CONEST_LAB_GATE=1
+if [ -n "$trial_dir" ]; then cd -P -- "$trial_dir" || exit 1; fi
 planning=0
 scenarios
+
+if [ -n "$trial_dir" ]; then
+  if python3 -B "$here/nightly_evidence.py" "$CONEST_GATE_BUILD" --statuses statuses.json \
+       --baseline baseline.json "${labels[@]}" > observations.json &&
+     [ "${#lab_failures[@]}" -eq 0 ]; then
+    echo "Quick observations passed. Baseline unchanged."
+    exit 0
+  fi
+  echo "Quick observations failed or unverified. Baseline unchanged." >&2
+  exit 1
+fi
 
 echo "=== gate ($mode) against $baseline"
 budgets=()

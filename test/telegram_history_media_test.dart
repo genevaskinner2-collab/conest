@@ -104,6 +104,7 @@ class _Engine extends FakeTdEngine {
     'has_protected_content': false,
   };
   Completer<void>? release;
+  final downloads = <Completer<Map<String, dynamic>>>[];
   final lookup = Completer<void>();
   int count(String type) => requests.where((r) => r['@type'] == type).length;
   @override
@@ -131,6 +132,11 @@ class _Engine extends FakeTdEngine {
         return row;
       case 'downloadFile':
         requests.add(request);
+        if (request['file_id'] == 19) {
+          final reply = Completer<Map<String, dynamic>>();
+          downloads.add(reply);
+          return reply.future;
+        }
         if (row['content']['@type'] == 'messageDocument') {
           return _file()..['local'] = {'is_downloading_active': true};
         }
@@ -163,6 +169,49 @@ class _Owner extends Fake implements MessengerController {
 }
 
 void main() {
+  test('M30 download admission leaves space for every outstanding file', () {
+    final mode =
+        Platform.environment['CONEST_TELEGRAM_BUDGET_NATIVE'] ??
+        Platform.environment['CONEST_TELEGRAM_NATIVE'];
+    if (mode != null) expect(TelegramPolicy.nativeBudget, mode == '1');
+    bool fits(
+      int free,
+      List<TgFile> rows, {
+      int total = 1024 << 20,
+      bool reserve = true,
+    }) => TelegramPolicy.downloadFits(
+      const TgFile(id: 3, size: 20),
+      rows,
+      free: free,
+      total: total,
+      reserve: reserve,
+    );
+    const floor = 128 << 20;
+    const rows = [
+      TgFile(id: 1, size: 200, downloadedBytes: 150),
+      TgFile(id: 2, size: 50),
+    ];
+    expect(fits(floor + 119, rows), isFalse);
+    expect(fits(floor + 120, rows), isTrue);
+    expect(fits(floor + 19, const [], reserve: false), isFalse);
+    expect(fits(floor + 20, const [], reserve: false), isTrue);
+    expect(fits(2 * floor + 20, const [], total: 20 * floor + 1), isFalse);
+    expect(fits(2 * floor + 21, const [], total: 20 * floor + 1), isTrue);
+    expect(fits(0x7fffffffffffffff, const []), isFalse);
+    expect(fits(1 << 63, const []), isFalse);
+    for (final invalid in const [
+      TgFile(id: 3, size: 10),
+      TgFile(id: 1, size: 0),
+      TgFile(id: 1, size: -1),
+      TgFile(id: 1, size: 2, downloadedBytes: -1),
+      TgFile(id: 1, size: 2, downloadedBytes: 3),
+      TgFile(id: 1, size: 0x7fffffffffffffff),
+    ]) {
+      expect(fits(floor + 100, [invalid]), isFalse);
+    }
+    expect(fits(floor + 100, List.filled(2000, rows.first)), isFalse);
+  });
+
   test(
     'M30 numeric history slot policy rejects mismatches and invalid sizes',
     () {
@@ -266,6 +315,142 @@ void main() {
         stillCurrent: visible ?? active,
       );
     }
+
+    const large = TgFile(id: 19, size: 128 << 20);
+    Future<StorageCapacity?> tight(String _) async =>
+        const StorageCapacity(freeBytes: 256 << 20, totalBytes: 1024 << 20);
+    Map<String, dynamic> progress({int bytes = 0}) => _file(
+      id: large.id,
+      size: large.size,
+    )..['local'] = {'is_downloading_active': true, 'downloaded_size': bytes};
+    void update(Map<String, dynamic> data) =>
+        engine.emit({'@type': 'updateFile', 'file': data});
+    Future<void> drain() => Future<void>.delayed(Duration.zero);
+
+    test('new active files displace idle records at the cache limit', () async {
+      engine.row = _document();
+      final view = await open();
+      for (var id = 100; id < 2100; id++) {
+        update(_file(id: id));
+      }
+      update(progress());
+      await drain();
+      expect(client.files, hasLength(2000));
+      expect(client.activeDownloads.single.id, large.id);
+      expect(client.files[large.id], same(client.activeDownloads.single));
+      expect(await select(view, capacity: tight), isNull);
+      expect(engine.count('downloadFile'), 0);
+      update(_file(id: large.id, size: large.size));
+      await drain();
+      expect(client.activeDownloads, isEmpty);
+      expect(await select(view, capacity: tight), isNotNull);
+      expect(engine.count('downloadFile'), 1);
+    });
+
+    test(
+      'a held live download reserves space until TDLib rejects it',
+      () async {
+        engine.row = _document();
+        final view = await open();
+        final held = client.download(large);
+        final failure = expectLater(held, throwsStateError);
+        final blocked = await select(view, capacity: tight);
+        engine.downloads.single.completeError(StateError('rejected'));
+        await failure;
+        expect(blocked, isNull);
+        expect(engine.count('downloadFile'), 1);
+        expect(await select(view, capacity: tight), isNotNull);
+        expect(engine.count('downloadFile'), 2);
+      },
+    );
+
+    test('a download reply alone accounts for its remaining bytes', () async {
+      engine.row = _document();
+      final view = await open();
+      final held = client.download(large);
+      engine.downloads.single.complete(progress());
+      await held;
+      expect(client.activeDownloads.single.id, large.id);
+      expect(await select(view, capacity: tight), isNull);
+      update(progress(bytes: 512));
+      await drain();
+      expect(await select(view, capacity: tight), isNotNull);
+      expect(client.activeDownloads.map((file) => file.id), [19, 8]);
+    });
+
+    test('an active update takes over a reservation only once', () async {
+      engine.row = _document();
+      final view = await open();
+      final held = client.download(large);
+      update(progress(bytes: 512));
+      await drain();
+      expect(await select(view, capacity: tight), isNotNull);
+      engine.downloads.single.complete(progress(bytes: 1));
+      await held;
+      expect(client.files[large.id]?.downloadedBytes, 512);
+      expect(engine.count('downloadFile'), 2);
+    });
+
+    test('a stop and retry retire the first pending reply', () async {
+      final held = client.download(large);
+      update(progress(bytes: 90));
+      update(_file(id: large.id, size: large.size));
+      await drain();
+      expect(client.activeDownloads, isEmpty);
+      final retry = client.download(large);
+      engine.downloads.first.complete(progress(bytes: 123));
+      await held;
+      expect(client.activeDownloads, isEmpty);
+      expect(engine.downloads, hasLength(2));
+      engine.downloads.last.complete(progress(bytes: 10));
+      await retry;
+      expect(client.activeDownloads.single.downloadedBytes, 10);
+    });
+
+    test(
+      'a second tap cannot issue a competing range for a held file',
+      () async {
+        final held = client.download(large);
+        final duplicate = client.download(large);
+        for (final answer in engine.downloads) {
+          answer.complete(progress());
+        }
+        await Future.wait([held, duplicate]);
+        final retry = client.download(large);
+        if (!engine.downloads.last.isCompleted) {
+          engine.downloads.last.complete(progress());
+        }
+        await retry;
+        expect(engine.count('downloadFile'), 1);
+      },
+    );
+
+    test(
+      'a retired answer cannot charge a new login with reused IDs',
+      () async {
+        final held = client.download(large);
+        final previous = client.bridgeLogin;
+        for (final state in [
+          'authorizationStateWaitPhoneNumber',
+          'authorizationStateReady',
+        ]) {
+          engine.emit({
+            '@type': 'updateAuthorizationState',
+            'authorization_state': {'@type': state},
+          });
+          await drain();
+        }
+        expect(client.bridgeLogin, isNotNull);
+        expect(client.bridgeLogin, isNot(same(previous)));
+        final fresh = client.download(large);
+        engine.downloads.first.complete(progress(bytes: 99));
+        await held;
+        expect(client.files, isEmpty);
+        engine.downloads.last.complete(progress(bytes: 2));
+        await fresh;
+        expect(client.activeDownloads.single.downloadedBytes, 2);
+      },
+    );
 
     test(
       'only an explicit download requests bytes, presentation needs a fresh second tap',

@@ -315,6 +315,52 @@ impl Turn {
     }
 }
 
+const ENVELOPE_LIMIT: i64 = 64 * 1024;
+
+/// One sealed frame as it will actually leave the holder. A sparse legacy
+/// request can grow during conversion, and a request carrying unknown fields
+/// can shrink. Both sizes count against the same limit. A restored request
+/// has no original encoding and must never be charged a second time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ForwardFrame {
+    pub sealed: bool,
+    pub supported: bool,
+    pub addressed: bool,
+    pub recipient_matches: bool,
+    pub to_sender: bool,
+    pub from_sender: bool,
+    pub return_endpoint: bool,
+    pub hints_empty: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ForwardAdmission {
+    Request(i64),
+    Reply(i64),
+}
+
+impl ForwardFrame {
+    pub fn admit(self, wire: i64, received: i64) -> Option<ForwardAdmission> {
+        if !self.sealed
+            || !self.supported
+            || !self.addressed
+            || !self.recipient_matches
+            || self.to_sender
+            || !(1..=ENVELOPE_LIMIT).contains(&wire)
+            || !(0..=ENVELOPE_LIMIT).contains(&received)
+        {
+            return None;
+        }
+        // A sender ID resembling a return endpoint is still a request.
+        // A reply never borrows a requester-supplied route or debit.
+        if self.from_sender {
+            return Some(ForwardAdmission::Request(wire.max(received)));
+        }
+        (self.return_endpoint && self.hints_empty && received == 0)
+            .then_some(ForwardAdmission::Reply(wire))
+    }
+}
+
 /// One admission for a sealed forwarding request. A retry of an already
 /// queued envelope does not enter this command. No sender address crosses
 /// the boundary. The owner persists the accepted usage with the envelope.
@@ -339,8 +385,8 @@ impl ForwardUsage {
             || !(0..=day).contains(&prior_day)
             || !(0..=500).contains(&count)
             || !(count..=8 * 1024 * 1024).contains(&bytes)
-            || bytes > count * 65536
-            || !(1..=65536).contains(&size)
+            || bytes > count * ENVELOPE_LIMIT
+            || !(1..=ENVELOPE_LIMIT).contains(&size)
             || !(0..500).contains(&total_pending)
             || !(0..50).contains(&sender_pending)
             || sender_pending > total_pending
@@ -496,6 +542,51 @@ pub fn radio_layout(
 /// entry and can only release it at the end of its own window.
 pub const MAX_PROJECTION: usize = 4096;
 
+/// Change a running account's quota window without granting a fresh burst.
+/// The application retains the clock, named waits and the original rows.
+/// Ages are relative microseconds, oldest first. One row spends one turn.
+#[derive(Clone, Copy, Debug)]
+pub struct QuotaChange {
+    pub gap: i64,
+    pub burst: i64,
+    pub quota: i64,
+    pub window: i64,
+    pub tokens: f64,
+}
+
+impl QuotaChange {
+    /// Return the newest quota units to retain and the available credit.
+    /// Each suffix of recent sends bounds the remaining burst. This avoids
+    /// giving back prior sends when switching repeatedly between policies.
+    pub fn carry(self, rows: &[[i64; 2]]) -> Option<(i64, f64)> {
+        if rows.len() > MAX_PROJECTION
+            || self.gap <= 0
+            || !(1..=MAX_PROJECTION as i64).contains(&self.burst)
+            || !(1..=MAX_PROJECTION as i64).contains(&self.quota)
+            || self.window <= 0
+            || !self.tokens.is_finite()
+            || self.tokens < 0.0
+        {
+            return None;
+        }
+        let mut credit = self.tokens.min(self.burst as f64);
+        let mut spent = 0;
+        let mut previous = 0;
+        for (index, &[age, cost]) in rows.iter().rev().enumerate() {
+            if age < previous || !(1..=MAX_PROJECTION as i64).contains(&cost) {
+                return None;
+            }
+            previous = age;
+            if age < self.window {
+                spent = self.quota.min(spent + cost);
+            }
+            let remaining = self.burst - (index as i64 + 1);
+            credit = credit.min(remaining as f64 + age as f64 / self.gap as f64);
+        }
+        Some((spent, credit.max(0.0)))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FrameWindow {
     pub gap: i64,
@@ -619,6 +710,30 @@ impl FrameWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_changes_keep_latest_debits_and_cannot_mint_tokens() {
+        let change = QuotaChange {
+            gap: 20,
+            burst: 3,
+            quota: 4,
+            window: 100,
+            tokens: 10.0,
+        };
+        assert_eq!(change.carry(&[]), Some((0, 3.0)));
+        assert_eq!(change.carry(&[[100, 4], [99, 2]]), Some((2, 3.0)));
+        assert_eq!(change.carry(&[[50, 3], [10, 2], [0, 1]]), Some((4, 1.5)));
+        assert_eq!(change.carry(&[[5, 1]; 4]), Some((4, 0.0)));
+        let blocked = QuotaChange {
+            tokens: 0.0,
+            ..change
+        };
+        assert_eq!(blocked.carry(&[]), Some((0, 0.0)));
+        for rows in [&[[1, 1], [2, 1]], &[[1, 1], [-1, 1]], &[[1, 0], [1, 1]]] {
+            assert_eq!(change.carry(rows), None);
+        }
+        assert_eq!(change.carry(&[[0, 1]; MAX_PROJECTION + 1]), None);
+    }
 
     #[test]
     fn bot_owners_and_destinations_retire_only_the_changed_sessions() {
@@ -863,6 +978,41 @@ mod tests {
         }
         assert_eq!(retained_grants(0, 0, true, true, 3), None);
         assert_eq!(retained_grants(8, 0, true, true, 4), None);
+    }
+
+    #[test]
+    fn forwarding_counts_the_larger_encoding_and_preserves_return_direction() {
+        use ForwardAdmission::{Reply, Request};
+        let mut frame = ForwardFrame {
+            sealed: true,
+            supported: true,
+            addressed: true,
+            recipient_matches: true,
+            to_sender: false,
+            from_sender: true,
+            return_endpoint: true,
+            hints_empty: true,
+        };
+        assert_eq!(frame.admit(100, 200), Some(Request(200)));
+        assert_eq!(frame.admit(200, 100), Some(Request(200)));
+        assert_eq!(
+            frame.admit(ENVELOPE_LIMIT, 0),
+            Some(Request(ENVELOPE_LIMIT))
+        );
+        for size in [-1, ENVELOPE_LIMIT + 1, i64::MAX] {
+            assert_eq!(frame.admit(1, size), None);
+            assert_eq!(frame.admit(size, 1), None);
+        }
+        frame.from_sender = false;
+        assert_eq!(frame.admit(ENVELOPE_LIMIT, 0), Some(Reply(ENVELOPE_LIMIT)));
+        assert_eq!(frame.admit(1, 1), None);
+        assert_eq!(frame.admit(0, 0), None);
+        assert_eq!(frame.admit(ENVELOPE_LIMIT + 1, 0), None);
+        frame.hints_empty = false;
+        assert_eq!(frame.admit(1, 0), None);
+        frame.hints_empty = true;
+        frame.return_endpoint = false;
+        assert_eq!(frame.admit(1, 0), None);
     }
 
     #[test]

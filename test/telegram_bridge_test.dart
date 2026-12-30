@@ -99,6 +99,56 @@ void main() {
     );
   });
 
+  test('M30 Telegram text limits keep complete UTF-16 characters', () {
+    expect(tdText('x🪶y', 2), 'x');
+    expect(tdText('x🪶y', 3), 'x🪶');
+    expect(tdText('🪶', 1), isEmpty);
+    expect(tdText('🪶', 2), '🪶');
+    expect(tdText('🪶', 0), isEmpty);
+    expect(tdText('abc', 2), 'ab');
+    expect(tdText(null, 2), isEmpty);
+  });
+
+  test('M30 a linked Telegram device reads intact clipped names and text', () {
+    final title = 't' * (maxTelegramNameChars - 1);
+    final text = 'm' * (maxBridgeTextChars - 1);
+    final sender = 's' * 99;
+    final envelope = bridgeEventFor(
+      message: message(5, 10, text: '$text🪶'),
+      chat: chat(10),
+      chatTitle: '$title🪶',
+      from: '$sender🪶',
+      settings: TelegramBridgeSettings(chats: {10}),
+    )!;
+    final inbox = TelegramBridgeInbox();
+    expect(inbox.accept(envelope), isTrue);
+    final received = inbox.chats['10']!;
+    expect(received.title, title);
+    expect(received.messages.single.from, sender);
+    expect(received.messages.single.text, text);
+  });
+
+  test('M30 a spoiler crossing a Telegram text limit stays hidden', () {
+    final prefix = 'm' * (maxTelegramTextChars - 1);
+    final content = TgContent.parse({
+      '@type': 'messageText',
+      'text': {
+        'text': '$prefix🪶',
+        'entities': [
+          {
+            'offset': prefix.length,
+            'length': 2,
+            'type': {'@type': 'textEntityTypeSpoiler'},
+          },
+        ],
+      },
+    });
+    expect(content.text, '•••');
+    final original = content.spoilers!.original;
+    expect(original.length, prefix.length);
+    expect(original, prefix);
+  });
+
   test('the inbox takes valid events once and stays bounded', () {
     final inbox = TelegramBridgeInbox();
     Map<String, dynamic> event(String chat, String id, {String text = 'x'}) => {

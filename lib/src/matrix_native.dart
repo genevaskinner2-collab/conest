@@ -302,6 +302,7 @@ class NativeMatrixClient implements MatrixProfileApi, MatrixAccountApi {
       // clients ignore this opt-in and keep returning full room events.
       if (op == 'start_sync' || op == 'messages' || op == 'recent_history')
         'displayEvents': 1,
+      if (op == 'rooms') 'readPosition': 1,
       'op': op,
       'requestId': id,
       'clientScope': epoch,

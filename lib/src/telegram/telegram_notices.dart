@@ -47,6 +47,59 @@ final class TelegramNotices implements Finalizable {
   TelegramNoticeDecision observe(
     int group,
     int prior,
+    Iterable<int> added,
+    Iterable<int> removed,
+  ) {
+    if (added is List<int> &&
+        removed is List<int> &&
+        added.length <= capacity &&
+        removed.length <= capacity) {
+      return _observe(group, prior, added, removed);
+    }
+
+    // TDLib can combine many removals and additions. Apply every removal
+    // before considering additions, using the same fixed native buffer.
+    final removals = <int>[];
+    var retire = false;
+    for (final id in removed) {
+      removals.add(id);
+      if (removals.length == capacity) {
+        retire |= _observe(group, prior, const [], removals).retire;
+        removals.clear();
+      }
+    }
+
+    final additions = <int>[];
+    var offset = 0;
+    int? offer;
+    var selected = 0;
+    void consume() {
+      final result = _observe(group, prior, additions, removals);
+      retire |= result.retire;
+      final at = result.index;
+      if (at != null) {
+        offer = offset + at;
+        selected = additions[at];
+      }
+      offset += additions.length;
+      additions.clear();
+      removals.clear();
+    }
+
+    for (final id in added) {
+      // The next chunk can supersede an earlier candidate, or contain
+      // a duplicate of its highest ID. A duplicate cannot select either.
+      if (offer != null && id >= selected && id <= _maxNumber) offer = null;
+      additions.add(id);
+      if (additions.length == capacity) consume();
+    }
+    if (additions.isNotEmpty || removals.isNotEmpty) consume();
+    return (retire: retire, index: offer);
+  }
+
+  TelegramNoticeDecision _observe(
+    int group,
+    int prior,
     List<int> added,
     List<int> removed,
   ) {

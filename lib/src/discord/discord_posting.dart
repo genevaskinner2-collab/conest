@@ -7,6 +7,12 @@ abstract interface class DiscordChannelAccess {
 }
 
 abstract interface class DiscordChannelGateway {
+  bool get supportsPostReactions;
+  Future<List<DiscordPostReaction>> reactions(
+    DiscordDirectory current,
+    DiscordPostTarget target,
+    DiscordPostReceipt original,
+  );
   Future<DiscordPostTarget> choose(
     DiscordDirectory current,
     DiscordBrowser open,
@@ -29,7 +35,12 @@ abstract interface class DiscordChannelGateway {
     DiscordPostReceipt original,
   );
   Future<void> remove(DiscordDirectory current, DiscordPostTarget target);
+  Future<void> forget(DiscordDirectory current, DiscordPostTarget target);
 }
+
+/// Counts from one explicit read. No user list, remote icon or per-user
+/// reaction state is returned by the native client.
+typedef DiscordPostReaction = ({String? name, bool custom, int count});
 
 enum DiscordPostingError {
   consent,
@@ -40,6 +51,7 @@ enum DiscordPostingError {
   postChanged,
   unconfirmed,
   refresh,
+  disconnect,
 }
 
 /// A native receipt confirms the message ID. Only a response that also
@@ -108,17 +120,60 @@ final class _ChannelGateway implements DiscordChannelGateway {
   _OAuthConnection? _listener;
 
   @override
+  bool get supportsPostReactions => DiscordDirectory.features.channelReactions;
+
+  @override
+  Future<List<DiscordPostReaction>> reactions(
+    DiscordDirectory current,
+    DiscordPostTarget target,
+    DiscordPostReceipt original,
+  ) async {
+    if (!supportsPostReactions || original.revision == null) {
+      throw DiscordPostingError.inspection;
+    }
+    final result = await _command(current, {
+      'path': 'channelReactions',
+      'target': target._view,
+      'message': original.id,
+      'revision': original.revision,
+    });
+    final rows = result['reactions'];
+    if (result['message'] != original.id ||
+        result['revision'] != original.revision ||
+        rows is! List ||
+        rows.length > 64) {
+      throw DiscordPostingError.inspection;
+    }
+    final reactions = <DiscordPostReaction>[];
+    for (final row in rows) {
+      if (row case {
+        'name': final String? name,
+        'custom': final bool custom,
+        'count': final int count,
+      } when (custom || name != null) && count > 0) {
+        reactions.add((name: name, custom: custom, count: count));
+      } else {
+        throw DiscordPostingError.inspection;
+      }
+    }
+    return List.unmodifiable(reactions);
+  }
+
+  @override
   void cancelChoice() {
     _listener?.close();
     _listener = null;
   }
 
-  _DiscordHttp _check(DiscordDirectory current) {
+  _DiscordHttp _check(DiscordDirectory current, {bool release = false}) {
     _login._check();
     final http = _login._http;
     if (http == null || !identical(current, _login._directory)) {
       throw DiscordSignInError.cancelled;
     }
+    // Dropping a local channel uses only the existing session and target.
+    // It must remain available while all provider requests are suspended.
+    if (release) return http;
     if (_login.remainingAccess(current) == null) {
       throw DiscordPostingError.refresh;
     }
@@ -232,15 +287,31 @@ final class _ChannelGateway implements DiscordChannelGateway {
     if (row['removed'] != true) throw DiscordPostingError.unconfirmed;
   }
 
+  @override
+  Future<void> forget(
+    DiscordDirectory current,
+    DiscordPostTarget target,
+  ) async {
+    final row = await _command(current, {
+      'path': 'channelForget',
+      'target': target._view,
+    });
+    if (row['forgotten'] != true) throw DiscordPostingError.disconnect;
+  }
+
   Future<Map<String, dynamic>> _command(
     DiscordDirectory current,
     Map<String, Object?> command,
   ) async {
-    final http = _check(current);
+    final release = command['path'] == 'channelForget';
+    final http = _check(current, release: release);
     final Map<String, dynamic> response;
-    final fallback = command['path'] == 'channelAuthorize'
-        ? DiscordPostingError.consent
-        : DiscordPostingError.unconfirmed;
+    final fallback = switch (command['path']) {
+      'channelAuthorize' => DiscordPostingError.consent,
+      'channelForget' => DiscordPostingError.disconnect,
+      'channelReactions' => DiscordPostingError.inspection,
+      _ => DiscordPostingError.unconfirmed,
+    };
     try {
       // The native ticket already has a deadline and cancellation. Do not
       // race a second timer that could re-enable Send during the first POST.
@@ -256,6 +327,10 @@ final class _ChannelGateway implements DiscordChannelGateway {
       case 'channel':
         throw DiscordPostingError.values.asNameMap()[response['issue']] ??
             fallback;
+      case 'rateLimited' || 'expired' when release:
+        // Older libraries checked the grant even for local release. A
+        // failed disconnect must not retire the login or move its deadline.
+        throw DiscordPostingError.disconnect;
       case 'rateLimited':
         _login._retryAt =
             _login._clock.elapsed +

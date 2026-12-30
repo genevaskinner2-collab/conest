@@ -187,6 +187,51 @@ pub extern "C" fn conest_sync_pace_v1(busy: i64, bytes: i64, rate: i64, max_wait
         .map_or(-1, |remaining| remaining as i64)
 }
 
+/// Live identity, file equality and sharing checks are local facts.
+/// No message identifier, file digest or key crosses the ABI.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_linked_receipt_v1(event: i64, state: i64, fields: i64) -> i64 {
+    use conest_core::sync_policy::{LinkedReceipt, LinkedRow};
+    let event = match event {
+        0 => LinkedReceipt::Announce,
+        1 => LinkedReceipt::Delivered,
+        2 => LinkedReceipt::Read,
+        _ => return -1,
+    };
+    if !(0..=6).contains(&state) || !(0..=511).contains(&fields) {
+        return -1;
+    }
+    LinkedRow {
+        outbound: fields & 1 != 0,
+        deleted: fields & 2 != 0,
+        exact: fields & 4 != 0,
+        completion: fields & 8 != 0,
+        local_origin: fields & 16 != 0,
+        sibling_origin: fields & 32 != 0,
+        recipient: fields & 64 != 0,
+        shared: fields & 128 != 0,
+        transferring: fields & 256 != 0,
+    }
+    .receipt(event, state as u8) as i64
+}
+
+#[test]
+fn linked_receipts_require_typed_events_states_and_evidence() {
+    let plan = conest_sync_linked_receipt_v1;
+    assert_eq!(plan(0, 3, 93), 1);
+    assert_eq!(plan(2, 2, 237), 4);
+    assert_eq!(plan(2, 2, 237 | 256), 0);
+    assert_eq!(plan(1, 0, 5), 2);
+    assert_eq!(plan(2, 0, 5), 3);
+    for invalid in [-1, 512, i64::MAX] {
+        assert_eq!(plan(invalid, 0, 5), -1);
+        assert_eq!(plan(2, invalid, 5), -1);
+        assert_eq!(plan(2, 0, invalid), -1);
+    }
+    assert_eq!(plan(3, 0, 5), -1);
+    assert_eq!(plan(2, 7, 5), -1);
+}
+
 /// Bits 0..2 identify key fields (chat, item, target). Bit 3 allows
 /// replacement by key. Bits 4..5 preserve controls ahead of file hints
 /// and messages ahead of controls. No IDs cross this boundary.

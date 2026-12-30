@@ -1,5 +1,9 @@
 part of 'messenger_controller.dart';
 
+// An inbox generation owns only ordinal summaries of its immutable chats.
+// Retiring the profile also retires its summaries, even on snapshot reuse.
+final _noticeTails = Expando<NotificationTailIndex>();
+
 extension _ConversationNotices on MessengerController {
   void _showInboundMessageNotification({
     required ContactRecord contact,
@@ -118,6 +122,10 @@ extension _ConversationNotices on MessengerController {
         outbound: item.outbound,
         visible: MessengerController._isRenderableMessage(item),
       ),
+      group: group,
+      index: _hasImmutableHistory(chat)
+          ? _noticeTails[_directInboxOwner] ??= NotificationTailIndex()
+          : null,
     );
     if (selected != null) return selected;
     final ordered = _chatPreviews.ordered(chat);

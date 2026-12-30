@@ -18,8 +18,16 @@ export 'conversation_membership_plan.dart'
         GroupAccess,
         groupAccess;
 export 'conversation_read_through.dart' show ReadThrough;
+export 'conversation_read_queue.dart' show ReadRecipient, planReadQueue;
 export 'conversation_retry_plan.dart'
-    show TextRetry, DuplicateReceipt, planTextRetry, planDuplicateReceipt;
+    show
+        TextRetry,
+        DuplicateReceipt,
+        planTextRetry,
+        textRetryDue,
+        planDuplicateReceipt;
+export 'conversation_retry_index.dart'
+    show TextRetryIndex, indexTextRetries, TextRetryPass;
 export 'conversation_retry.dart'
     show
         RetryAction,

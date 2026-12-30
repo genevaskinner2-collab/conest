@@ -131,6 +131,7 @@ extension _ConversationMarkRead on MessengerController {
       readThroughAt,
       readThroughMessageId,
       displayed,
+      fromOwnDevice,
     );
     final mark = selection.mark;
     if (mark == null ||
@@ -168,6 +169,7 @@ extension _ConversationMarkRead on MessengerController {
     DateTime? readThroughAt,
     String? readThroughMessageId,
     ChatMessage? displayed,
+    bool fromOwnDevice,
   ) {
     final rows = conversation.messages;
     final group = conversation.kind == ConversationKind.group;
@@ -186,8 +188,30 @@ extension _ConversationMarkRead on MessengerController {
         row.outbound ||
         row.legacyTransferControl ||
         (displayed != null && !MessengerController._isRenderableMessage(row));
-    if (target >= 0 ||
-        (readThroughMessageId == null && readThroughAt == null)) {
+    final unrestricted = readThroughMessageId == null && readThroughAt == null;
+    final receipts =
+        !fromOwnDevice && conversation.kind != ConversationKind.lanLobby;
+    ReadSelection<ChatMessage> orderedPrefix(
+      List<ChatMessage> ordered,
+      int through,
+    ) => selectOrderedRead(
+      ordered,
+      length: through < 0 ? ordered.length : through + 1,
+      previous: conversation.lastReadAt?.microsecondsSinceEpoch,
+      now: now.microsecondsSinceEpoch,
+      throughAt: through < 0 ? readThroughAt?.microsecondsSinceEpoch : null,
+      unrestricted: unrestricted,
+      receipts: receipts,
+      facts: (row) => (
+        created: row.createdAt.microsecondsSinceEpoch,
+        arrival: unreadable(row) ? null : row.arrivedAt.microsecondsSinceEpoch,
+        sender: row.senderDeviceId,
+      ),
+    );
+    // Linked timestamp-only reads need a local maximum, independent of
+    // storage order. An unrestricted lobby read has no receipt recipients.
+    if (!receipts && target < 0) return orderedPrefix(rows, -1);
+    if (target >= 0 || unrestricted) {
       bool journal(ChatMessage item) =>
           group &&
           item.groupHistoryLamport != null &&
@@ -236,30 +260,7 @@ extension _ConversationMarkRead on MessengerController {
     if (displayed != null && through < 0) {
       return (mark: null, newest: <String, ChatMessage>{}, through: null);
     }
-    final readUpTo = through != -1
-        ? ordered.take(through + 1)
-        : readThroughAt != null
-        ? ordered.where((message) => !message.createdAt.isAfter(readThroughAt))
-        : ordered;
-    final currentReadAt = conversation.lastReadAt;
-    final newest = <String, ChatMessage>{};
-    ChatMessage? last;
-    var at = readThroughMessageId == null && readThroughAt == null ? now : null;
-    for (final message in readUpTo) {
-      if (unreadable(message) ||
-          (currentReadAt != null &&
-              !message.arrivedAt.isAfter(currentReadAt))) {
-        continue;
-      }
-      last = message;
-      newest[message.senderDeviceId] = message;
-      if (at == null || message.arrivedAt.isAfter(at)) at = message.arrivedAt;
-    }
-    if (at != null && at.isAfter(now)) at = now;
-    if (at != null && currentReadAt != null && !at.isAfter(currentReadAt)) {
-      at = null;
-    }
-    return (through: last, newest: newest, mark: at?.microsecondsSinceEpoch);
+    return orderedPrefix(ordered, through);
   }
 
   void _queueReadPrefix(
@@ -269,92 +270,113 @@ extension _ConversationMarkRead on MessengerController {
     DateTime now,
     bool Function() current,
   ) {
-    void queue({
-      required ContactRecord contact,
-      required String conversationId,
-      required String acknowledgedMessageId,
-    }) {
+    if (!current()) return;
+    final grouped = conversation.kind == ConversationKind.group;
+    final GroupRecord? group;
+    final ContactRecord? primary;
+    if (grouped) {
+      group = _groupById(conversation.id);
+      // A device showing this group through another device of the same
+      // account does not write to its members.
+      if (group == null || !group.hasActiveMember(identity!.deviceId)) return;
+      primary = null;
+    } else {
+      if (conversation.kind != ConversationKind.direct) return;
+      if (conversation.peerDeviceId != identity?.deviceId) {
+        _syncToOwnDevices({
+          'type': 'read',
+          'chat': conversation.peerDeviceId,
+          'at': readThrough.createdAt.toUtc().toIso8601String(),
+          // Clocks can differ. The message itself is what both hold.
+          'id': readThrough.id,
+        });
+      }
       if (!current()) return;
-      if (acknowledgedMessageId.isEmpty) {
-        return;
-      }
-      final me = _requireIdentity();
-      // A debug-only switch (Settings shows it only there): a vault that has
-      // it on must not go quiet on other builds.
-      if (me.suppressReadReceipts && kDebugMode) {
-        return;
-      }
-      readReceiptsSent++;
-      // Queued first, then sent off this path: the queue is saved with the
-      // caller's snapshot save, and the retry loop has whatever fails.
-      _enqueuePendingAckDelivery(
+      group = null;
+      primary = contactByDeviceId(conversation.peerDeviceId);
+      if (primary == null) return;
+    }
+    // A debug vault must not suppress peer receipts in release builds.
+    if (kDebugMode && _requireIdentity().suppressReadReceipts) return;
+    final source = _snapshot;
+    final recipients = <ReadRecipient>[];
+    for (final MapEntry(key: device, value: message)
+        in newestBySender.entries) {
+      final sender = group == null
+          ? contactByDeviceId(device)
+          : _groupMemberContact(group, device, lookup: contactByDeviceId);
+      recipients.add((
+        device: device,
+        message: message.id,
+        chat: message.conversationId,
+        known: sender != null && sender.deviceId == device,
+        primary: primary != null && device == primary.deviceId,
+        linked:
+            primary != null &&
+            sender?.accountAnchorDeviceId == primary.deviceId,
+      ));
+    }
+    final pending = source.pendingAckDeliveries;
+    final plan = planReadQueue(
+      recipients,
+      pending,
+      conversation: conversation.id,
+      group: grouped,
+      read: (entry) => entry.kind == PendingAckKind.read
+          ? (
+              device: entry.targetDeviceId,
+              message: entry.acknowledgedMessageId,
+              chat: entry.conversationId,
+            )
+          : null,
+    );
+    if (plan.append.isEmpty || !current() || !identical(source, _snapshot)) {
+      return;
+    }
+    final additions = [
+      for (final item in plan.append)
         PendingAckDelivery(
-          targetDeviceId: contact.deviceId,
-          acknowledgedMessageId: acknowledgedMessageId,
-          conversationId: conversationId,
+          targetDeviceId: recipients[item.slot].device,
+          acknowledgedMessageId: recipients[item.slot].message,
+          conversationId: item.sourceChat
+              ? recipients[item.slot].chat
+              : conversation.id,
           kind: PendingAckKind.read,
           lastAttemptedAt: now,
           attempts: 1,
         ),
-      );
-      _scheduleReceiptSend(contact.deviceId, conversationId);
-    }
-
-    if (conversation.kind == ConversationKind.group) {
-      final group = _groupById(conversation.id);
-      // A device that only shows the group (through another of this
-      // account's devices) does not write to its members itself.
-      if (group == null || !group.hasActiveMember(identity!.deviceId)) return;
-      for (final MapEntry(key: senderId, value: message)
-          in newestBySender.entries) {
-        final member = _groupMemberContact(group, senderId);
-        if (member == null) continue;
-        queue(
-          contact: member,
-          conversationId: conversation.id,
-          acknowledgedMessageId: message.id,
-        );
-      }
-      return;
-    }
-    if (conversation.kind != ConversationKind.direct) return;
-    // Saved messages are all this user's own: nothing to read.
-    if (conversation.peerDeviceId != identity?.deviceId) {
-      _syncToOwnDevices({
-        'type': 'read',
-        'chat': conversation.peerDeviceId,
-        'at': readThrough.createdAt.toUtc().toIso8601String(),
-        // Times differ between devices (each corrects clocks on its own):
-        // the message itself is what both hold.
-        'id': readThrough.id,
-      });
-    }
-    if (!current()) return;
-    final contact = _contactByDeviceId(conversation.peerDeviceId);
-    if (contact == null) {
-      return;
-    }
-    // Each of the contact's devices with messages just read gets a read
-    // receipt for its newest one.
-    for (final MapEntry(key: senderId, value: message)
-        in newestBySender.entries) {
-      if (senderId == contact.deviceId) continue;
-      final sender = _contactByDeviceId(senderId);
-      if (sender == null || sender.accountAnchorDeviceId != contact.deviceId) {
-        continue;
-      }
-      queue(
-        contact: sender,
-        conversationId: message.conversationId,
-        acknowledgedMessageId: message.id,
-      );
-    }
-    final fromMain = newestBySender[contact.deviceId];
-    if (fromMain == null) return;
-    queue(
-      contact: contact,
-      conversationId: conversation.id,
-      acknowledgedMessageId: fromMain.id,
+    ];
+    // Replace every exact duplicate in one pass. Older delivery and read
+    // obligations remain live until the corresponding receipt succeeds.
+    final kept = pending.length - plan.retire.length;
+    final queued = List<PendingAckDelivery>.filled(
+      kept + additions.length,
+      additions.first,
     );
+    if (plan.retire.isEmpty) {
+      queued.setRange(0, kept, pending);
+    } else {
+      var cursor = 0;
+      for (var i = 0; i < pending.length; i++) {
+        if (cursor < plan.retire.length && plan.retire[cursor] == i) {
+          _invalidateSyncEntry(pending[i]);
+          cursor++;
+        } else {
+          queued[i - cursor] = pending[i];
+        }
+      }
+    }
+    queued.setAll(kept, additions);
+    _snapshot = source.copyWith(pendingAckDeliveries: queued);
+    ActivityCounters.instance.noteRebuild('readReceiptBatch');
+    readReceiptsSent += additions.length;
+    // Publish before the first send can start. The dispatch worker
+    // rechecks the current identity, contact and membership at handoff.
+    for (final (i, entry) in additions.indexed) {
+      if (!current()) return;
+      _observeReceipt(entry, preexisting: plan.append[i].replacing);
+      if (!current()) return;
+      _scheduleReceiptSend(entry.targetDeviceId, entry.conversationId);
+    }
   }
 }

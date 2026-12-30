@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:io';
+
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
+import 'package:conest/src/telegram/telegram_retry_policy.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_td_engine.dart';
@@ -20,6 +23,7 @@ class _Engine extends FakeTdEngine {
     'retry_after': 0.0,
   };
   final retries = <Map<String, Object?>>[];
+  final fresh = <String, Object?>{};
   Completer<void>? paused;
   bool wrongResult = false;
   bool edited = false;
@@ -40,6 +44,7 @@ class _Engine extends FakeTdEngine {
             outgoing: true,
           ),
           'sending_state': flags,
+          ...fresh,
         };
       case 'resendMessages':
         retries.add(request);
@@ -67,6 +72,10 @@ void main() {
   bool current() => true;
   Future<bool> retry() => client.retryFailed(failed, stillCurrent: current);
   setUp(() async {
+    final mode =
+        Platform.environment['CONEST_TELEGRAM_RETRY_NATIVE'] ??
+        Platform.environment['CONEST_TELEGRAM_NATIVE'];
+    if (mode != null) expect(TelegramRetryPolicy.native, mode == '1');
     engine = _Engine()..failSends = true;
     client = TelegramClient(
       engine: engine,
@@ -107,6 +116,129 @@ void main() {
   test('M30 retry rejects mismatched replies and preserves draft', () async {
     engine.wrongResult = true;
     await expectLater(retry(), throwsStateError);
+    expect(client.draftOf(2), same(saved));
+  });
+
+  for (final (label, override) in [
+    (
+      'foreign reply',
+      {
+        'reply_to': {
+          '@type': 'messageReplyToMessage',
+          'chat_id': 3,
+          'message_id': 17,
+        },
+      },
+    ),
+    (
+      'aliased sender',
+      {
+        'sender_id': {'@type': 'messageSenderUser', 'user_id': '0x1'},
+      },
+    ),
+    (
+      'changed sender type',
+      {
+        'sender_id': {'@type': 'messageSenderChat', 'chat_id': 1},
+      },
+    ),
+    ('new expiration', {'self_destruct_in': 2.0}),
+    ('protected copy', {'can_be_saved': false}),
+    ('malformed scheduling state', {'scheduling_state': false}),
+  ]) {
+    test('M30 retry does not resubmit after detecting $label', () async {
+      engine.fresh.addAll(override);
+      expect(await retry(), isFalse);
+      expect(engine.retries, isEmpty);
+      expect(client.draftOf(2), same(saved));
+    });
+  }
+
+  Map<String, dynamic> document({
+    String name = 'notes.pdf',
+    int size = 100,
+    bool spoiler = false,
+    int downloaded = 0,
+  }) => {
+    '@type': 'messageDocument',
+    'has_spoiler': spoiler,
+    'caption': {'@type': 'formattedText', 'text': 'My draft'},
+    'document': {
+      'file_name': name,
+      'document': {
+        'id': 99,
+        'size': size,
+        'local': {'downloaded_size': downloaded},
+      },
+    },
+  };
+
+  Future<TgMessage> failedDocument() async {
+    engine.emit({
+      '@type': 'updateNewMessage',
+      'message': {
+        ...FakeTdEngine.message(
+          id: 42,
+          chatId: 2,
+          sender: 1,
+          outgoing: true,
+          content: document(),
+        ),
+        'sending_state': engine.flags,
+      },
+    });
+    await Future<void>.delayed(Duration.zero);
+    final row = client.visibleMessage(2, 42)!;
+    expect(row.sendState, TgSendState.failed);
+    expect(row.content.file!.name, 'notes.pdf');
+    return row;
+  }
+
+  for (final (label, replacement) in [
+    ('renamed document', document(name: 'other.pdf')),
+    ('resized document', document(size: 101)),
+    ('hidden document', document(spoiler: true)),
+  ]) {
+    test('M30 retry does not resubmit a $label', () async {
+      final row = await failedDocument();
+      engine.fresh['content'] = replacement;
+      expect(await client.retryFailed(row, stillCurrent: current), isFalse);
+      expect(engine.retries, isEmpty);
+      expect(client.draftOf(2), same(saved));
+    });
+  }
+
+  test('M30 retry accepts ordinary progress on the same document', () async {
+    final row = await failedDocument();
+    engine.fresh['content'] = document(downloaded: 50);
+    expect(await client.retryFailed(row, stillCurrent: current), isTrue);
+    expect(engine.retries.single['message_ids'], [42]);
+    expect(client.draftOf(2), same(saved));
+  });
+
+  test('M30 retry preserves a confirmed chat sender and local reply', () async {
+    final outgoing = {
+      ...FakeTdEngine.message(
+        id: 45,
+        chatId: 2,
+        text: 'My draft',
+        outgoing: true,
+        replyTo: {
+          '@type': 'messageReplyToMessage',
+          'chat_id': 2,
+          'message_id': 7,
+        },
+      ),
+      'sending_state': engine.flags,
+      'sender_id': {'@type': 'messageSenderChat', 'chat_id': -12},
+    };
+    engine.emit({'@type': 'updateNewMessage', 'message': outgoing});
+    await Future<void>.delayed(Duration.zero);
+    final row = client.visibleMessage(2, 45)!;
+    expect(row.copyWith().senderIsChat, isTrue);
+    engine.fresh.addAll(outgoing);
+    expect(await client.retryFailed(row, stillCurrent: current), isTrue);
+    expect(engine.retries.single['message_ids'], [45]);
     expect(client.draftOf(2), same(saved));
   });
   test(

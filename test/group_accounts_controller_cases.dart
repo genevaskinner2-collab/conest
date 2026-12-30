@@ -25,6 +25,28 @@ class _HeldDeputyVault extends _MemoryVaultStore {
   }
 }
 
+enum _LeaveWindow { commit, fail, crash, replay, reload }
+
+class _HeldMemberLeaveVault extends _MemoryVaultStore {
+  String? watch;
+  final started = Completer<void>();
+  final release = Completer<void>();
+  bool refuse = false;
+
+  @override
+  Future<void> save(VaultSnapshot snapshot) async {
+    if (!started.isCompleted &&
+        snapshot.pendingGroupMembershipDeliveries.any(
+          (row) => row.groupId == watch && row.reason == 'member_left',
+        )) {
+      started.complete();
+      await release.future;
+      if (refuse) throw const FileSystemException('Queue write interrupted');
+    }
+    await super.save(snapshot);
+  }
+}
+
 /// Groups by account (M29) inside the controller.
 void _groupAccountsControllerTests() {
   group('groups by account', () {
@@ -1781,6 +1803,567 @@ void _groupAccountsControllerTests() {
         );
         expect(of(t.bob).membershipVersion, base + 2);
         expect(of(t.bob).hasActiveMember(carolId), isFalse);
+      },
+    );
+
+    Future<void> checkLeaveQueue(_LeaveWindow window) async {
+      final crash =
+          window == _LeaveWindow.crash || window == _LeaveWindow.replay;
+      final refuse = window == _LeaveWindow.fail || crash;
+      final vault = _HeldMemberLeaveVault()..refuse = refuse;
+      final t = await joinedPhone(ownerWrites: false, aliceVault: vault);
+      final id = t.groupId;
+      final owner = t.alice.identity!.deviceId;
+      final member = t.carol.identity!.deviceId;
+      final handoff = Completer<RelayEnvelope>();
+      final network = Completer<void>();
+      RelayEnvelope? leave;
+      bool capture(RelayEnvelope envelope) {
+        if (envelope.kind != 'group_leave' ||
+            envelope.conversationId != id ||
+            envelope.recipientDeviceId != owner) {
+          return false;
+        }
+        leave ??= envelope;
+        return true;
+      }
+
+      Future<void>? hold(RelayEnvelope envelope) {
+        if (envelope.kind != 'group_membership' ||
+            envelope.conversationId != id ||
+            envelope.senderDeviceId != owner ||
+            !vault.started.isCompleted) {
+          return null;
+        }
+        if (!handoff.isCompleted) handoff.complete(envelope);
+        return network.future;
+      }
+
+      t.network.holdEnvelope = (envelope) async {
+        if (capture(envelope)) return true;
+        final sending = hold(envelope);
+        if (sending == null) return false;
+        await sending;
+        return true;
+      };
+      t.relay.shouldFailStore = (_, _, _, _, envelope) => capture(envelope);
+      t.relay.storeGateFor = hold;
+      try {
+        await t.carol.leaveGroup(id);
+        expect(leave, isNotNull);
+        await t.alice.flushPendingChanges();
+        final before = vault._snapshot.groups.single;
+        expect(before.hasActiveMember(member), isTrue);
+        vault.watch = id;
+        var consumed = false;
+        final receiving = t.alice
+            .processEnvelopesForTesting(
+              [leave!],
+              route: MessageRoute.conestRelay,
+              settleReceipts: false,
+              failOnProcessingError: true,
+            )
+            .whenComplete(() => consumed = true);
+        const wait = Duration(seconds: 8);
+        await vault.started.future.timeout(wait);
+        await Future<void>.delayed(Duration.zero);
+        expect(consumed, isFalse);
+        expect(
+          vault._snapshot.seenEnvelopeIds,
+          isNot(contains(leave!.messageId)),
+        );
+        expect(handoff.isCompleted, isFalse);
+        // A crash before this write must leave either the entire prior
+        // projection or the new roster and its tickets together.
+        expect(vault._snapshot.groups.single.hasActiveMember(member), isTrue);
+        late VaultSnapshot saved;
+        if (window == _LeaveWindow.reload) {
+          final retired = expectLater(receiving, throwsStateError);
+          final reload = t.alice.initialize(requireUnlock: true);
+          await Future<void>.delayed(Duration.zero);
+          vault.release.complete();
+          await Future.wait([retired, reload]).timeout(wait);
+          expect(handoff.isCompleted, isFalse);
+          expect(
+            vault._snapshot.seenEnvelopeIds,
+            isNot(contains(leave!.messageId)),
+          );
+          return;
+        }
+        if (refuse) {
+          final failed = expectLater(receiving, throwsStateError);
+          vault.release.complete();
+          await failed.timeout(wait);
+          expect(handoff.isCompleted, isFalse);
+          expect(
+            vault._snapshot.seenEnvelopeIds,
+            isNot(contains(leave!.messageId)),
+          );
+          if (crash) {
+            // Only the signed journal survived. Recover the exact next
+            // removal whether the writer or a replay arrives first.
+            await t.alice.initialize(requireUnlock: true);
+            if (window == _LeaveWindow.crash) {
+              await t.alice.runOwnerWriterForTesting(id);
+              expect(
+                vault._snapshot.groups.single.hasActiveMember(member),
+                isFalse,
+              );
+            }
+            await t.alice.processEnvelopesForTesting(
+              [leave!],
+              route: MessageRoute.conestRelay,
+              settleReceipts: false,
+              failOnProcessingError: true,
+            );
+            saved = vault._snapshot;
+            network.complete();
+          } else {
+            // A later vault flush retries the exact reservation. The
+            // membership update must remain available after reopening.
+            await t.alice.flushPendingChanges();
+            saved = vault._snapshot;
+            network.complete();
+            await t.alice.initialize(requireUnlock: true);
+            await t.alice.retryUnacknowledgedMessagesNow();
+          }
+        } else {
+          vault.release.complete();
+          expect(await receiving.timeout(wait), 1);
+          saved = vault._snapshot;
+        }
+        expect(saved.groups.single.hasActiveMember(member), isFalse);
+        final signed = (await t.alice.currentSignedGroupForTesting(id))!;
+        expect(signed.hasActiveMember(member), isFalse);
+        expect(signed.membershipVersion, before.membershipVersion + 1);
+        final delivery = saved.pendingGroupMembershipDeliveries.singleWhere(
+          (row) => row.groupId == id && row.targetDeviceId == member,
+        );
+        expect(delivery.signedMembershipId, isNotEmpty);
+        expect(delivery.reason, crash ? 'devices' : 'member_left');
+        expect(delivery.membershipVersion, signed.membershipVersion);
+        final delivered = await handoff.future.timeout(wait);
+        expect(
+          saved.pendingGroupMembershipDeliveries.any(
+            (row) =>
+                row.groupId == id &&
+                row.reason == delivery.reason &&
+                row.membershipVersion == signed.membershipVersion &&
+                row.targetDeviceId == delivered.recipientDeviceId,
+          ),
+          isTrue,
+        );
+      } finally {
+        if (!vault.release.isCompleted) vault.release.complete();
+        if (!network.isCompleted) network.complete();
+      }
+    }
+
+    test(
+      'M29 an inbound leave waits for the signed update queue but not the network',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () => checkLeaveQueue(_LeaveWindow.commit),
+    );
+    test(
+      'M29 an inbound leave remains retryable after a failed queue write',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () => checkLeaveQueue(_LeaveWindow.fail),
+    );
+    test(
+      'M29 an inbound leave survives a crash between journal and vault writes',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () => checkLeaveQueue(_LeaveWindow.crash),
+    );
+    test(
+      'M29 an inbound leave can replay before the recovered owner writer',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () => checkLeaveQueue(_LeaveWindow.replay),
+    );
+    test(
+      'M29 an inbound leave cannot finish in another vault session',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () => checkLeaveQueue(_LeaveWindow.reload),
+    );
+
+    test(
+      'M29 a restored owner never sends a later roster to a former member',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final vault = _MemoryVaultStore();
+        final t = await joinedPhone(ownerWrites: false, aliceVault: vault);
+        final id = t.groupId;
+        final owner = t.alice;
+        final former = t.carol.identity!.deviceId;
+        await owner.flushPendingChanges();
+        final previous = vault._snapshot;
+        await owner.recordDepartureForTesting(id, former, () async {});
+        await owner.setGroupMemberRole(
+          groupId: id,
+          memberDeviceId: t.bob.identity!.deviceId,
+          role: GroupMemberRole.moderator,
+        );
+        final latest = (await owner.currentSignedGroupForTesting(id))!;
+        expect(
+          latest.membershipVersion,
+          previous.groups.single.membershipVersion + 2,
+        );
+        expect(latest.hasActiveMember(former), isFalse);
+        await owner.flushPendingChanges();
+        // Restore an earlier vault next to the retained signed journal.
+        // Only the immediate removal proof could be shared with Carol.
+        await vault.save(previous);
+        await owner.initialize(requireUnlock: true);
+        expect(owner.groups.single.hasActiveMember(former), isTrue);
+        await owner.runOwnerWriterForTesting(id);
+        expect(owner.groups.single.membershipVersion, latest.membershipVersion);
+        expect(owner.groups.single.hasActiveMember(former), isFalse);
+        expect(
+          vault._snapshot.pendingGroupMembershipDeliveries.where(
+            (row) =>
+                row.groupId == id &&
+                row.targetDeviceId == former &&
+                row.membershipVersion == latest.membershipVersion,
+          ),
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'M29 group history cannot target a refreshed contact with new keys',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final vault = _MemoryVaultStore();
+        final t = await joinedPhone(ownerWrites: false, aliceVault: vault);
+        final owner = t.alice;
+        final id = t.groupId;
+        final member = t.carol.identity!.deviceId;
+        await owner.flushPendingChanges();
+        final prior = vault._snapshot;
+        await vault.save(
+          prior.copyWith(
+            contacts: [
+              for (final held in prior.contacts)
+                if (held.deviceId == member)
+                  held.copyWith(
+                    publicKeyBase64: t.bob.identity!.publicKeyBase64,
+                  )
+                else
+                  held,
+            ],
+          ),
+        );
+        await owner.initialize(requireUnlock: true);
+        final attempted = Completer<void>();
+        bool capture(RelayEnvelope envelope) {
+          if (envelope.kind != 'group_history' ||
+              envelope.conversationId != id ||
+              envelope.recipientDeviceId != member) {
+            return false;
+          }
+          if (!attempted.isCompleted) attempted.complete();
+          return true;
+        }
+
+        t.network.holdEnvelope = (envelope) async => capture(envelope);
+        t.relay.shouldFailStore = (_, _, _, _, envelope) => capture(envelope);
+        final pull = owner.synchronizeGroupHistory(
+          groupId: id,
+          peerDeviceId: member,
+          passOn: false,
+        );
+        final blocked = pull.then(
+          (_) => false,
+          onError: (Object error) => error is StateError,
+        );
+        expect(
+          await Future.any([blocked, attempted.future.then((_) => false)]),
+          isTrue,
+          reason: 'History requests must stop before any encrypted handoff.',
+        );
+        expect(attempted.isCompleted, isFalse);
+        t.network.holdEnvelope = null;
+        t.relay.shouldFailStore = null;
+        await owner.flushPendingChanges();
+        await vault.save(vault._snapshot.copyWith(contacts: prior.contacts));
+        await owner.initialize(requireUnlock: true);
+        await owner.synchronizeGroupHistory(
+          groupId: id,
+          peerDeviceId: member,
+          passOn: false,
+        );
+      },
+    );
+
+    test(
+      'M29 an unrelated role change preserves the admitted contact keys',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final vault = _MemoryVaultStore();
+        final t = await joinedPhone(ownerWrites: false, aliceVault: vault);
+        final owner = t.alice;
+        final id = t.groupId;
+        final member = t.carol.identity!.deviceId;
+        final other = t.bob.identity!;
+        await owner.flushPendingChanges();
+        final prior = vault._snapshot;
+        final pinned = prior.groups.single.memberProfileFor(member)!;
+        await vault.save(
+          prior.copyWith(
+            contacts: [
+              for (final held in prior.contacts)
+                if (held.deviceId == member)
+                  held.copyWith(publicKeyBase64: other.publicKeyBase64)
+                else
+                  held,
+            ],
+          ),
+        );
+        await owner.initialize(requireUnlock: true);
+        await owner.setGroupMemberRole(
+          groupId: id,
+          memberDeviceId: other.deviceId,
+          role: GroupMemberRole.moderator,
+        );
+        final head = (await owner.currentSignedGroupForTesting(id))!;
+        expect(head.moderatorDeviceIds, contains(other.deviceId));
+        expect(
+          head.memberProfileFor(member)?.publicKeyBase64,
+          pinned.publicKeyBase64,
+        );
+        expect(
+          owner.groups.single.memberProfileFor(member)?.publicKeyBase64,
+          pinned.publicKeyBase64,
+        );
+        await owner.flushPendingChanges();
+        final pending = vault._snapshot.pendingGroupMembershipDeliveries
+            .singleWhere(
+              (row) => row.groupId == id && row.targetDeviceId == member,
+            );
+        expect(pending.membershipVersion, head.membershipVersion);
+        expect(pending.attempts, 0);
+      },
+    );
+
+    test(
+      'M29 active group text waits for the admitted recipient keys',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final vault = _MemoryVaultStore();
+        final t = await joinedPhone(ownerWrites: false, aliceVault: vault);
+        final owner = t.alice;
+        final id = t.groupId;
+        final member = t.carol.identity!.deviceId;
+        final replacement = t.bob.identity!;
+        await owner.flushPendingChanges();
+        final original = vault._snapshot.contacts.singleWhere(
+          (peer) => peer.deviceId == member,
+        );
+        Future<void> reload(ContactRecord contact) async {
+          await owner.flushPendingChanges();
+          await vault.save(
+            vault._snapshot.copyWith(
+              contacts: [
+                for (final held in vault._snapshot.contacts)
+                  held.deviceId == member ? contact : held,
+              ],
+            ),
+          );
+          await owner.initialize(requireUnlock: true);
+        }
+
+        final attempts = <String>[];
+        bool capture(RelayEnvelope envelope) {
+          if (envelope.kind != 'group_message' ||
+              envelope.conversationId != id ||
+              envelope.recipientDeviceId != member) {
+            return false;
+          }
+          attempts.add(envelope.messageId);
+          return true;
+        }
+
+        t.network.holdEnvelope = (envelope) async => capture(envelope);
+        t.relay.shouldFailStore = (_, _, _, _, envelope) => capture(envelope);
+        await reload(
+          original.copyWith(publicKeyBase64: replacement.publicKeyBase64),
+        );
+        const body = 'membership stays with the admitted device';
+        await owner.sendGroupMessage(groupId: id, body: body);
+        await owner.retryUnacknowledgedMessagesNow();
+        final row = owner
+            .messagesForGroup(id)
+            .singleWhere((m) => m.body == body);
+        expect(row.groupHistoryEventId, isNotNull);
+        expect(row.recipientStates[member]?.awaitsRecipientAck, isTrue);
+        expect(attempts, isEmpty);
+        await reload(
+          original.copyWith(
+            signingPublicKeyBase64: replacement.signingPublicKeyBase64,
+          ),
+        );
+        await owner.retryUnacknowledgedMessagesNow();
+        expect(attempts, isEmpty);
+        expect(original.irohEndpointId, isNotEmpty);
+        expect(replacement.irohEndpointId, isNotEmpty);
+        await reload(
+          original.copyWith(irohEndpointId: replacement.irohEndpointId),
+        );
+        await owner.retryUnacknowledgedMessagesNow();
+        expect(attempts, isEmpty);
+        await reload(original);
+        await owner.retryUnacknowledgedMessagesNow();
+        expect(attempts, contains(row.id));
+      },
+    );
+
+    test(
+      'M29 removal uses the admitted keys even after a contact refresh',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final vault = _MemoryVaultStore();
+        final t = await joinedPhone(ownerWrites: false, aliceVault: vault);
+        final owner = t.alice;
+        final id = t.groupId;
+        final former = t.carol.identity!.deviceId;
+        final replacement = t.bob.identity!;
+        await owner.flushPendingChanges();
+        final previous = vault._snapshot;
+        final original = previous.contacts.singleWhere(
+          (c) => c.deviceId == former,
+        );
+        final changed = original.copyWith(
+          publicKeyBase64: replacement.publicKeyBase64,
+        );
+        await vault.save(
+          previous.copyWith(
+            contacts: [
+              for (final held in previous.contacts)
+                held.deviceId == former ? changed : held,
+            ],
+          ),
+        );
+        await owner.initialize(requireUnlock: true);
+        final sent = <RelayEnvelope>[];
+        bool capture(RelayEnvelope envelope) {
+          if (envelope.kind != 'group_membership' ||
+              envelope.conversationId != id ||
+              envelope.recipientDeviceId != former) {
+            return false;
+          }
+          sent.add(envelope);
+          return true;
+        }
+
+        t.network.holdEnvelope = (envelope) async => capture(envelope);
+        t.relay.shouldFailStore = (_, _, _, _, envelope) => capture(envelope);
+        await owner.removeGroupMember(groupId: id, memberDeviceId: former);
+        await owner.retryUnacknowledgedMessagesNow();
+        expect(owner.groups.single.hasActiveMember(former), isFalse);
+        expect(sent, isEmpty);
+        final removed = vault._snapshot;
+        final head = (await owner.currentSignedGroupForTesting(id))!;
+        expect(
+          head.memberProfileFor(former)?.publicKeyBase64,
+          original.publicKeyBase64,
+        );
+        await vault.save(
+          removed.copyWith(
+            contacts: [
+              for (final held in removed.contacts)
+                held.deviceId == former ? original : held,
+            ],
+          ),
+        );
+        await owner.initialize(requireUnlock: true);
+        await owner.retryUnacknowledgedMessagesNow();
+        expect(sent, isNotEmpty);
+      },
+    );
+
+    test(
+      'M29 former member retries require the original signed recipient',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final vault = _MemoryVaultStore();
+        final t = await joinedPhone(ownerWrites: false, aliceVault: vault);
+        final owner = t.alice;
+        final id = t.groupId;
+        final former = t.carol.identity!.deviceId;
+        final replacement = t.bob.identity!;
+        final sent = <RelayEnvelope>[];
+        bool capture(RelayEnvelope envelope) {
+          if (envelope.kind != 'group_membership' ||
+              envelope.conversationId != id ||
+              envelope.recipientDeviceId != former) {
+            return false;
+          }
+          sent.add(envelope);
+          return true;
+        }
+
+        t.network.holdEnvelope = (envelope) async => capture(envelope);
+        t.relay.shouldFailStore = (_, _, _, _, envelope) => capture(envelope);
+        await owner.recordDepartureForTesting(id, former, () async {});
+        await _waitForIroh(() => sent.isNotEmpty);
+        await owner.flushPendingChanges();
+        final removed = vault._snapshot;
+        final contact = removed.contacts.singleWhere(
+          (c) => c.deviceId == former,
+        );
+        final ticket = removed.pendingGroupMembershipDeliveries.singleWhere(
+          (row) => row.targetDeviceId == former && row.groupId == id,
+        );
+        expect(ticket.signedMembershipId, isNotEmpty);
+        await owner.setGroupMemberRole(
+          groupId: id,
+          memberDeviceId: replacement.deviceId,
+          role: GroupMemberRole.moderator,
+        );
+        await owner.flushPendingChanges();
+        final latest = vault._snapshot;
+        expect(
+          latest.groups.single.membershipVersion,
+          ticket.membershipVersion + 1,
+        );
+        Future<void> retry(ContactRecord current) async {
+          sent.clear();
+          await vault.save(
+            latest.copyWith(
+              contacts: [
+                for (final held in latest.contacts)
+                  held.deviceId == former ? current : held,
+              ],
+            ),
+          );
+          await owner.initialize(requireUnlock: true);
+          await owner.retryUnacknowledgedMessagesNow();
+        }
+
+        for (final changed in [
+          contact.copyWith(publicKeyBase64: replacement.publicKeyBase64),
+          contact.copyWith(
+            signingPublicKeyBase64: replacement.signingPublicKeyBase64,
+          ),
+        ]) {
+          await retry(changed);
+          expect(sent, isEmpty);
+          final held = vault._snapshot.pendingGroupMembershipDeliveries
+              .singleWhere(
+                (row) => row.groupId == id && row.targetDeviceId == former,
+              );
+          expect(held.signedMembershipId, ticket.signedMembershipId);
+          expect(held.attempts, ticket.attempts);
+        }
+        await retry(contact.copyWith(alias: 'Carol at home'));
+        expect(sent, isNotEmpty);
+        final delivery = vault._snapshot.pendingGroupMembershipDeliveries
+            .singleWhere(
+              (row) => row.groupId == id && row.targetDeviceId == former,
+            );
+        expect(delivery.signedMembershipId, ticket.signedMembershipId);
+        expect(delivery.membershipVersion, ticket.membershipVersion);
+        expect(delivery.attempts, ticket.attempts + 1);
       },
     );
 

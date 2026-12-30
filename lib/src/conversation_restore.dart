@@ -4,6 +4,11 @@ part of 'messenger_controller.dart';
 // their file subset without walking every message or losing duplicate IDs.
 final _startupAttachmentRows = Expando<List<ChatMessage>>();
 
+final class _ImportedChatHistory extends _OwnedChatHistory {
+  _ImportedChatHistory(this.batch) : super(batch.rows);
+  final HistoryImport<ChatMessage> batch;
+}
+
 extension _ConversationRestore on MessengerController {
   void _restoreConversationRows() {
     final owner = appModeOwner;
@@ -22,64 +27,32 @@ extension _ConversationRestore on MessengerController {
       final mark = read != null && read.isAfter(now)
           ? adjustReadClock(ReadClock.restoreMark, read, now)
           : null;
-      List<ChatMessage>? files;
-      List<ChatMessage>? corrected;
-      List<(int, LegacyTransfer)>? controls;
+      List<int>? files;
+      List<int>? positions;
+      Map<int, LegacyTransfer>? controls;
       for (var i = 0; i < rows.length; i++) {
         final row = rows[i];
-        if (row.attachment != null) (files ??= []).add(row);
-        if (row.legacyTransferControl) {
-          (corrected ??= List<ChatMessage>.of(rows))[i] = row.copyWith(
-            legacyTransferControl: false,
-          );
-        }
-        if (row.outbound) continue;
-        if (row.arrivedAt.isAfter(now)) {
-          final arrival = adjustReadClock(
-            ReadClock.restoreArrival,
-            read,
-            row.arrivedAt,
-            edge: now,
-          );
-          if (arrival != null) {
-            (corrected ??= List<ChatMessage>.of(rows))[i] = row.copyWith(
-              receivedAt: arrival,
-              legacyTransferControl: false,
-            );
-          }
-        }
-        if (row.receivedAt == null && row.id.startsWith('ap')) {
-          final control = legacyControl(row.id, row.body);
-          if (control != null) (controls ??= []).add((i, control));
-        }
-      }
-      if (controls != null && files != null) {
-        final attachments = <String, ChatMessage?>{};
-        for (final message in files) {
-          final id = message.attachment!.id;
-          attachments[id] = attachments.containsKey(id) ? null : message;
-        }
-        for (final (i, control) in controls) {
-          final file = attachments[control.attachment];
-          if (file == null ||
-              !_legacyTransferRow(chat, rows[i], file, control)) {
-            continue;
-          }
-          // The old vault has no authenticated kind field. Leave the
-          // complete original row in place, including its legacy clock.
-          (corrected ??= List<ChatMessage>.of(rows))[i] = rows[i].copyWith(
-            legacyTransferControl: true,
-          );
+        if (row.attachment != null) (files ??= []).add(i);
+        final control =
+            !row.outbound && row.receivedAt == null && row.id.startsWith('ap')
+            ? legacyControl(row.id, row.body)
+            : null;
+        if (control != null) (controls ??= {})[i] = control;
+        if (control != null ||
+            row.legacyTransferControl ||
+            (!row.outbound && row.arrivedAt.isAfter(now))) {
+          (positions ??= []).add(i);
         }
       }
       final immutable = _hasImmutableHistory(chat);
-      final updated = corrected == null
+      final updated = positions == null
           ? null
-          : immutable
-          ? _OwnedChatHistory(corrected)
-          : corrected;
+          : _repairHistory(chat, positions, controls, files, now, immutable);
       if (immutable) {
-        _startupAttachmentRows[updated ?? rows] = files ?? const [];
+        final current = updated ?? rows;
+        _startupAttachmentRows[current] = files == null
+            ? const []
+            : [for (final i in files) current[i]];
       }
       if (mark == null && updated == null) continue;
       conversations ??= List<ConversationRecord>.of(original);
@@ -92,68 +65,128 @@ extension _ConversationRestore on MessengerController {
     }
   }
 
-  bool _legacyTransferRow(
+  List<ChatMessage>? _repairHistory(
     ConversationRecord chat,
-    ChatMessage row,
-    ChatMessage file,
-    LegacyTransfer control,
+    List<int> positions,
+    Map<int, LegacyTransfer>? controls,
+    List<int>? files,
+    DateTime now,
+    bool immutable,
   ) {
+    final rows = chat.messages;
     final me = identity;
-    final peer = _indexedContactByDeviceId(chat.peerDeviceId);
-    if (me == null || peer == null) return false;
-    final attachment = file.attachment!;
+    final peer = controls == null || files == null || me == null
+        ? null
+        : _indexedContactByDeviceId(chat.peerDeviceId);
+    final direct =
+        peer != null &&
+        chat.kind == ConversationKind.direct &&
+        chat.id == _crypto.conversationIdFor(peer.deviceId);
     bool fromPeer(ChatMessage message) =>
-        message.senderDeviceId == peer.deviceId &&
-        message.recipientDeviceId == me.deviceId;
-    final fileMatches = file.outbound
-        ? file.senderDeviceId == me.deviceId &&
-              file.recipientDeviceId == peer.deviceId
-        : fromPeer(file);
-    return suppressLegacyControl(
-      control,
-      direct:
-          chat.kind == ConversationKind.direct &&
-          chat.id == row.conversationId &&
-          chat.id == _crypto.conversationIdFor(peer.deviceId),
-      paired: peer.canSendOutbound && peer.replacedByDeviceId == null,
-      own:
-          peer.ownDevice ||
-          peer.isHiddenDevice ||
-          peer.accountId == me.accountId ||
-          peer.deviceId == me.deviceId,
-      incoming:
-          !row.outbound &&
-          fromPeer(row) &&
-          row.state == DeliveryState.delivered,
-      seen:
-          _seenEnvelopeIdSet.contains(row.id) &&
-          !_snapshot.seenMessageDigests.containsKey(row.id),
-      plain:
-          !row.untrusted &&
-          !row.deleted &&
-          row.receivedAt == null &&
-          row.editedAt == null &&
-          row.attachment == null &&
-          row.groupFile == null &&
-          row.albumId == null &&
-          row.linkPreview == null &&
-          row.poll == null &&
-          row.pollVote == null &&
-          row.reactions.isEmpty &&
-          row.routeTrace.isEmpty &&
-          row.route == null &&
-          row.replyToMessageId == null &&
-          row.replySnippet == null &&
-          row.senderDisplayName == null,
-      legacyFile:
-          fileMatches &&
-          !file.deleted &&
-          file.conversationId == chat.id &&
-          attachment.protocolVersion == 1 &&
-          attachment.id == control.attachment,
-      sendingFile: file.outbound,
-      blocks: attachment.chunkHashes.length,
+        message.senderDeviceId == peer?.deviceId &&
+        message.recipientDeviceId == me?.deviceId;
+    List<ChatMessage>? corrected;
+    restoreConversationRows<ChatMessage>(
+      rows,
+      positions,
+      controls: peer == null ? null : controls,
+      files: files,
+      read: chat.lastReadAt,
+      now: now,
+      metadata: (row) => (
+        arrival: row.arrivedAt,
+        outbound: row.outbound,
+        legacy: row.legacyTransferControl,
+      ),
+      fileId: (file) => file.attachment!.id,
+      transfer: (file) {
+        final attachment = file.attachment!;
+        final matches = file.outbound
+            ? file.senderDeviceId == me?.deviceId &&
+                  file.recipientDeviceId == peer?.deviceId
+            : fromPeer(file);
+        return (
+          legacy:
+              matches &&
+              !file.deleted &&
+              file.conversationId == chat.id &&
+              attachment.protocolVersion == 1,
+          sending: file.outbound,
+          blocks: attachment.chunkHashes.length,
+        );
+      },
+      proof: (row) => (
+        direct: direct && chat.id == row.conversationId,
+        paired:
+            peer != null &&
+            peer.canSendOutbound &&
+            peer.replacedByDeviceId == null,
+        own:
+            peer == null ||
+            peer.ownDevice ||
+            peer.isHiddenDevice ||
+            peer.accountId == me?.accountId ||
+            peer.deviceId == me?.deviceId,
+        incoming:
+            !row.outbound &&
+            fromPeer(row) &&
+            row.state == DeliveryState.delivered,
+        seen:
+            _seenEnvelopeIdSet.contains(row.id) &&
+            !_snapshot.seenMessageDigests.containsKey(row.id),
+        plain:
+            !row.untrusted &&
+            !row.deleted &&
+            row.receivedAt == null &&
+            row.editedAt == null &&
+            row.attachment == null &&
+            row.groupFile == null &&
+            row.albumId == null &&
+            row.linkPreview == null &&
+            row.poll == null &&
+            row.pollVote == null &&
+            row.reactions.isEmpty &&
+            row.routeTrace.isEmpty &&
+            row.route == null &&
+            row.replyToMessageId == null &&
+            row.replySnippet == null &&
+            row.senderDisplayName == null,
+      ),
+      change: (index, arrival, hidden) {
+        // This is a local display bit. A historical control retains the
+        // original row's payload and legacy clock, even after rollback.
+        (corrected ??= List<ChatMessage>.of(rows))[index] = rows[index]
+            .copyWith(receivedAt: arrival, legacyTransferControl: hidden);
+      },
     );
+    final next = corrected;
+    return next != null && immutable ? _OwnedChatHistory(next) : next;
+  }
+
+  /// Called only after checking every incoming ID against the held history
+  /// and rejecting duplicates within the page.
+  _OwnedChatHistory _appendImportedRows(
+    ConversationRecord? previous,
+    List<ChatMessage> held,
+    List<ChatMessage> imported,
+  ) {
+    final immutable =
+        previous != null &&
+        identical(previous.messages, held) &&
+        _hasImmutableHistory(previous);
+    final batch = HistoryImport<ChatMessage>(
+      held is _OwnedChatHistory ? held._rows : held,
+      imported,
+      owner: _directInboxOwner,
+      immutable: immutable,
+      previous: held is _ImportedChatHistory ? held.batch : null,
+    );
+    final next = _ImportedChatHistory(batch);
+    if (immutable) {
+      _historyIds.appended(held, next, count: imported.length);
+      _deliveryCounts.appendedBatch(held, next, imported);
+    }
+    return next;
   }
 
   /// Imported history starts read, but cannot move the watermark past
@@ -175,31 +208,25 @@ extension _ConversationRestore on MessengerController {
     );
     if (index < 0) return;
     final conversation = original[index];
-    var newest = imported.first.arrivedAt;
-    for (final row in imported) {
-      if (row.arrivedAt.isAfter(newest)) newest = row.arrivedAt;
-    }
-    final read = conversation.lastReadAt;
-    if (read != null && !read.isBefore(newest)) return;
-    final ids = {for (final row in imported) row.id};
-    DateTime? firstUnread;
-    for (final row in conversation.messages) {
-      if (row.outbound ||
-          row.arrivedAt.isAfter(newest) ||
-          (firstUnread != null && !row.arrivedAt.isBefore(firstUnread)) ||
-          ids.contains(row.id) ||
-          !_isUnreadMessageInConversation(conversation, row)) {
-        continue;
-      }
-      firstUnread = row.arrivedAt;
-    }
-    final mark = adjustReadClock(
-      ReadClock.importHistory,
-      read,
-      newest,
-      edge: firstUnread,
+    final rows = conversation.messages;
+    final owner = _directInboxOwner;
+    final mark = HistoryImport.mark<ChatMessage>(
+      rows is _OwnedChatHistory ? rows._rows : rows,
+      imported,
+      appended: rows is _ImportedChatHistory ? rows.batch : null,
+      owner: owner,
+      read: conversation.lastReadAt,
+      arrival: (row) => row.arrivedAt,
+      id: (row) => row.id,
+      outbound: (row) => row.outbound,
+      visible: MessengerController._isRenderableMessage,
     );
-    if (mark == null || !identical(original, _snapshot.conversations)) return;
+    if (mark == null ||
+        _disposed ||
+        !identical(owner, _directInboxOwner) ||
+        !identical(original, _snapshot.conversations)) {
+      return;
+    }
     _snapshot = _snapshot.copyWith(
       conversations: List<ConversationRecord>.of(original)
         ..[index] = conversation.copyWith(lastReadAt: mark),

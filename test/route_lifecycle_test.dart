@@ -170,6 +170,27 @@ void main() {
     },
   );
 
+  test('M42 a route timing window accepts only live elapsed samples', () {
+    final required = Platform.environment['CONEST_ROUTE_SAMPLE_NATIVE'];
+    if (required != null) {
+      expect(RouteLifecycle.hasNativeSamples, required == '1');
+    }
+    final samples = RouteSamples();
+    addTearDown(samples.close);
+    samples.record(0);
+    samples.record(-1);
+    expect(samples.delay, const Duration(seconds: 3));
+    samples.record(1500001);
+    expect(samples.delay.inMicroseconds, 3000002);
+    samples.record(0x7fffffffffffffff);
+    expect(samples.delay.inMicroseconds, 0x7fffffffffffffff);
+    samples.close();
+    for (var index = 0; index < 64; index++) {
+      samples.record(1);
+    }
+    expect(samples.delay.inMicroseconds, 0x7fffffffffffffff);
+  });
+
   test('M42 native and compatible timers match deployed retry steps', () {
     final required = Platform.environment['CONEST_ROUTE_LIFECYCLE_NATIVE'];
     if (required != null) expect(RouteLifecycle.isNative, required == '1');
@@ -418,6 +439,38 @@ void main() {
     expect(routes.deliveredWithin('lan', const Duration(minutes: 3)), isTrue);
     now = now.subtract(const Duration(seconds: 1));
     expect(routes.deliveredWithin('lan', const Duration(minutes: 3)), isFalse);
+  });
+
+  test('M42 receive and send windows follow their own measured path', () async {
+    final clock = _Clock();
+    DateTime now() =>
+        DateTime.fromMicrosecondsSinceEpoch(clock.us, isUtc: true);
+    final set = BlockSourceSet(primary: _sender, blockBytes: _block, now: now)
+      ..add(_other)
+      ..begin(0, _sender);
+    final routes = RouteStriper<String>(now: now);
+    final sent = routes.begin('lan', _block);
+    clock.advance(const Duration(seconds: 2));
+    routes.succeeded(sent);
+    clock.advance(const Duration(seconds: 3));
+    set.delivered(0, _sender);
+    set.begin(1, _sender);
+    expect(set.nextHedgeIn(), const Duration(seconds: 10));
+
+    final primary = Completer<bool>();
+    final outgoing = clock.send(routes, (route) {
+      return route == 'lan' ? primary.future : Future.value(true);
+    });
+    expect(clock.pending.single.at, clock.us + 4000000);
+    clock.advance(const Duration(seconds: 4));
+    expect(await outgoing, isTrue);
+    primary.complete(false);
+    expect(set.nextHedgeIn(), const Duration(seconds: 6));
+    expect(set.takeHedges(), isEmpty);
+    clock.advance(const Duration(seconds: 6));
+    expect(set.takeHedges(), [(1, _other)]);
+    routes.resetRoutes();
+    set.resetRoutes();
   });
 
   test(

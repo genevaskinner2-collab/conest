@@ -24,7 +24,85 @@ bool _validForwardHintShape(Map<String, dynamic> hints) {
       (direct == null || (direct is List && direct.length <= 8));
 }
 
+/// Count the same compact UTF-8 JSON sent to a relay without retaining a
+/// second envelope or allocating an encoded string. A restored field can
+/// already exceed the whole frame budget before escaping.
+final class _ForwardBytes implements Sink<List<int>> {
+  static final _encoder = JsonUtf8Encoder(null, null, 2048);
+  int _length = 0;
+
+  static int count(Map<String, dynamic> json) {
+    var lowerBound = 0;
+    for (final value in json.values) {
+      if (value is String) lowerBound += value.length;
+      if (lowerBound > MeshOwner.maxEnvelopeBytes) return lowerBound;
+    }
+    final sink = _ForwardBytes();
+    _encoder.startChunkedConversion(sink)
+      ..add(json)
+      ..close();
+    return sink._length;
+  }
+
+  @override
+  void add(List<int> data) => _length += data.length;
+
+  @override
+  void close() {}
+}
+
 class _ForwardBroker {
+  // Retry copies share one immutable envelope. Cache its length alone,
+  // never a dispatch decision or an owning reference to its payload.
+  final _wireSizes = Expando<int>();
+  int wireSize(RelayEnvelope inner, [Map<String, dynamic>? json]) =>
+      _wireSizes[inner] ??= _ForwardBytes.count(json ?? inner.toJson());
+
+  ({bool reply, int bytes})? frame(
+    RelayEnvelope inner, {
+    required String from,
+    required String to,
+    required bool hintsEmpty,
+    Map<String, dynamic>? received,
+  }) {
+    final normalized = received == null ? null : inner.toJson();
+    final wire = wireSize(inner, normalized);
+    // Both integer fields are normalized by the model. Dart map equality
+    // alone would consider 1.0 and 1 equal despite their different lengths.
+    final source = received == null
+        ? 0
+        : received['protocolVersion'] is int &&
+              (received['ratchetType'] == null ||
+                  received['ratchetType'] is int) &&
+              mapEquals(received, normalized)
+        ? wire
+        : _ForwardBytes.count(received);
+    return MeshOwner.forwardFrame(
+      sealed: inner.lazy == null,
+      supported: MessengerController._forwardableKinds.contains(inner.kind),
+      addressed: to.isNotEmpty,
+      recipientMatches: to == inner.recipientDeviceId,
+      toSender: to == inner.senderDeviceId,
+      fromSender: from == inner.senderDeviceId,
+      returnEndpoint:
+          from.length == 69 &&
+          from.startsWith('iroh:') &&
+          MessengerController._irohEndpointPattern.hasMatch(from.substring(5)),
+      hintsEmpty: hintsEmpty,
+      wire: wire,
+      received: source,
+    );
+  }
+
+  bool accepts(PendingForward row, {required bool reply}) =>
+      frame(
+        row.envelope,
+        from: row.fromDeviceId,
+        to: row.toDeviceId,
+        hintsEmpty: row.hints.isEmpty,
+      )?.reply ==
+      reply;
+
   final active = Set<PendingForward>.identity();
   // A grant is unusable until the vault has committed it. A later
   // withdrawal supersedes the write without waiting for storage.
@@ -56,7 +134,12 @@ extension _ForwardRequests on MessengerController {
     return _pairBinding(inner.senderDeviceId, inner.recipientDeviceId, via);
   }
 
-  String _pairBinding(String requester, String target, TransportKind? via) {
+  String _pairBinding(
+    String requester,
+    String target,
+    TransportKind? via, {
+    bool legacy = false,
+  }) {
     final me = _requireIdentity();
     List<Object?> party(String id) {
       final peer = _contactByDeviceId(id);
@@ -67,6 +150,9 @@ extension _ForwardRequests on MessengerController {
           peer.publicKeyBase64,
           peer.signingPublicKeyBase64,
           peer.pairingRequestId,
+          // A replacement may retain the device keys and an old request
+          // id. Bind the exact local confirmation encoded in the vault.
+          if (!legacy) peer.trustedAt.toIso8601String(),
           peer.revivedAt?.microsecondsSinceEpoch,
           peer.ownDevice,
           if (peer.ownDevice) _privateLinkBinding(peer),
@@ -83,7 +169,7 @@ extension _ForwardRequests on MessengerController {
       return '';
     }
     final digest = _historyStamp([
-      'forward-owner-v1',
+      legacy ? 'forward-owner-v1' : 'forward-owner-v2',
       me.accountId,
       me.accountKeyPublicBase64,
       me.deviceId,
@@ -103,18 +189,28 @@ extension _ForwardRequests on MessengerController {
             .where((kind) => binding.startsWith('${kind.name}:'))
             .firstOrNull;
 
-  bool _bindingCurrent(PendingForward row) {
+  /// Older rows retain their original witness. A successful retry can
+  /// authorize a new return only for the confirmation observed at dispatch.
+  /// Never replace the saved proof or grant a return to an unbound row.
+  String? _verifiedForwardOwner(PendingForward row) {
     final binding = row.ownerBinding;
-    if (binding == null) return true;
-    if (binding.length < 64 || binding.length > 96) return false;
+    if (binding == null || binding.length < 64 || binding.length > 96) {
+      return null;
+    }
     final reply = _forwardReply(row);
-    return binding ==
-        _pairBinding(
-          reply ? row.toDeviceId : row.fromDeviceId,
-          reply ? row.envelope.senderDeviceId : row.toDeviceId,
-          _bindingCarrier(binding),
-        );
+    final requester = reply ? row.toDeviceId : row.fromDeviceId;
+    final target = reply ? row.envelope.senderDeviceId : row.toDeviceId;
+    final via = _bindingCarrier(binding);
+    final current = _pairBinding(requester, target, via);
+    if (current.isEmpty) return null;
+    if (binding == current) return current;
+    return binding == _pairBinding(requester, target, via, legacy: true)
+        ? current
+        : null;
   }
+
+  bool _bindingCurrent(PendingForward row) =>
+      row.ownerBinding == null || _verifiedForwardOwner(row) != null;
 
   bool _forwardPending(RelayEnvelope inner, List<PendingForward> retained) {
     return retained.any((row) {
@@ -336,11 +432,13 @@ extension _ForwardRequests on MessengerController {
   // Keep the most recent return permissions. One full sender budget
   // across every UTC day touched by the seven-day lifetime fits even
   // when every forward has a different destination.
-  void _rememberCarriedPair(PendingForward entry, HolderTurn? ingress) {
+  void _rememberCarriedPair(
+    PendingForward entry,
+    HolderTurn? ingress,
+    String proof,
+  ) {
     final sender = entry.fromDeviceId;
     final target = entry.toDeviceId;
-    final proof = entry.ownerBinding;
-    if (proof == null || proof.isEmpty) return;
     if (sender.length > 160 || target.length > 160) return;
     final key = (sender, target);
     final limit =
@@ -549,11 +647,8 @@ extension _ForwardRequests on MessengerController {
       if (live == null ||
           !live.canSendOutbound ||
           live.isArchived ||
-          live.ownDevice != sender.ownDevice ||
-          live.accountId != sender.accountId ||
+          !sender.sameRecipientAs(live) ||
           live.pairingRequestId != sender.pairingRequestId ||
-          live.revivedAt != sender.revivedAt ||
-          !MessengerController._sameKeys(live, sender) ||
           (explicit &&
               (!identical(live.routing, sender.routing) ||
                   !live.routing.carryForContact))) {
@@ -584,23 +679,10 @@ extension _ForwardRequests on MessengerController {
     if (owner.full ||
         owner.active.contains(entry) ||
         entry.attempts < 0 ||
-        entry.attempts >= MessengerController._maxForwardAttempts ||
-        !MessengerController._forwardableKinds.contains(entry.envelope.kind) ||
-        entry.toDeviceId.isEmpty ||
-        entry.toDeviceId == entry.envelope.senderDeviceId ||
-        entry.toDeviceId != entry.envelope.recipientDeviceId) {
+        entry.attempts >= MessengerController._maxForwardAttempts) {
       return null;
     }
     final reply = _forwardReply(entry);
-    if (reply &&
-        !MessengerController._irohEndpointPattern.hasMatch(
-          entry.fromDeviceId.substring(5),
-        )) {
-      return null;
-    }
-    if (!reply && entry.fromDeviceId != entry.envelope.senderDeviceId) {
-      return null;
-    }
     final sender = _contactByDeviceId(
       reply ? entry.toDeviceId : entry.fromDeviceId,
     );
@@ -622,7 +704,8 @@ extension _ForwardRequests on MessengerController {
                 origin.accountId != entry.envelope.senderAccountId))) {
       return null;
     }
-    if (!_bindingCurrent(entry)) return null;
+    final proof = _verifiedForwardOwner(entry);
+    if (entry.ownerBinding != null && proof == null) return null;
     final via = _bindingCarrier(entry.ownerBinding);
     if (via == null &&
         sender.ownDevice &&
@@ -651,12 +734,9 @@ extension _ForwardRequests on MessengerController {
       return live != null &&
           live.canSendOutbound &&
           !live.isArchived &&
-          live.ownDevice == initial.ownDevice &&
+          initial.sameRecipientAs(live) &&
           !isOwnDeviceUnconfirmed(live) &&
-          MessengerController._sameKeys(live, initial) &&
-          live.accountId == initial.accountId &&
-          live.pairingRequestId == initial.pairingRequestId &&
-          live.revivedAt == initial.revivedAt;
+          live.pairingRequestId == initial.pairingRequestId;
     }
 
     bool membershipChanged() =>
@@ -716,12 +796,17 @@ extension _ForwardRequests on MessengerController {
         bool delivered;
         try {
           check();
+          // Validate restored frames inside a drain turn. Even a full
+          // queue of invalid records has bounded work per wakeup.
+          if (!owner.accepts(entry, reply: reply)) return false;
           delivered = await _deliverForward(entry, check);
         } on TransportSendCancelled {
           return false;
         }
         if (!current()) return false;
-        if (delivered && !reply) _rememberCarriedPair(entry, ingress);
+        if (delivered && !reply && proof != null && destinationCurrent()) {
+          _rememberCarriedPair(entry, ingress, proof);
+        }
         _settleForward(entry, delivered: delivered);
         return true;
       } finally {

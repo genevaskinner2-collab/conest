@@ -41,6 +41,18 @@ typedef _WindowNative =
     );
 typedef _Window =
     int Function(Pointer<Int64>, int, int, int, int, double, int, int, int);
+typedef _ChangeNative =
+    Double Function(
+      Pointer<Int64>,
+      UintPtr,
+      Int64,
+      Int64,
+      Int64,
+      Int64,
+      Double,
+    );
+typedef _Change =
+    double Function(Pointer<Int64>, int, int, int, int, int, double);
 
 typedef _BytesNative =
     Int64 Function(
@@ -72,6 +84,8 @@ typedef _Bytes =
 typedef _ForwardNative =
     Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64);
 typedef _Forward = int Function(int, int, int, int, int, int, int);
+typedef _FrameNative = Int64 Function(Int64, Int64, Int64);
+typedef _Frame = int Function(int, int, int);
 
 enum SessionCarrier { xmpp, matrix, email }
 
@@ -98,12 +112,14 @@ abstract final class MeshOwner {
   static bool get isSessionNative => _native?.session != null;
 
   static bool get isWindowNative => _native?.window != null;
+  static bool get isQuotaChangeNative => _native?.change != null;
   static bool get isBytesNative => _native?.bytes != null;
   static bool get isLayoutNative => _native?.layout != null;
   static bool get isBindingsNative => _native?.bindings != null;
   static bool get isExtendedBindingsNative => (_native?.bindingSlots ?? 0) >= 6;
   static bool get isBotBindingsNative => _native?.bindingSlots == 8;
   static bool get isForwardNative => _native?.forward != null;
+  static bool get isFrameNative => _native?.frame != null;
   static bool get isWithdrawalNative => _native?.withdraw != null;
   static bool get isIngressNative => _native?.ingress != null;
   static bool get isPeerNative => _native?.peer != null;
@@ -116,11 +132,13 @@ abstract final class MeshOwner {
     _Burst? burst,
     _Owner? session,
     _Window? window,
+    _Change? change,
     _Bytes? bytes,
     _Budget? layout,
     _Budget? bindings,
     int bindingSlots,
     _Forward? forward,
+    _Frame? frame,
     _Owner? withdraw,
     _Budget? ingress,
     _Owner? peer,
@@ -267,6 +285,23 @@ abstract final class MeshOwner {
           calloc.free(slots);
         }
       }
+      const changeName = 'conest_mesh_quota_change_v1';
+      final change = library.providesSymbol(changeName)
+          ? library.lookupFunction<_ChangeNative, _Change>(changeName)
+          : null;
+      if (change != null) {
+        final rows = calloc<Int64>(8);
+        try {
+          rows.asTypedList(8).setAll(2, const [100, 4, 10, 2, 0, 1]);
+          if (change(rows, 3, 20, 3, 4, 100, 5) != 1.5 ||
+              rows[0] != 3 ||
+              change(rows, 3, 0, 3, 4, 100, 5) != -1) {
+            throw StateError('Carrier quota change ABI mismatch');
+          }
+        } finally {
+          calloc.free(rows);
+        }
+      }
       const botName = 'conest_mesh_bindings_v3';
       const extendedName = 'conest_mesh_bindings_v2';
       const originalName = 'conest_mesh_bindings_v1';
@@ -337,6 +372,21 @@ abstract final class MeshOwner {
                   ((1 << 48) | (1 << 32) | 40))) {
         throw StateError('Forward quota ABI mismatch');
       }
+      const frameName = 'conest_mesh_forward_frame_v1';
+      final frame = library.providesSymbol(frameName)
+          ? library.lookupFunction<_FrameNative, _Frame>(
+              frameName,
+              isLeaf: true,
+            )
+          : null;
+      if (frame != null &&
+          (frame(47, 42, 43) != 43 ||
+              frame(207, maxEnvelopeBytes, 0) != -maxEnvelopeBytes ||
+              frame(207, 42, 1) != 0 ||
+              frame(47, maxEnvelopeBytes + 1, 42) != 0 ||
+              frame(47, 42, maxEnvelopeBytes + 1) != 0)) {
+        throw StateError('Forward frame ABI mismatch');
+      }
       return (
         budget: budget,
         owner: owner,
@@ -345,11 +395,13 @@ abstract final class MeshOwner {
         burst: burst,
         session: session,
         window: window,
+        change: change,
         bytes: bytes,
         layout: layout,
         bindings: bindings,
         bindingSlots: bindingSlots,
         forward: forward,
+        frame: frame,
         withdraw: withdraw,
         ingress: ingress,
         peer: peer,
@@ -494,6 +546,57 @@ abstract final class MeshOwner {
   static const maxForwardCount = 500;
   static const maxForwardBytes = 8 * 1024 * 1024;
   static const maxEnvelopeBytes = 64 * 1024;
+
+  /// Validate a frame at admission and again before dispatch. The vault
+  /// stores normalized envelopes. Only a new request has an original
+  /// encoding to charge, and a reply can use no supplied routing hints.
+  static ({bool reply, int bytes})? forwardFrame({
+    required bool sealed,
+    required bool supported,
+    required bool addressed,
+    required bool recipientMatches,
+    required bool toSender,
+    required bool fromSender,
+    required bool returnEndpoint,
+    required bool hintsEmpty,
+    required int wire,
+    int received = 0,
+  }) {
+    final plan = _native?.frame;
+    if (plan != null) {
+      final flags =
+          (sealed ? 1 : 0) |
+          (supported ? 2 : 0) |
+          (addressed ? 4 : 0) |
+          (recipientMatches ? 8 : 0) |
+          (toSender ? 16 : 0) |
+          (fromSender ? 32 : 0) |
+          (returnEndpoint ? 64 : 0) |
+          (hintsEmpty ? 128 : 0);
+      final size = plan(flags, wire, received);
+      if (size == 0 || size < -maxEnvelopeBytes || size > maxEnvelopeBytes) {
+        return null;
+      }
+      return (reply: size < 0, bytes: size.abs());
+    }
+    if (!sealed ||
+        !supported ||
+        !addressed ||
+        !recipientMatches ||
+        toSender ||
+        wire <= 0 ||
+        wire > maxEnvelopeBytes ||
+        received < 0 ||
+        received > maxEnvelopeBytes) {
+      return null;
+    }
+    if (fromSender) {
+      return (reply: false, bytes: received > wire ? received : wire);
+    }
+    return returnEndpoint && hintsEmpty && received == 0
+        ? (reply: true, bytes: wire)
+        : null;
+  }
 
   /// A committed envelope and its account usage share a vault write.
   /// Only a newer UTC day can open another allowance.
@@ -790,6 +893,76 @@ abstract final class MeshOwner {
     } finally {
       if (scratch != null) calloc.free(scratch);
     }
+  }
+
+  /// Carry recent turns and fractional credit into a new quota for the
+  /// same account. Only age and cost cross the native boundary.
+  static ({int spent, double tokens}) quotaChange({
+    required List<(int, int)> rows,
+    required int gap,
+    required int burst,
+    required int quota,
+    required int window,
+    required double tokens,
+  }) {
+    if (rows.length > maxProjection ||
+        gap <= 0 ||
+        burst < 1 ||
+        burst > maxProjection ||
+        quota < 1 ||
+        quota > maxProjection ||
+        window <= 0 ||
+        tokens < 0 ||
+        !tokens.isFinite) {
+      throw StateError('Invalid quota change');
+    }
+    final plan = _native?.change;
+    if (plan != null) {
+      final size = 2 + rows.length * 2;
+      final data = calloc<Int64>(size);
+      try {
+        final words = data.asTypedList(size);
+        var index = 2;
+        for (final (age, cost) in rows) {
+          words[index++] = age;
+          words[index++] = cost;
+        }
+        final credit = plan(
+          data,
+          rows.length,
+          gap,
+          burst,
+          quota,
+          window,
+          tokens,
+        );
+        if (!credit.isFinite ||
+            credit < 0 ||
+            credit > burst ||
+            credit > tokens ||
+            words[0] < 0 ||
+            words[0] > quota) {
+          throw StateError('Invalid quota change');
+        }
+        return (spent: words[0], tokens: credit);
+      } finally {
+        calloc.free(data);
+      }
+    }
+    var credit = tokens > burst ? burst.toDouble() : tokens;
+    var spent = 0;
+    var previous = 0;
+    var remaining = burst;
+    for (final (age, cost) in rows.reversed) {
+      if (age < previous || cost < 1 || cost > maxProjection) {
+        throw StateError('Invalid quota change');
+      }
+      previous = age;
+      if (age < window) spent = (spent + cost).clamp(0, quota);
+      final available = --remaining + age / gap;
+      if (available < credit) credit = available;
+    }
+    return (spent: spent, tokens: credit < 0 ? 0.0 : credit);
   }
 
   /// Pure relative wait. Neither an estimate nor a failed queue replacement

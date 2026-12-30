@@ -420,6 +420,87 @@ void main() {
         coordinator.authorizeTextDelivery(groupRecord, row, peer);
 
     test(
+      'M29 signed text and files bind the actual peer through journal reads',
+      () async {
+        final queued = await queuedText();
+        final profile = groupRecord.memberProfileFor('bob')!;
+        final original = ContactRecord(
+          accountId: profile.accountId,
+          deviceId: profile.deviceId,
+          alias: profile.displayName,
+          displayName: profile.displayName,
+          bio: '',
+          relayCapable: false,
+          publicKeyBase64: profile.publicKeyBase64,
+          signingPublicKeyBase64: profile.signingPublicKeyBase64,
+          irohEndpointId: profile.irohEndpointId,
+          routeHints: const [],
+          safetyNumber: 'test',
+          trustedAt: fixtureEpoch,
+        );
+        ContactRecord? peer = original;
+        final journal = _FileJournal(
+          await coordinator.vault.openGroupHistory(fx.groupId),
+        );
+        final guarded = GroupHistoryCoordinator(
+          vault: _FileVault(journal),
+          identity: () => me,
+          group: (_) => groupRecord,
+          contactFor: (_, id) => id == 'bob' ? peer : null,
+          lists: fx.lists,
+          viewFor: (_) => liveView,
+          send: (_, _, _) async => fail('Unexpected network'),
+          onMessage: (_, _) => fail('Unexpected projection'),
+          retainedMessages: (_) => const [],
+        );
+        addTearDown(guarded.close);
+        Future<bool Function()?> text() =>
+            guarded.authorizeTextDelivery(groupRecord, queued, 'bob');
+        Future<bool Function()?> file() async => (await guarded.authorizeFile(
+          fx.groupId,
+          attachment.eventId,
+          'bob',
+          requireLocal: true,
+        ))?.current;
+
+        final textCurrent = (await text())!;
+        final fileCurrent = (await file())!;
+        peer = original.copyWith(displayName: 'Renamed');
+        expect(textCurrent(), isTrue);
+        expect(fileCurrent(), isTrue);
+        final other = original.copyWith(
+          publicKeyBase64: carol.encryptionPublicKey,
+        );
+        final changed = original.copyWith(
+          signingPublicKeyBase64: carol.signingPublicKey,
+        );
+        final differentEndpoint = original.copyWith(irohEndpointId: carol.iroh);
+        for (final replacement in [other, changed, differentEndpoint, null]) {
+          peer = replacement;
+          expect(textCurrent(), isFalse);
+          expect(fileCurrent(), isFalse);
+          final reads = journal.eventReads;
+          expect(await text(), isNull);
+          expect(await file(), isNull);
+          expect(journal.eventReads, reads);
+        }
+
+        for (final check in [text, file]) {
+          peer = original;
+          journal.afterEvents = () => peer = other;
+          expect(await check(), isNull);
+          expect(peer, same(other));
+          journal.afterEvents = null;
+          peer = original;
+          expect((await check())!(), isTrue);
+        }
+        revoke();
+        expect(await text(), isNull);
+        expect(await file(), isNull);
+      },
+    );
+
+    test(
       'M29 text retries require the original signed delivery grant',
       () async {
         final queued = await queuedText();

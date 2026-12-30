@@ -374,27 +374,30 @@ class BlockSourceSet {
     PeerPathLimit? paths,
     Set<BlockSource>? held,
   }) {
-    // The compact refill format has no exclusion mask. Use live choices
-    // when a device cannot be charged in this particular window.
-    if (held != null ||
-        _retainedSlots != null ||
-        _draining?.isNotEmpty == true) {
-      return (index) => choose(index, paths: paths, held: held);
-    }
+    // A delegate may add a sibling during dispatch. Even a plan that began
+    // below the path limit must retain the limit on every live fallback.
+    BlockSource? live(int index) => choose(index, paths: paths, held: held);
     final count = _sources.length;
-    // The limit counts active peers, not blocks. Re-evaluate the live
-    // exclusion mask as each request begins or a source disappears.
-    if (paths != null && count > paths.maximum) {
-      return (index) => choose(index, paths: paths);
-    }
+    final capPaths = paths != null && count > paths.maximum;
+    final restricted =
+        capPaths ||
+        held != null ||
+        _retainedSlots != null ||
+        _draining?.isNotEmpty == true;
     if (!useNativePlanner ||
         count < 2 ||
         count > 4 ||
         windowPerSource < 1 ||
         windowPerSource > 8 ||
-        !BlockSchedule.isNative) {
-      return choose;
+        !BlockSchedule.isNative ||
+        (restricted && !BlockSchedule.hasNativeLimits)) {
+      return paths == null && held == null ? choose : live;
     }
+    var linked = 0;
+    var retained = 0;
+    var excluded = 0;
+    final cache = _localCache;
+    final local = cache != null && contains(cache) ? cache : null;
     var peers = 0;
     var providers = 0;
     var providerLimit = 0;
@@ -402,8 +405,24 @@ class BlockSourceSet {
     for (var i = 0; i < count; i++) {
       final source = _sources[i];
       final load = inFlightOn(source);
-      if (load > windowPerSource) return choose;
+      if (load > windowPerSource) return live;
       var row = load;
+      if (restricted) {
+        final mask = 1 << i;
+        if ((local != null && source != local) ||
+            _draining?.contains(source) == true ||
+            held?.contains(source) == true) {
+          excluded |= mask;
+        }
+        if (capPaths &&
+            source.route == SourceRoute.peer &&
+            source.id != paths.direct) {
+          linked |= mask;
+        }
+        if (_retainedSlots != null && source.route == SourceRoute.retained) {
+          retained |= mask;
+        }
+      }
       if (source.route == SourceRoute.peer) {
         peers += windowPerSource - load;
       } else {
@@ -415,14 +434,12 @@ class BlockSourceSet {
     }
     // Steady state usually frees just one slot. Avoid a boundary crossing
     // then and on full windows, including every provider's shared budget.
-    if (peers + providerLimit - providers < 2) return choose;
+    if (peers + providerLimit - providers < 2) return live;
     for (var i = 0; i < count; i++) {
       final source = _sources[i];
       var flags = striper.unmeasured(source) ? 0 : 16;
       if (striper.isResting(source)) {
-        // A live choice carries the exclusion mask. Older refill ABIs
-        // have no way to distinguish a failed probe from an unused one.
-        if (striper.probeFailed(source)) return choose;
+        if (striper.probeFailed(source)) excluded |= 1 << i;
         flags |= 32;
       }
       if (striper.isLate(source)) flags |= 64;
@@ -437,13 +454,18 @@ class BlockSourceSet {
       striper.speedOf(_sources[1]),
       count > 2 ? striper.speedOf(_sources[2]) : 0,
       count > 3 ? striper.speedOf(_sources[3]) : 0,
+      held: excluded,
+      linked: linked,
+      maxPaths: capPaths ? paths.maximum.clamp(0, 4) : 0,
+      retained: retained,
+      readsPerAccount: _retainedSlots?.clamp(0, windowPerSource) ?? 0,
     );
-    if (picks <= 0) return choose;
+    if (picks <= 0) return live;
     var expected = _revision;
     int? previous;
     BlockSource? selected;
     return (int index) {
-      if (picks == 0) return choose(index);
+      if (picks == 0) return live(index);
       final last = previous == null ? null : _requests[previous];
       final ordinal = (picks & 7) - 1;
       if (_revision != expected ||
@@ -456,7 +478,7 @@ class BlockSourceSet {
           ordinal < 0 ||
           ordinal >= count) {
         picks = 0;
-        return choose(index);
+        return live(index);
       }
       final source = _sources[ordinal];
       // Recheck the hard limits even if a loaded library were to return
@@ -464,11 +486,14 @@ class BlockSourceSet {
       final row = rows >> (8 * ordinal);
       final load = row & 15;
       final provider = source.route != SourceRoute.peer;
-      if (load >= windowPerSource ||
+      if (excluded & (1 << ordinal) != 0 ||
+          (restricted &&
+              (!allowsPath(source, paths) || held?.contains(source) == true)) ||
+          load >= windowPerSource ||
           ((load != 0 || provider) && row & 32 != 0) ||
           (provider && providers >= providerLimit)) {
         picks = 0;
-        return choose(index);
+        return live(index);
       }
       rows += 1 << (8 * ordinal);
       if (provider) providers++;
@@ -783,20 +808,33 @@ class BlockSourceSet {
         due.add(entry.key);
       }
     }
+    if (due.isEmpty) return const [];
     due.sort();
-    if (due.isNotEmpty) _revision++;
-    final taken = <(int, BlockSource)>[];
+    _revision++;
+    final taken = <(int, _Request)>[];
     for (final index in due) {
       final request = _requests[index]!.single;
       final primary = request.source;
       request.deadlineReached = true;
       striper.noteLate(primary, lease: request.lease);
       final backup = _backup(index, primary, paths);
-      if (backup == null || admit?.call(index, backup) == false) continue;
+      if (backup == null) continue;
+      if (admit != null) {
+        // Admission can retire the file, release an earlier hedge or
+        // replace a route. Never issue the rest of that stale sweep.
+        final revision = _revision;
+        final approved = admit(index, backup);
+        if (_revision != revision) break;
+        if (!approved) continue;
+      }
       begin(index, backup, hedge: true);
-      taken.add((index, backup));
+      taken.add((index, _requests[index]!.last));
     }
-    return taken;
+    return [
+      for (final (index, request) in taken)
+        if (identical(request, requestTurn(index, request.source)))
+          (index, request.source),
+    ];
   }
 }
 

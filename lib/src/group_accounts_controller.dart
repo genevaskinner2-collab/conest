@@ -731,6 +731,58 @@ extension GroupAccountsController on MessengerController {
 
   // ---- Wire -----------------------------------------------------------
 
+  bool _sameGroupProfileIdentity(
+    GroupMemberProfile first,
+    GroupMemberProfile second,
+  ) =>
+      first.deviceId == second.deviceId &&
+      first.accountId == second.accountId &&
+      first.publicKeyBase64 == second.publicKeyBase64 &&
+      first.signingPublicKeyBase64 == second.signingPublicKeyBase64 &&
+      first.irohEndpointId == second.irohEndpointId;
+
+  /// History control traffic can be needed to resolve a fork or a missing
+  /// proof. Even then an account group may only use the admitted identity.
+  /// Departures use the direct parent proofs instead of the active roster.
+  bool _matchesGroupContact(
+    GroupRecord group,
+    GroupMemberProfile? profile,
+    ContactRecord contact,
+  ) {
+    if (group.memberAccounts.isEmpty ||
+        (profile != null &&
+            GroupAuthorityCore.matchesRecipient(
+              contact,
+              device: profile.deviceId,
+              account: profile.accountId,
+              encryption: profile.publicKeyBase64,
+              signer: profile.signingPublicKeyBase64,
+              endpoint: profile.irohEndpointId,
+            ))) {
+      return true;
+    }
+    return !group.hasActiveMember(contact.deviceId);
+  }
+
+  /// A local contact can supply fresh routes and display metadata. It
+  /// cannot replace the identity signed for an existing account group.
+  GroupMemberProfile _refreshGroupContact(
+    GroupRecord group,
+    ContactRecord contact,
+    GroupMemberProfile? prior,
+  ) {
+    final next = _retainMissingGroupTransportIdentity(
+      _groupProfileForContact(contact),
+      prior,
+    );
+    if (prior != null &&
+        group.memberAccounts.isNotEmpty &&
+        !_sameGroupProfileIdentity(prior, next)) {
+      return prior;
+    }
+    return next;
+  }
+
   /// The membership fields two copies of a group record must share (the
   /// wire copy and the one the signed proof carries). Member profiles may
   /// differ in routes and addresses (a profile-only refresh), never in the
@@ -763,31 +815,39 @@ extension GroupAccountsController on MessengerController {
     }
     for (final profile in a.memberProfiles) {
       final other = b.memberProfileFor(profile.deviceId);
-      if (other == null ||
-          other.accountId != profile.accountId ||
-          other.publicKeyBase64 != profile.publicKeyBase64 ||
-          other.signingPublicKeyBase64 != profile.signingPublicKeyBase64 ||
-          other.irohEndpointId != profile.irohEndpointId) {
+      if (other == null || !_sameGroupProfileIdentity(profile, other)) {
         return false;
       }
     }
     return a.memberProfiles.length == b.memberProfiles.length;
   }
 
-  /// The wire copy of a group carries the account entries exactly as the
-  /// signed proof beside it has them (the proof's admission boundaries, no
-  /// fold proof once folded).
-  GroupRecord _withProofAccounts(GroupRecord group, String? historyProof) {
-    if (group.memberAccounts.isEmpty || historyProof == null) return group;
-    try {
-      return group.copyWith(
-        memberAccounts: GroupMembershipRecord.fromEvent(
-          GroupHistoryEvent.decode(historyProof),
-        ).group.memberAccounts,
-      );
-    } catch (_) {
+  /// The wire copy carries the signed admission boundaries and former
+  /// profiles. Current contacts can refresh only participating members.
+  GroupRecord _signedDeliveryView(GroupRecord group, GroupRecord? signed) {
+    if (signed == null) return group;
+    if (signed.removedDeviceIds.isEmpty &&
+        !signed.isDissolved &&
+        signed.memberAccounts.isEmpty) {
       return group;
     }
+    final former = signed.removedDeviceIds.toSet();
+    final current = {
+      for (final profile in group.memberProfiles)
+        if (!signed.isDissolved && !former.contains(profile.deviceId))
+          profile.deviceId: profile,
+    };
+    return group.copyWith(
+      memberAccounts: signed.memberAccounts,
+      memberProfiles: [
+        for (final profile in signed.memberProfiles)
+          if (current[profile.deviceId] case final live?
+              when _sameGroupProfileIdentity(profile, live))
+            live
+          else
+            profile,
+      ],
+    );
   }
 
   /// The pinned lists of [group], to travel beside its signed record.
@@ -1491,14 +1551,48 @@ extension GroupAccountsController on MessengerController {
         (signed.memberAccounts.isEmpty && stored.memberAccounts.isEmpty)) {
       return;
     }
+    // The signed journal and projection live on different stores. Restore
+    // missing delivery obligations only for our own immediate successor,
+    // with an exact signed predecessor. A former member must never receive
+    // a later roster or one from a different branch.
+    final head = publication.head;
+    final me = identity;
+    final removed = stored.activeMemberDeviceIds
+        .where(signed.removedDeviceIds.contains)
+        .toSet();
+    var recover = false;
+    if (removed.isNotEmpty &&
+        me != null &&
+        me.deviceId == stored.ownerDeviceId &&
+        me.deviceId == signed.ownerDeviceId &&
+        me.deviceId == head.proof.authorDeviceId &&
+        me.accountId == head.proof.authorAccountId &&
+        me.signingPublicKeyBase64 == head.proof.signingPublicKeyBase64 &&
+        head.parents.length == 1 &&
+        signed.createdAt == stored.createdAt &&
+        signed.membershipVersion == stored.membershipVersion + 1 &&
+        !signed.isDissolved &&
+        signed.hasActiveMember(me.deviceId)) {
+      final parent = await history.membershipPublication(
+        groupId,
+        proofId: head.parents.single,
+      );
+      if (!current() || !publication.current()) return;
+      final before = parent?.head.group;
+      recover =
+          parent != null &&
+          parent.current() &&
+          before != null &&
+          before.createdAt == stored.createdAt &&
+          before.membershipVersion == stored.membershipVersion &&
+          GroupMembershipHistory.sameMembership(before, stored.signedView);
+    }
     // Keep what this device knows beyond the record (routes, addresses) for
     // members whose keys the record pins.
     final profiles = [
       for (final profile in signed.memberProfiles)
         if (stored.memberProfileFor(profile.deviceId) case final known?
-            when known.accountId == profile.accountId &&
-                known.publicKeyBase64 == profile.publicKeyBase64 &&
-                known.signingPublicKeyBase64 == profile.signingPublicKeyBase64)
+            when _sameGroupProfileIdentity(profile, known))
           known
         else
           profile,
@@ -1524,7 +1618,19 @@ extension GroupAccountsController on MessengerController {
     _upsertGroup(merged);
     _ensureGroupConversation(_groupById(groupId)!);
     _persistPinnedLists();
-    await _persist('Updated group ${merged.title}.');
+    final status = 'Updated group ${merged.title}.';
+    if (recover) {
+      final next = _groupById(groupId)!;
+      await _reserveSignedMembership(
+        next,
+        proofId: head.id,
+        targetDeviceIds: {...next.activeMemberDeviceIds, ...removed},
+        reason: 'devices',
+        status: status,
+      );
+    } else {
+      await _persist(status);
+    }
     if (identical(session, _contactApprovalOwner)) _scheduleOwnerWriter(groupId);
   }
 
@@ -2788,6 +2894,10 @@ extension GroupAccountsController on MessengerController {
     final conflict = await history.hasConflict(groupId);
     if (!sameGroup()) return;
     _publishMembershipConflict(groupId);
+    if (history.loadedMembershipAhead(group)) {
+      await _adoptMembershipHead(groupId);
+      return;
+    }
     if (conflict) {
       if (_mergeDue(groupId, note: false)) {
         await _mergeFork(groupId);
@@ -3178,7 +3288,7 @@ extension GroupAccountsController on MessengerController {
   /// on the same parent, say a sibling's revocation pin and the owner's own
   /// record) with one record that has every head as a parent. The owner's
   /// writer then continues from there and re-pins what a losing branch had.
-  Future<void> _mergeFork(String groupId) async {
+  Future<void> _mergeFork(String groupId, {bool incomingLeave = false}) async {
     final me = _snapshot.identity;
     final session = _contactApprovalOwner;
     final group = _groupById(groupId);
@@ -3215,9 +3325,25 @@ extension GroupAccountsController on MessengerController {
     final stored = await _commitGroupChange(
       merge.group.copyWith(updatedAt: _now().toUtc()),
       merge: merge,
+      persistSigned: incomingLeave
+          ? (stored, proofId) => _reserveSignedMembership(
+              stored,
+              proofId: proofId,
+              targetDeviceIds: {
+                ...stored.activeMemberDeviceIds,
+                ...merge.members,
+              },
+              reason: 'devices',
+              status: 'Resolved a split of ${stored.title}.',
+            )
+          : null,
     );
     if (!sameOwner()) return;
     _mergeDue(groupId);
+    if (incomingLeave) {
+      _scheduleOwnerWriter(groupId);
+      return;
+    }
     await _persist('Resolved a split of ${stored.title}.');
     if (!sameOwner() || !identical(stored, _groupById(groupId))) return;
     await _sendGroupMembershipUpdate(
@@ -3271,15 +3397,19 @@ extension GroupAccountsController on MessengerController {
     void Function(String head)? validateDecision,
     GroupDeputyClaim? deputy,
     GroupOwnerMerge? merge,
-    bool requireSigned = false,
+    Future<void> Function(GroupRecord stored, String proofId)? persistSigned,
   }) async {
     // The profiles the wire copy will carry are the ones that are signed.
-    final candidate = _refreshGroupMemberProfiles(given);
-    final before = _groupById(candidate.groupId);
+    final before = _groupById(given.groupId);
+    final refreshed = _refreshGroupMemberProfiles(given);
+    final candidate = before == null
+        ? refreshed
+        : GroupMembershipHistory.retainFormerProfiles(refreshed, [before]);
     final accounts =
         candidate.memberAccounts.isNotEmpty ||
         (before?.memberAccounts.isNotEmpty ?? false);
-    if (accounts || merge != null || requireSigned) {
+    String? proofId;
+    if (accounts || merge != null || persistSigned != null) {
       final history = _groupHistory;
       final owner = _contactApprovalOwner;
       void validatePublication() {
@@ -3306,9 +3436,12 @@ extension GroupAccountsController on MessengerController {
         throw StateError('This group change could not be signed.');
       }
       validatePublication();
+      proofId = proof.eventId;
     }
     _upsertGroup(candidate);
-    return _groupById(candidate.groupId)!;
+    final stored = _groupById(candidate.groupId)!;
+    if (persistSigned != null) await persistSigned(stored, proofId!);
+    return stored;
   }
 
   GroupRecord _withoutDevices(GroupRecord group, Set<String> drop) =>
@@ -3789,30 +3922,9 @@ extension GroupAccountsController on MessengerController {
     );
   }
 
-  /// A member left a group that has account members. A leave is a signed
-  /// membership change, so only the owner's app writes it, at the next
-  /// version after the signed head (the leaver's own number is never used);
-  /// the other members wait for that record. Runs off the inbound path.
-  void _memberLeft(
-    GroupRecord group,
-    String deviceId,
-    DateTime at, {
-    String? expectedAdmission,
-  }) {
-    unawaited(
-      _recordDeparture(
-        group,
-        deviceId,
-        at,
-        expectedAdmission: expectedAdmission,
-      ).catchError((Object error) {
-        appendDebugLog('A leave was not recorded: $error');
-      }),
-    );
-  }
-
-  /// Concurrent leaves may advance the signed head. Only retry against
-  /// the same admission, with the original owner, account and sender.
+  /// Only the owner signs a leave, at the version following the signed
+  /// head. Concurrent leaves may advance it. Only retry against the same
+  /// admission, with the original owner, account and sender.
   Future<void> _recordDeparture(
     GroupRecord original,
     String deviceId,
@@ -3860,7 +3972,7 @@ extension GroupAccountsController on MessengerController {
         // A leave during a fork is recorded after the merge, if all
         // effective branches still grant the member that admission.
         if (current!.head == null) {
-          await _mergeFork(id);
+          await _mergeFork(id, incomingLeave: true);
           if (!sameOwner()) return;
           current = await history.departureAuthority(
             id,
@@ -3910,11 +4022,29 @@ extension GroupAccountsController on MessengerController {
           updatedAt: at,
         );
         final signingOwner = identity;
-        final stored = await _commitGroupChange(
+        await _commitGroupChange(
           next,
           // A concurrent leave can remove the final account. This leave
           // was received under the signed grant and must still follow it.
-          requireSigned: true,
+          persistSigned: (stored, proofId) async {
+            committed = true;
+            if (!sameOwner()) return;
+            await _reserveSignedMembership(
+              stored,
+              proofId: proofId,
+              targetDeviceIds: {
+                ...stored.activeMemberDeviceIds,
+                if (entry == null)
+                  deviceId
+                else
+                  for (final member in live.activeMemberDeviceIds)
+                    if (live.accountOf(member)?.accountId == entry.accountId)
+                      member,
+              },
+              reason: 'member_left',
+              status: '${entry?.accountId ?? deviceId} left ${stored.title}.',
+            );
+          },
           validateDecision: (parent) {
             if (parent != head ||
                 !sameOwner() ||
@@ -3925,23 +4055,6 @@ extension GroupAccountsController on MessengerController {
               throw StateError('The group changed meanwhile; try again.');
             }
           },
-        );
-        committed = true;
-        if (!sameOwner()) return;
-        await _persist('${entry?.accountId ?? deviceId} left ${stored.title}.');
-        if (!sameOwner() || !identical(stored, _groupById(id))) return;
-        await _sendGroupMembershipUpdate(
-          stored,
-          targetDeviceIds: {
-            ...stored.activeMemberDeviceIds.where((id) => id != me.deviceId),
-            if (entry == null)
-              deviceId
-            else
-              for (final member in live.activeMemberDeviceIds)
-                if (live.accountOf(member)?.accountId == entry.accountId)
-                  member,
-          }.toList(),
-          reason: 'member_left',
         );
         return;
       } on StateError {

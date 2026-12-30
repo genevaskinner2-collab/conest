@@ -8,9 +8,8 @@ import 'platform_bridge.dart';
 
 typedef _CostQuery = ({int revision, String label, bool mobile});
 
-/// Android also signals changes in cost on the same transport. Listen before
-/// connectivity_plus filters duplicate transport names, then filter by cost
-/// and transport together. No queries between network events.
+/// Filter by cost and transport together. A price can change without a
+/// switch of transport. No queries between network events.
 class NetworkMonitor {
   NetworkMonitor.linux(this.prime, {Stream<LinuxNetworkSample?>? events})
     : cost = null {
@@ -28,22 +27,62 @@ class NetworkMonitor {
     }, onError: (Object _) => _update(const []));
   }
 
-  factory NetworkMonitor.android(
-    PlatformBridge bridge,
-    void Function(String) prime,
-  ) {
+  // Android signals cost changes before connectivity_plus filters repeated
+  // transport names. Windows has a separate connection-cost event source.
+  static Stream<List<String>> _transports() {
     const channel = EventChannel(
       'dev.fluttercommunity.plus/connectivity_status',
     );
-    return NetworkMonitor(
-      events: channel.receiveBroadcastStream().map(
-        (data) => List<String>.from(data as List),
-      ),
-      snapshot: () async => (await Connectivity().checkConnectivity())
-          .map((r) => r.name)
-          .toList(),
-      cost: bridge.isActiveNetworkMetered,
-      prime: prime,
+    return channel.receiveBroadcastStream().map(
+      (data) => List<String>.from(data as List),
+    );
+  }
+
+  factory NetworkMonitor.android(
+    PlatformBridge bridge,
+    void Function(String) prime,
+  ) => NetworkMonitor(
+    events: _transports(),
+    snapshot: () async =>
+        (await Connectivity().checkConnectivity()).map((r) => r.name).toList(),
+    cost: bridge.isActiveNetworkMetered,
+    prime: prime,
+  );
+
+  NetworkMonitor.windows(
+    this.prime, {
+    Stream<List<String>>? events,
+    MethodChannel channel = const MethodChannel(
+      'dev.conest.conest/network_cost',
+    ),
+  }) : _windows = channel,
+       cost = (() async {
+         final flags = await channel.invokeMethod<int>('read');
+         // Only NLM_CONNECTION_COST_UNRESTRICTED alone is unlimited. Extra
+         // flags can indicate a limit, congestion, roaming or a future rule.
+         return (
+           metered: flags != 1,
+           roaming:
+               flags != null &&
+               flags >= 0 &&
+               flags <= 0xffffffff &&
+               (flags & 0x40000) != 0,
+         );
+       }) {
+    prime('metered');
+    channel.setMethodCallHandler((call) async {
+      if (call.method != 'changed') throw MissingPluginException();
+      // The notification carries no link snapshot. Re-read only for the
+      // latest online transport, respecting any newer disconnect or error.
+      final links = _windowsLinks;
+      if (links != null) unawaited(_update(links));
+    });
+    // The Windows plugin emits the current links on successful listen.
+    // A parallel snapshot could grant free access after a failed listen.
+    _subscription = (events ?? _transports()).listen(
+      _update,
+      onError: (Object _) => _update(const []),
+      onDone: () => _update(const []),
     );
   }
 
@@ -71,6 +110,8 @@ class NetworkMonitor {
   String? _published;
   int _reading = 0;
   _CostQuery? _trailing;
+  MethodChannel? _windows;
+  List<String>? _windowsLinks;
 
   Future<void> _snapshot(Future<List<String>> Function() read) async {
     try {
@@ -95,10 +136,14 @@ class NetworkMonitor {
     _trailing = null;
     final label = links.isEmpty ? 'metered' : links.join(',');
     if (cost == null || links.isEmpty || links.contains('none')) {
+      _windowsLinks = null;
       _publish(revision, label);
       return;
     }
 
+    if (_windows != null && !identical(links, _windowsLinks)) {
+      _windowsLinks = List.unmodifiable(links);
+    }
     _suspendCost();
     if (_disposed || revision != _revision) return;
     final query = (
@@ -164,11 +209,33 @@ class NetworkMonitor {
     }
   }
 
+  Future<void> _stopWindows(MethodChannel channel) async {
+    try {
+      await channel
+          .invokeMethod<void>('stop')
+          .timeout(const Duration(seconds: 2));
+    } on MissingPluginException {
+      // Earlier runners do not have a native listener.
+    } on PlatformException {
+      // The runner may have already closed its window.
+    } on TimeoutException {
+      // The window also stops its listener during shutdown.
+    }
+  }
+
   Future<void> dispose() async {
+    if (_disposed) return;
     _disposed = true;
     _trailing = null;
     _changed = null;
     _latest = null;
-    await _subscription.cancel();
+    final windows = _windows;
+    _windows = null;
+    _windowsLinks = null;
+    windows?.setMethodCallHandler(null);
+    await Future.wait([
+      _subscription.cancel(),
+      if (windows != null) _stopWindows(windows),
+    ]);
   }
 }

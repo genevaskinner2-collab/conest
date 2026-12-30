@@ -46,6 +46,66 @@ pub fn retry_ms(kind: Retry, previous: u32) -> Option<u32> {
     Some(delay)
 }
 
+/// Last 32 verified deliveries on one route. The owner gives each route
+/// independent, zeroed storage and retires it when the interface changes.
+/// Only elapsed times cross the boundary.
+#[derive(Default)]
+#[repr(C)]
+pub struct RouteSamples {
+    times: [i64; 32],
+    count: u64,
+    cursor: u64,
+    slow: u64,
+}
+
+impl RouteSamples {
+    /// Twice the P90 sample at the rounded zero-based rank. In a
+    /// 32-element window the selected sample is among the four largest.
+    /// A fast path with too few slow samples needs no scan at all.
+    pub fn record_us(&mut self, elapsed: i64) -> Option<i64> {
+        const HALF_FLOOR: i64 = 1_500_000;
+        if elapsed <= 0
+            || self.count > 32
+            || self.cursor >= 32
+            || (self.count < 32 && self.cursor != self.count)
+            || self.slow > self.count
+        {
+            return None;
+        }
+        let slot = &mut self.times[self.cursor as usize];
+        let lost = u64::from(*slot > HALF_FLOOR);
+        let slow = self.slow.checked_sub(lost)? + u64::from(elapsed > HALF_FLOOR);
+        let count = (self.count + 1).min(32);
+        if slow > count {
+            return None;
+        }
+        *slot = elapsed;
+        self.cursor = (self.cursor + 1) % 32;
+        self.count = count;
+        self.slow = slow;
+
+        let rank = ((count - 1) * 9 + 5) / 10;
+        let needed = count - rank;
+        if slow < needed {
+            return Some(HALF_FLOOR * 2);
+        }
+        let mut largest = [HALF_FLOOR; 4];
+        let last = (needed - 1) as usize;
+        for &sample in &self.times[..count as usize] {
+            if sample <= largest[last] {
+                continue;
+            }
+            let mut at = last;
+            while at > 0 && sample > largest[at - 1] {
+                largest[at] = largest[at - 1];
+                at -= 1;
+            }
+            largest[at] = sample;
+        }
+        Some(largest[last].saturating_mul(2))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +162,36 @@ mod tests {
         }
         assert_eq!(retry_ms(Retry::Reconnect, u32::MAX), Some(300_000));
         assert_eq!(retry_ms(Retry::Route, u32::MAX), Some(300_000));
+    }
+
+    #[test]
+    fn rolling_latency_matches_sorted_reference_at_ties_and_wraps() {
+        let mut state = RouteSamples::default();
+        let mut observed = Vec::new();
+        for elapsed in [1, 1_500_001, 1_499_999, 1_500_000, 1_500_000]
+            .into_iter()
+            .chain((0..4000_i64).map(|i| (i * 591_829) % 3_100_000 + 1))
+            .chain([40_000_000; 32])
+            .chain([5_000; 32])
+        {
+            observed.push(elapsed);
+            let mut latest = observed[observed.len().saturating_sub(32)..].to_vec();
+            latest.sort_unstable();
+            let rank = ((latest.len() - 1) as f64 * 0.9).round() as usize;
+            let delay = latest[rank].max(1_500_000) * 2;
+            assert_eq!(state.record_us(elapsed), Some(delay));
+        }
+    }
+
+    #[test]
+    fn invalid_or_extreme_samples_never_cause_an_immediate_wake() {
+        let mut state = RouteSamples::default();
+        assert_eq!(state.record_us(0), None);
+        assert_eq!(state.record_us(-1), None);
+        assert_eq!(state.count, 0);
+        assert_eq!(state.record_us(i64::MAX), Some(i64::MAX));
+        state.cursor = u64::MAX;
+        assert_eq!(state.record_us(5), None);
+        assert_eq!(state.count, 1);
     }
 }

@@ -114,7 +114,18 @@ extension _ConversationHistoryWrite on MessengerController {
     }
     final base = previous is _OwnedChatHistory ? previous._rows : previous;
     final next = _OwnedChatHistory(
-      change.apply(base, (candidate) => candidate.id == row.id, insert: row),
+      change.apply(
+        base,
+        (candidate) => candidate.id == row.id,
+        insert: row,
+        indexedFirst: immutable && found >= 0 ? found : null,
+        unique:
+            immutable &&
+            found >= 0 &&
+            _historyIds.hasCompleteOrdinals(previous) &&
+            _historyIds.uniqueOrdinal(previous, row.id, immutable: true) ==
+                found,
+      ),
     );
     final conversations = List<ConversationRecord>.of(source);
     if (chat == null) {
@@ -137,8 +148,14 @@ extension _ConversationHistoryWrite on MessengerController {
       if (immutable) {
         _deliveryCounts.upserted(previous, next, found);
         if (group) _verifiedGroupOrders.upserted(previous, next, found);
+        if (found == length - 1 && found >= 0 && next.length == length) {
+          // Replacing the last occurrence in place preserves every ID.
+          // Its content, attachment and timeline indexes still invalidate.
+          _historyIds.receipted(previous, next);
+        }
         if (change.appends) {
           _chatPreviews.appended(this, chat, conversations[index], row);
+          _noticeTails[owner]?.appended(previous, next);
           _historyIds.appended(previous, next);
           if (kind == ConversationKind.direct) {
             _historyTimes.appended(previous, next);
@@ -187,15 +204,26 @@ extension _ConversationHistoryWrite on MessengerController {
     if (index < 0) return;
     final chat = source[index];
     final previous = chat.messages;
+    final immutable = _hasImmutableHistory(chat);
     final found = _historyIds.indexOf(
       previous,
       messageId,
-      immutable: _hasImmutableHistory(chat),
+      immutable: immutable,
     );
     final change = HistoryChange.plan(previous.length, found, remove: true);
     if (change.action == HistoryMutation.idle) return;
     final attachmentId = previous[found].attachment?.id;
-    final rows = change.apply(previous, (message) => message.id == messageId);
+    final base = previous is _OwnedChatHistory ? previous._rows : previous;
+    final rows = change.apply(
+      base,
+      (message) => message.id == messageId,
+      indexedFirst: immutable ? found : null,
+      unique:
+          immutable &&
+          _historyIds.hasCompleteOrdinals(previous) &&
+          _historyIds.uniqueOrdinal(previous, messageId, immutable: true) ==
+              found,
+    );
     final conversations = List<ConversationRecord>.of(source)
       ..[index] = chat.copyWith(messages: _OwnedChatHistory(rows));
     _snapshot = _snapshot.copyWith(conversations: conversations);

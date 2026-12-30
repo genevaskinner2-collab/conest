@@ -55,8 +55,20 @@ final class _EditHistory {
   });
 }
 
+// A receipt may reference an edit or reaction. A single ID index handles
+// deduplication and gives the next display position for either event kind.
+sealed class _TimelineEvent {
+  int get _after;
+}
+
+final class _HiddenEvent implements _TimelineEvent {
+  _HiddenEvent(this._after);
+  @override
+  final int _after;
+}
+
 /// A message-like event as the UI shows it.
-class MatrixTimelineItem {
+class MatrixTimelineItem implements _TimelineEvent {
   MatrixTimelineItem({
     required this.eventId,
     required this.sender,
@@ -121,9 +133,10 @@ class MatrixTimelineItem {
   /// Changes whenever visible message content is replaced or redacted.
   int get contentRevision => _contentRevision;
   int _contentRevision = 0;
-  // Signed positions never move, including while a whole page of older
-  // messages is being assembled before its single insertion.
+  // Signed positions never move as history grows at either end.
   int _position = 0;
+  @override
+  int get _after => _position + 1;
 
   /// Reaction key → senders.
   final Map<String, Set<String>> reactions = {};
@@ -139,23 +152,30 @@ final class _Reaction extends LinkedListEntry<_Reaction> {
 }
 
 class MatrixTimeline {
-  final List<MatrixTimelineItem> _items = [];
-  final Map<String, MatrixTimelineItem> _byId = {};
-  int _prepended = 0;
+  // Both ends grow by appending. Negative signed positions address the
+  // earlier pages in delivery order, starting at -1.
+  final List<MatrixTimelineItem> _older = [];
+  final List<MatrixTimelineItem> _newer = [];
+  final _events = <String, _TimelineEvent>{};
 
   final _threads = <String, MatrixThread>{};
   MatrixThread? thread(String root) => _threads[root];
 
   // Signed positions remain stable while sync appends or history prepends.
   // Search can process a bounded window without copying the entire room.
-  int get oldestPosition => -_prepended;
-  int get newestPosition => _items.length - _prepended - 1;
-  MatrixTimelineItem atPosition(int position) => _items[position + _prepended];
-  int? positionOf(String eventId) => _byId[eventId]?._position;
+  int get oldestPosition => -_older.length;
+  int get newestPosition => _newer.length - 1;
+  MatrixTimelineItem atPosition(int position) =>
+      position < 0 ? _older[-position - 1] : _newer[position];
+  int? positionOf(String eventId) => this[eventId]?._position;
 
   /// Existing searchable fields changed, independently of newly added rows.
   int get searchRevision => _searchRevision;
   int _searchRevision = 0;
+
+  /// New IDs include hidden reactions and quote targets. An overlapping
+  /// page can also redact an existing message or edit without adding an ID.
+  int get displayRevision => _events.length + _searchRevision;
 
   // Null until any membership event exists. A join that becomes a bubble
   // changes the grouping inside otherwise stable history.
@@ -176,12 +196,14 @@ class MatrixTimeline {
   final _pendingRedactions = <String>{};
   final _pendingReactions =
       <String, List<({String id, String key, String sender})>>{};
-  final Set<String> _seen = {};
 
   /// Oldest first.
-  List<MatrixTimelineItem> get items => List.unmodifiable(_items);
+  List<MatrixTimelineItem> get items => List.unmodifiable(_inOrder);
 
-  bool get isEmpty => _items.isEmpty;
+  Iterable<MatrixTimelineItem> get _inOrder =>
+      _older.isEmpty ? _newer : _older.reversed.followedBy(_newer);
+
+  bool get isEmpty => _older.isEmpty && _newer.isEmpty;
 
   /// Refresh the room view's index in place when its grouping still fits.
   /// Each open view owns its own index, never retained by the timeline.
@@ -200,65 +222,71 @@ class MatrixTimeline {
     return rows;
   }
 
-  /// Inbox previews need just the newest displayable item, even in a room
-  /// with many older pages. Keep the mutable list inside the timeline.
+  // A signed cursor can resume at the next older page if so far the room
+  // has only joins. Later joins do not invalidate a visible message.
+  int? _previewPosition;
+
   MatrixTimelineItem? lastVisible({required bool showMembership}) {
-    for (var index = _items.length - 1; index >= 0; index--) {
-      final item = _items[index];
-      if (showMembership || item.kind != MatrixItemKind.membership) return item;
+    if (showMembership || _membershipLayout == null) {
+      return _newer.lastOrNull ?? _older.firstOrNull;
     }
+    var position = _previewPosition ?? newestPosition;
+    while (position >= oldestPosition) {
+      final item = atPosition(position);
+      if (item.kind != MatrixItemKind.membership) {
+        _previewPosition = position;
+        return item;
+      }
+      position--;
+    }
+    _previewPosition = position;
     return null;
   }
 
   Iterable<String> visibleBodies({required bool showMembership}) sync* {
-    for (final item in _items) {
+    for (final item in _inOrder) {
       if (showMembership || item.kind != MatrixItemKind.membership) {
         yield item.body;
       }
     }
   }
 
-  MatrixTimelineItem? operator [](String eventId) => _byId[eventId];
+  MatrixTimelineItem? operator [](String eventId) {
+    final event = _events[eventId];
+    return event is MatrixTimelineItem ? event : null;
+  }
+
+  /// Older pages cannot restore a known reaction, edit or redacted event.
+  bool mayLoadQuote(String id) =>
+      id.length <= 255 &&
+      MatrixTimelineItem._threadId(id) &&
+      !_events.containsKey(id) &&
+      !_pendingRedactions.contains(id);
 
   /// A saved message or replacement must not resurface after its
   /// redaction arrived over live sync or an independent history page.
-  bool allowsCachedMessage(String id) =>
-      !_pendingRedactions.contains(id) &&
-      (!_seen.contains(id) ||
-          _edits.containsKey(id) ||
-          _byId.containsKey(id) && _byId[id]?.kind != MatrixItemKind.redacted);
+  bool allowsCachedMessage(String id) {
+    if (_pendingRedactions.contains(id)) return false;
+    final event = _events[id];
+    return event == null ||
+        _edits.containsKey(id) ||
+        event is MatrixTimelineItem && event.kind != MatrixItemKind.redacted;
+  }
 
   /// Adds newer events (sync) in order.
   void appendAll(Iterable<Map<String, dynamic>> events) {
     for (final event in events) {
-      _add(event, appendTo: _items, older: false);
+      _add(event, older: false);
     }
   }
 
   /// Adds a page of older events, as `/messages` returns them (newest
   /// first).
   void prependPage(Iterable<Map<String, dynamic>> newestFirst) {
-    // The service supplies a materialized page. Resolve relationships and
-    // duplicates in delivery order, reversing only the accepted display
-    // items. Shift the loaded history once instead of once per event.
-    // A lazy producer can inspect the timeline between yields.
-    final page = newestFirst is List ? <MatrixTimelineItem>[] : null;
-    try {
-      for (final event in newestFirst) {
-        _add(event, appendTo: page, older: true);
-      }
-    } finally {
-      // Keep any rows already in the ID index if the input throws.
-      if (page != null && page.isNotEmpty) {
-        // insertAll would materialize another list for page.reversed.
-        for (var i = 0, j = page.length - 1; i < j; i++, j--) {
-          final item = page[i];
-          page[i] = page[j];
-          page[j] = item;
-        }
-        _items.insertAll(0, page);
-        _prepended += page.length;
-      }
+    // Resolve relations and publish each accepted event in delivery order.
+    // Earlier events never shift the rest of the loaded history.
+    for (final event in newestFirst) {
+      _add(event, older: true);
     }
   }
 
@@ -284,11 +312,7 @@ class MatrixTimeline {
     return false;
   }
 
-  void _add(
-    Map<String, dynamic> event, {
-    required List<MatrixTimelineItem>? appendTo,
-    required bool older,
-  }) {
+  void _add(Map<String, dynamic> event, {required bool older}) {
     final eventId = event['event_id'];
     final type = event['type'];
     if (eventId is! String || eventId.trim().isEmpty || type is! String) return;
@@ -305,9 +329,9 @@ class MatrixTimeline {
             type == 'm.sticker' ||
             type == 'm.room.encrypted') &&
         _removedCopy(event, eventId);
-    if (!_seen.add(eventId)) {
+    if (_events.containsKey(eventId)) {
       if (!removed) return;
-      final item = _byId[eventId];
+      final item = this[eventId];
       final edit = _edits[eventId];
       if ((item == null && (edit == null || type == 'm.sticker')) ||
           item?.kind == MatrixItemKind.membership) {
@@ -320,6 +344,7 @@ class MatrixTimeline {
       }
       return;
     }
+    final position = older ? oldestPosition : newestPosition + 1;
     final redacted = _pendingRedactions.remove(eventId) || removed;
     final reactions = _pendingReactions.remove(eventId);
     final relation = content is Map<String, dynamic>
@@ -333,6 +358,7 @@ class MatrixTimeline {
         : null;
 
     if (type == 'm.room.redaction') {
+      _events[eventId] = _HiddenEvent(position);
       _discardEdits(eventId);
       final targetId =
           event['redacts'] ??
@@ -341,6 +367,7 @@ class MatrixTimeline {
       return;
     }
     if (type == 'm.reaction') {
+      _events[eventId] = _HiddenEvent(position);
       _discardEdits(eventId);
       if (redacted ||
           target is! String ||
@@ -350,10 +377,10 @@ class MatrixTimeline {
       final key = relation['key'];
       final sender = event['sender'];
       if (key is! String || sender is! String) return;
-      final item = _byId[target];
+      final item = this[target];
       if (item != null) {
         _applyReaction(item, eventId, key, sender);
-      } else if (!_seen.contains(target)) {
+      } else if (!_events.containsKey(target)) {
         _pendingReactions.putIfAbsent(target, () => []).add((
           id: eventId,
           key: key,
@@ -363,6 +390,7 @@ class MatrixTimeline {
       return;
     }
     if (type == 'm.room.message' && relType == 'm.replace') {
+      _events[eventId] = _HiddenEvent(position);
       _discardEdits(eventId);
       // A redaction can precede both the edit and the original in history.
       if (redacted) return;
@@ -389,19 +417,18 @@ class MatrixTimeline {
     }
     final item = _itemFor(event, eventId, type);
     if (item == null) {
+      _events[eventId] = _HiddenEvent(position);
       _discardEdits(eventId);
       return;
     }
-    _byId[eventId] = item;
-    item._position = older
-        ? -_prepended - (appendTo?.length ?? 0) - 1
-        : _items.length - _prepended;
+    _events[eventId] = item;
+    item._position = older ? position - 1 : position;
     if (item.kind == MatrixItemKind.membership) _membershipLayout ??= Object();
-    if (appendTo == null) {
-      _items.insert(0, item);
-      _prepended++;
+    if (older) {
+      _older.add(item);
     } else {
-      appendTo.add(item);
+      _newer.add(item);
+      if (item.kind != MatrixItemKind.membership) _previewPosition = null;
     }
     if (redacted || item.kind == MatrixItemKind.redacted) {
       item._threadRoot = null;
@@ -440,11 +467,11 @@ class MatrixTimeline {
     int timestamp,
     Map<String, dynamic> replacement,
   ) {
-    final item = _byId[target];
+    final item = this[target];
     // Keep the previous lower timestamp bound for eligible replacements.
     if (timestamp < -1 || _pendingRedactions.contains(target)) return;
     if (item == null) {
-      if (_seen.contains(target)) return;
+      if (_events.containsKey(target)) return;
     } else if (item.kind == MatrixItemKind.redacted || item.sender != sender) {
       return;
     }
@@ -453,7 +480,7 @@ class MatrixTimeline {
       target: target,
       sender: sender,
       timestamp: timestamp,
-      order: _seen.length,
+      order: _events.length,
       content: _parse(replacement, isReply: _replyTarget(replacement) != null),
     );
     final history = _history.putIfAbsent(target, _EditHistory.new);
@@ -468,7 +495,7 @@ class MatrixTimeline {
     final visible = history.candidates.last.id == edit.id;
     history.candidates.remove(edit);
     if (history.candidates.isEmpty) _history.remove(edit.target);
-    final item = _byId[edit.target];
+    final item = this[edit.target];
     if (visible && item != null) _showVersion(item, history);
   }
 
@@ -482,6 +509,7 @@ class MatrixTimeline {
         : history.original!;
     if (wasMembership != (item.kind == MatrixItemKind.membership)) {
       _membershipLayout = Object();
+      _previewPosition = null;
     }
   }
 
@@ -512,11 +540,12 @@ class MatrixTimeline {
 
   void _redact(String targetId) {
     _discardEdits(targetId);
-    final item = _byId[targetId];
+    final item = this[targetId];
     if (item != null) {
       if (item.kind == MatrixItemKind.redacted) return;
       if (item.kind == MatrixItemKind.membership) {
         _membershipLayout = Object();
+        _previewPosition = null;
       }
       _searchRevision++;
       item._contentRevision++;
@@ -559,7 +588,7 @@ class MatrixTimeline {
       if (events.isNotEmpty) return;
       _reactionGroups.remove(reaction.group);
       final (itemId, key, sender) = reaction.group;
-      final reactions = _byId[itemId]?.reactions;
+      final reactions = this[itemId]?.reactions;
       final senders = reactions?[key];
       senders?.remove(sender);
       if (senders?.isEmpty == true) reactions?.remove(key);
@@ -776,7 +805,7 @@ class MatrixTimeline {
 final class MatrixTimelineRows {
   MatrixTimelineRows._(this._timeline, this._showMembership)
     : _layout = _timeline._membershipLayout,
-      _origin = -_timeline._prepended,
+      _origin = _timeline.oldestPosition,
       _ends = _timeline._membershipLayout == null ? null : ListQueue<int>();
 
   final MatrixTimeline _timeline;
@@ -792,20 +821,58 @@ final class MatrixTimelineRows {
 
   int get length => _ends?.length ?? _older + _newer;
 
-  MatrixTimelineItem _item(int position) =>
-      _timeline._items[_timeline._prepended + position];
-
   int _end(int row) {
     RangeError.checkValidIndex(row, this, 'row', length);
     return _ends?.elementAt(row) ?? row - _older;
   }
 
-  MatrixTimelineItem operator [](int row) => _item(_end(row));
+  MatrixTimelineItem operator [](int row) => _timeline.atPosition(_end(row));
 
   /// Resolve an exact, displayed event without scanning a room or treating
   /// a hidden or collapsed membership as a neighbouring message.
   int? rowForPosition(int position) {
     if (position < -_older || position >= _newer) return null;
+    final row = _lowerBound(position);
+    return row < length && _end(row) == position ? row : null;
+  }
+
+  /// Follow a mounted row as sync shifts its list index. A group uses its
+  /// original anchor even when new membership events extend either end.
+  int? rowForAnchor(MatrixTimelineItem anchor) {
+    final position = anchor._position;
+    if (position < -_older ||
+        position >= _newer ||
+        !identical(anchor, _timeline.atPosition(position))) {
+      return null;
+    }
+    if (anchor.kind != MatrixItemKind.membership) {
+      return rowForPosition(position);
+    }
+    if (!_showMembership) return null;
+    final row = _lowerBound(position);
+    if (row >= length || this[row].kind != MatrixItemKind.membership) {
+      return null;
+    }
+    return identical(membershipAt(row).anchor, anchor) ? row : null;
+  }
+
+  /// Resolve an exact receipt in event order, even after pagination.
+  /// Hidden membership rows can be skipped in one binary search.
+  MatrixTimelineItem? firstUnreadAfter(String eventId, String owner) {
+    final start = _timeline._events[eventId]?._after;
+    if (start == null || start < -_older || start >= _newer) return null;
+    for (var row = _lowerBound(start); row < length; row++) {
+      final item = this[row];
+      if (item.sender != owner &&
+          item.kind != MatrixItemKind.redacted &&
+          item.kind != MatrixItemKind.membership) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  int _lowerBound(int position) {
     final ends = _ends;
     if (ends == null) return position + _older;
     var low = 0;
@@ -820,7 +887,7 @@ final class MatrixTimelineRows {
         high = mid;
       }
     }
-    return null;
+    return low;
   }
 
   /// Lazy and fixed to the group as drawn. A collapsed summary only needs
@@ -828,38 +895,44 @@ final class MatrixTimelineRows {
   ({MatrixTimelineItem anchor, Iterable<MatrixTimelineItem> items})
   membershipAt(int row) {
     final end = _end(row);
-    if (!_showMembership || _item(end).kind != MatrixItemKind.membership) {
+    if (!_showMembership ||
+        _timeline.atPosition(end).kind != MatrixItemKind.membership) {
       throw StateError('Expected a membership row');
     }
     final start = row == 0 ? -_older : _end(row - 1) + 1;
     // Keep the same expansion key when either end of this run grows.
     // Its member nearest the original page stays in place.
     return (
-      anchor: _item(_origin.clamp(start, end).toInt()),
-      items: Iterable.generate(end - start + 1, (i) => _item(start + i)),
+      anchor: _timeline.atPosition(_origin.clamp(start, end).toInt()),
+      items: Iterable.generate(
+        end - start + 1,
+        (i) => _timeline.atPosition(start + i),
+      ),
     );
   }
 
   void _refresh() {
-    final older = _timeline._prepended;
-    final newer = _timeline._items.length - older;
+    final older = _timeline._older.length;
+    final newer = _timeline._newer.length;
     final ends = _ends;
     if (ends != null) {
       for (var i = _newer; i < newer; i++) {
-        if (_item(i).kind == MatrixItemKind.membership) {
+        if (_timeline.atPosition(i).kind == MatrixItemKind.membership) {
           if (!_showMembership) continue;
           if (ends.isNotEmpty &&
-              _item(ends.last).kind == MatrixItemKind.membership) {
+              _timeline.atPosition(ends.last).kind ==
+                  MatrixItemKind.membership) {
             ends.removeLast();
           }
         }
         ends.addLast(i);
       }
       for (var i = -_older - 1; i >= -older; i--) {
-        if (_item(i).kind == MatrixItemKind.membership &&
+        if (_timeline.atPosition(i).kind == MatrixItemKind.membership &&
             (!_showMembership ||
                 ends.isNotEmpty &&
-                    _item(ends.first).kind == MatrixItemKind.membership)) {
+                    _timeline.atPosition(ends.first).kind ==
+                        MatrixItemKind.membership)) {
           // Extending the first group leaves its last event unchanged.
           continue;
         }

@@ -63,6 +63,50 @@ void main() {
     },
   );
 
+  test('M45 frame direction and both wire sizes bound admission', () {
+    final mode = Platform.environment['CONEST_MESH_FRAME_NATIVE'];
+    if (mode != null) expect(MeshOwner.isFrameNative, mode == '1');
+    const limit = MeshOwner.maxEnvelopeBytes;
+    for (var flags = 0; flags < 256; flags++) {
+      for (final (wire, received) in [
+        (limit, 0),
+        (limit + 1, 0),
+        (0, 0),
+        (1, -1),
+        (limit, 1),
+        (1, limit),
+        (1, limit + 1),
+      ]) {
+        final actual = MeshOwner.forwardFrame(
+          sealed: flags & 1 != 0,
+          supported: flags & 2 != 0,
+          addressed: flags & 4 != 0,
+          recipientMatches: flags & 8 != 0,
+          toSender: flags & 16 != 0,
+          fromSender: flags & 32 != 0,
+          returnEndpoint: flags & 64 != 0,
+          hintsEmpty: flags & 128 != 0,
+          wire: wire,
+          received: received,
+        );
+        final expected = switch (flags) {
+          47 || 111 || 175 || 239
+              when wire > 0 &&
+                  wire <= limit &&
+                  received >= 0 &&
+                  received <= limit =>
+            (reply: false, bytes: max(wire, received)),
+          207 when wire > 0 && wire <= limit && received == 0 => (
+            reply: true,
+            bytes: wire,
+          ),
+          _ => null,
+        };
+        expect(actual, expected, reason: 'flags=$flags sizes=$wire/$received');
+      }
+    }
+  });
+
   test(
     'M45 holder admission checks both directions against current membership',
     () {

@@ -413,6 +413,54 @@ pub unsafe extern "C" fn conest_telegram_dialogs_v1(
     }
 }
 
+/// Verify two message identities and a server retry decision.
+///
+/// # Safety
+/// Caller provides 21 aligned, initialized, readable i64 words for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_retry_v1(input: *const i64, words: usize) -> u8 {
+    if words != 21 || input.is_null() || !input.is_aligned() {
+        return 0;
+    }
+    // SAFETY: count and alignment checked, initialized storage supplied by caller.
+    let row = unsafe { &*input.cast::<[i64; 21]>() };
+    u8::from(conest_core::telegram::retry(row))
+}
+
+/// Plan a complete TDLib position snapshot or a single list delta.
+///
+/// # Safety
+/// Caller provides a readable, aligned input of three i64 words per row
+/// and a separate, exclusive byte per row in the output, for both sets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_positions_v1(
+    input: *const i64,
+    prior: usize,
+    next: usize,
+    replace: u8,
+    out: *mut u8,
+) -> i32 {
+    use conest_core::telegram::{MAX_POSITIONS, positions};
+    if prior > MAX_POSITIONS
+        || next > MAX_POSITIONS
+        || prior + next == 0
+        || replace > 1
+        || input.is_null()
+        || !input.is_aligned()
+        || out.is_null()
+    {
+        return -1;
+    }
+    // SAFETY: lengths and alignment checked, independent buffers per contract.
+    let (old, fresh, actions) = unsafe {
+        let total = prior + next;
+        let rows = std::slice::from_raw_parts(input.cast::<[i64; 3]>(), total);
+        let (old, fresh) = rows.split_at(prior);
+        (old, fresh, std::slice::from_raw_parts_mut(out, total))
+    };
+    positions(old, fresh, replace == 1, actions).map_or(-1, |n| n as i32)
+}
+
 /// Check the old and resumed composer, without copying private text.
 ///
 /// # Safety
@@ -523,6 +571,52 @@ pub extern "C" fn conest_telegram_delivery_v1(
         state,
         early,
     ) as i32
+}
+
+/// Decide how to reconcile one TDLib preview or send update.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_telegram_message_update_v1(
+    kind: u8,
+    destination: i64,
+    chat: i64,
+    id: i64,
+    local_id: i64,
+    state: u8,
+    context: u8,
+) -> u8 {
+    conest_core::telegram::message_update(kind, destination, chat, id, local_id, state, context)
+}
+
+/// Plan one permanent TDLib deletion. Returns the new preview action.
+///
+/// # Safety
+/// Caller provides an aligned, initialized, exclusively held buffer of
+/// `rows + count` IDs and a separate writable buffer of `rows` actions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_deletions_v1(
+    input: *mut i64,
+    rows: usize,
+    count: usize,
+    preview: i64,
+    notices: u8,
+    out: *mut u8,
+) -> i32 {
+    if rows > HISTORY_WINDOW
+        || !(1..=conest_core::telegram::DELETION_BATCH).contains(&count)
+        || notices > 1
+        || input.is_null()
+        || !input.is_aligned()
+        || out.is_null()
+    {
+        return -1;
+    }
+    // SAFETY: checked counts and caller-guaranteed ranges above.
+    let (keys, ids, actions) = unsafe {
+        let (keys, ids) = std::slice::from_raw_parts_mut(input, rows + count).split_at_mut(rows);
+        (keys, ids, std::slice::from_raw_parts_mut(out, rows))
+    };
+    conest_core::telegram::deletions(keys, ids, preview, notices == 1, actions)
+        .map_or(-1, i32::from)
 }
 
 /// Current Telegram content movement permissions.
@@ -1117,6 +1211,44 @@ pub unsafe extern "C" fn conest_telegram_view_suffix_v1(extension: *const u8, le
     u8::from(conest_core::telegram::view_suffix(suffix))
 }
 
+/// Check volume space for a Telegram document and outstanding transfers.
+///
+/// # Safety
+/// Caller provides an aligned array of rows initialized triples of i64
+/// (file, size, bytes on disk), or null when rows is zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_download_budget_v1(
+    file: i64,
+    bytes: i64,
+    free: i64,
+    total: i64,
+    reserve: u8,
+    input: *const i64,
+    rows: usize,
+) -> u8 {
+    use conest_core::telegram::{MAX_TRANSFERS, download_budget};
+    if reserve > 1 || rows >= MAX_TRANSFERS {
+        return 0;
+    }
+    let active = if rows == 0 {
+        &[]
+    } else {
+        if input.is_null() || !input.is_aligned() {
+            return 0;
+        }
+        // SAFETY: count and alignment checked, initialized rows guaranteed by caller.
+        unsafe { std::slice::from_raw_parts(input.cast::<[i64; 3]>(), rows) }
+    };
+    u8::from(download_budget(
+        file,
+        bytes,
+        free,
+        total,
+        reserve != 0,
+        active,
+    ))
+}
+
 /// Approve a bounded viewing copy. The extension is ASCII without a dot.
 ///
 /// # Safety
@@ -1190,6 +1322,48 @@ pub unsafe extern "C" fn conest_telegram_audio_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_updates_reject_foreign_and_malformed_replies() {
+        let plan = conest_telegram_message_update_v1;
+        assert_eq!(plan(0, 2, 3, 4, 0, 0, 0), 0);
+        assert_eq!(plan(1, 2, 2, 4, 5, 1, 3), 15);
+        assert_eq!(plan(1, 2, 2, 4, 5, 255, 0), 0);
+        assert_eq!(plan(1, 2, 2, 4, 5, 1, 255), 0);
+        assert_eq!(plan(2, 2, 2, 4, 5, 3, 1), 3);
+    }
+
+    #[test]
+    fn deletions_accept_preview_only_and_reject_invalid_buffers() {
+        let mut ids = [9, -11, 12, 11, 9];
+        let mut actions = [0; 3];
+        let input = ids.as_mut_ptr();
+        let out = actions.as_mut_ptr();
+        // SAFETY: each range is valid or rejected before access.
+        unsafe {
+            assert_eq!(conest_telegram_deletions_v1(input, 3, 2, -11, 1, out), 3);
+            assert_eq!(actions, [2, 1, 0]);
+            assert_eq!(conest_telegram_deletions_v1(input, 0, 1, 9, 1, out), 2);
+            assert_eq!(conest_telegram_deletions_v1(input, 0, 0, 9, 1, out), -1);
+            assert_eq!(
+                conest_telegram_deletions_v1(input, 3, usize::MAX, 9, 1, out),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_deletions_v1(input, usize::MAX, 2, 9, 1, out),
+                -1
+            );
+            assert_eq!(conest_telegram_deletions_v1(input, 3, 2, 9, 2, out), -1);
+            assert_eq!(
+                conest_telegram_deletions_v1(input, 3, 2, 9, 0, std::ptr::null_mut()),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_deletions_v1(std::ptr::null_mut(), 3, 2, 9, 0, out),
+                -1
+            );
+        }
+    }
 
     #[test]
     fn video_note_grant_does_not_change_legacy_mask() {
@@ -1387,6 +1561,48 @@ mod tests {
     }
 
     #[test]
+    fn retry_requires_both_rows_and_all_conditions() {
+        let row = [9, 4, 3, 10, 0, 7, 42, 100, 3];
+        let mut input = [0; 21];
+        input[..9].copy_from_slice(&row);
+        input[9..18].copy_from_slice(&row);
+        input[20] = 1;
+        let check = conest_telegram_retry_v1;
+        let words = input.as_ptr();
+        // SAFETY: initialized input or rejected before dereferencing.
+        unsafe {
+            assert_eq!(check(words, 21), 1);
+            assert_eq!(check(words, 22), 0);
+            assert_eq!(check(words, 20), 0);
+            assert_eq!(check(std::ptr::null(), 21), 0);
+            assert_eq!(check(words.cast::<u8>().add(1).cast(), 21), 0);
+        }
+    }
+
+    #[test]
+    fn positions_require_bounded_independent_arrays_and_exact_mode() {
+        let input = [0, 5, 1, -1, 6, 0];
+        let rows = input.as_ptr();
+        let mut actions = [0; 2];
+        let out = actions.as_mut_ptr();
+        let plan = conest_telegram_positions_v1;
+        // SAFETY: complete arrays or rejected before dereferencing.
+        unsafe {
+            assert_eq!(plan(rows, 1, 1, 1, out), 2);
+            assert_eq!(actions, [0, 1]);
+            assert_eq!(plan(rows, 1, 1, 0, out), 1);
+            assert_eq!(actions[0], 1);
+            assert_eq!(plan(rows, 1, 1, 2, out), -1);
+            assert_eq!(plan(rows, 0, 0, 1, out), -1);
+            assert_eq!(plan(rows, usize::MAX, 1, 1, out), -1);
+            assert_eq!(plan(rows, 1, 67, 1, out), -1);
+            assert_eq!(plan(std::ptr::null(), 1, 1, 1, out), -1);
+            assert_eq!(plan(rows, 1, 1, 1, std::ptr::null_mut()), -1);
+            assert_eq!(plan(rows.cast::<u8>().add(1).cast(), 1, 1, 1, out), -1);
+        }
+    }
+
+    #[test]
     fn draft_resume_requires_the_full_pair_and_both_grants() {
         let row = [1, 2, 1, 2, 1, 2, 1, 2, 10, 3];
         // SAFETY: initialized aligned row or rejected before dereference.
@@ -1513,6 +1729,26 @@ mod tests {
                 -1
             );
         }
+    }
+
+    #[test]
+    fn downloads_read_only_bounded_numeric_transfer_rows() {
+        let data = [1i64, 200, 150, 2, 50, 0];
+        let check = |input, rows, reserve, free| {
+            // SAFETY: initialized triples or invalid inputs rejected before access.
+            unsafe {
+                conest_telegram_download_budget_v1(3, 20, free, 1024 << 20, reserve, input, rows)
+            }
+        };
+        let room = (128 << 20) + 120;
+        assert_eq!(check(data.as_ptr(), 2, 1, room), 1);
+        assert_eq!(check(data.as_ptr(), 2, 1, room - 1), 0);
+        assert_eq!(check(std::ptr::null(), 0, 0, room), 1);
+        assert_eq!(check(std::ptr::null(), 1, 0, room), 0);
+        assert_eq!(check(data.as_ptr().wrapping_byte_add(1), 2, 1, room), 0);
+        assert_eq!(check(data.as_ptr(), 2, 2, room), 0);
+        assert_eq!(check(data.as_ptr(), 2000, 1, room), 0);
+        assert_eq!(check(data.as_ptr(), usize::MAX, 1, room), 0);
     }
 
     #[test]

@@ -100,21 +100,6 @@ final class TelegramHistoryMedia extends ChangeNotifier {
     }
   }
 
-  /// Debit outstanding transfers against the same target volume. Recheck
-  /// space for any Android viewing copy separately on the cache volume.
-  bool _fits(StorageCapacity? storage, TgFile file, bool reserve) {
-    if (storage == null) return false;
-    var needed = file.size;
-    for (final other in _client.activeDownloads) {
-      if (other.id == file.id || other.size <= 0) return false;
-      final remaining = other.size - other.downloadedBytes.clamp(0, other.size);
-      if (remaining > storage.freeBytes - needed) return false;
-      needed += remaining;
-    }
-    return storage.freeBytes - needed >= 128 << 20 &&
-        storage.canAllocate(needed, reserveFraction: reserve ? 0.1 : 0);
-  }
-
   /// A download tap cannot turn into a presentation, even if a different
   /// chat finished downloading this file while getMessage was pending.
   Future<TgMessage?> select(
@@ -174,21 +159,18 @@ final class TelegramHistoryMedia extends ChangeNotifier {
       }
       if (document) {
         final storage = await capacity(_client.filesDirectory);
-        if (!active() || !_fits(storage, file, reserve)) return null;
+        if (!active() || !_client._transfers.fits(storage, file, reserve)) {
+          return null;
+        }
       }
       // Never restart a shared transfer with a different range.
-      if (_client.files[file.id]?.downloading == true) return null;
+      if (_client._transfers.busy(file.id)) return null;
       final answer = await _client._downloadFile(file, limit: file.size);
       if (!_view.current ||
           !stillCurrent() ||
           answer['@type'] != 'file' ||
           tdDecimalInt(answer['id']) != file.id) {
         return null;
-      }
-      // updateFile may have arrived first. An older response must not
-      // replace newer progress or a completed download.
-      if (active() && answer['local'] is Map) {
-        _observe(file.withProgress(answer));
       }
       return fresh;
     } catch (_) {

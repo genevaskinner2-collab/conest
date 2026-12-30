@@ -1,11 +1,12 @@
 """Synthetic reports for the nonpromoting quick evidence audit."""
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import chdir, redirect_stdout, redirect_stderr
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from . import nightly_evidence as audit
@@ -29,6 +30,57 @@ def fresh(value, number):
     return f"device-{number}-{value}" if value in DEVICES else value
 
 
+def add_burst_files(reports, route):
+    """Replace the baseline fixture's counts with the writer's file records."""
+    data_route = sorted(audit.ROUTES.get(route, {"lanDirect"}))[0]
+    ids = {row["deviceId"] for row in reports.values()}
+    chats = {}
+    for row in reports.values():
+        row["fileTimingSchema"] = 1
+        for chat in row["chats"]:
+            chat["messages"] = [m for m in chat["messages"] if not m.get("file")]
+            if "contact" in chat:
+                chat["contact"] = chat["deviceId"].rsplit("-", 1)[-1]
+            chats[row["deviceId"], chat.get("deviceId")] = chat
+    for row in reports.values():
+        author = row["deviceId"]
+        steps = {step["step"]: step for step in row["steps"]}
+        for chat in row["chats"]:
+            group = "group" in chat
+            peers = ids - {author} if group else {chat["deviceId"]}
+            prefix = "burst group file" if group else "burst file"
+            target = chat.get("group") or chat["contact"]
+            for mib in (1, 10, 50):
+                size = mib << 20
+                step = steps[f"{prefix} {target} {size}"]
+                if group and (route in ("matrix", "nostr", "deltaChat") or
+                              (route == "conestRelay" and mib == 50)):
+                    step["result"] = f"skipped: {route} cannot carry group files of this size"
+                    continue
+                if not group and route not in ("all", "iroh") and mib == 50:
+                    step["result"] = "skipped: over the size the routes in use carry"
+                    continue
+                common = dict(id=f"{author}-{target}-{size}", file=f"lab-{size}.bin", bytes=size)
+                if group:
+                    common["fileAuthorDeviceId"] = author
+                    step["result"] = common["id"]
+                outgoing = dict(common, outbound=True, state="delivered",
+                                fileTimingClockQuality="sender-local-wall-clock",
+                                fileConfirmationExpected=len(peers), fileConfirmationsMs=[90] * len(peers))
+                if group:
+                    outgoing.update(recipients=dict.fromkeys(peers, "delivered"),
+                                    groupFileReceipts={p: dict(senderReceiptMs=90) for p in peers})
+                else:
+                    outgoing["traces"] = [dict(mark="confirmed", device=chat["deviceId"],
+                                               senderReceiptMs=90, route=data_route)]
+                chat["messages"].append(outgoing)
+                for peer in peers:
+                    item = dict(common, outbound=False, available=True, fileCompletionMs=60)
+                    if group:
+                        item["verifiedDataRoute"] = data_route
+                    chats[peer, None if group else author]["messages"].append(item)
+
+
 def scenario(label, number):
     route, order, kind = label.split('-')
     sequence = DEVICES if order == "normal" else DEVICES[::-1]
@@ -38,6 +90,8 @@ def scenario(label, number):
     reports = {}
     for index, device in enumerate(sequence):
         row = reports[device] = fresh(fixtures[device], number)
+        row.setdefault("calls", [])
+        row.setdefault("timings", [])
         row.update(build=BUILD, name=f"lab-{device}", onlyTransport=None if route == "all" else route,
                    pairedAfterInviteMs={f"lab-{i+1}": 100 for i in range(index)},
                    startedAt=start.isoformat(), finishedAt=(start + timedelta(minutes=6)).isoformat())
@@ -63,6 +117,8 @@ def scenario(label, number):
                               timingBatches=4, dispatcherListenerChanged=False,
                               current=dict(dispatcherListener=True, hasRenderView=True,
                                            firstFrameRasterized=True)))
+    if kind == "burst":
+        add_burst_files(reports, route)
     return reports
 
 
@@ -103,6 +159,11 @@ class NightlyEvidenceTest(unittest.TestCase):
         self.assertFalse(result['releaseQualified'])
         self.assertEqual(result['quickComparison'], 'UNVERIFIED')
         self.assertEqual(tuple(result['scenarios']), audit.LABELS)
+        for label, completed, skipped in (("all-normal-burst", 36, 0), ("iroh-normal-burst", 36, 0),
+                                          ("conestRelay-normal-burst", 24, 9),
+                                          ("matrix-normal-burst", 12, 15)):
+            self.assertEqual(result['scenarios'][label]['files'],
+                             dict(completedCopies=completed, skippedSteps=skipped))
         for row in result['scenarios'].values():
             self.assertEqual(row['deadlineSeconds'], 2700)
             for device in DEVICES:
@@ -132,6 +193,7 @@ class NightlyEvidenceTest(unittest.TestCase):
         cases = [
             (0, "android", lambda r: r.update(build=BUILD[:-1] + "b")),
             (0, "windows", lambda r: r.update(name="lab-linux")),
+            (0, "linux", lambda r: r["steps"].pop(1)),
             (1, "android", lambda r: r["steps"].pop(2)),
             (2, "android", lambda r: r.update(onlyTransport="iroh")),
             (3, "android", lambda r: r["chats"][0]["messages"][0]["traces"][0].update(route="lanDirect")),
@@ -156,6 +218,106 @@ class NightlyEvidenceTest(unittest.TestCase):
         self.assertTrue(self.observe()['observationsPassed'])
         self.change(3, "linux", lambda r: r.update(pairedAfterInviteMs={"lab-1": 15001}))
         self.assertGreater(self.observe()['scenarios'][audit.LABELS[3]]["missedDeadlines"], 0)
+
+    def test_incomplete_group_file_timing_is_separate_from_a_measured_overrun(self):
+        # A completed file and its ACK do not prove the route of its pieces.
+        index = 2
+        sender = self.rows[index, "android"][1]["deviceId"]
+
+        def copy(row):
+            return next(m for m in row["chats"][-1]["messages"] if
+                        m.get("fileAuthorDeviceId") == sender and m["bytes"] == 1 << 20)
+
+        for role in ("linux", "windows"):
+            self.change(index, role, lambda r: copy(r).pop("verifiedDataRoute"))
+        result = self.observe()
+        self.assertFalse(result["observationsPassed"])
+        summary = result["scenarios"][audit.LABELS[index]]
+        self.assertEqual(summary["missingTimings"], 1)
+        self.assertEqual(summary["unverifiedGroupFileRoutes"], 2)
+        self.assertEqual(summary["missedDeadlines"], 0)
+        for expected, route in [(0, "conestRelay"), (2, "irohRelay"), (2, "torOnion")]:
+            with self.subTest(route=route):
+                for role in ("linux", "windows"):
+                    self.change(index, role, lambda r: copy(r).update(verifiedDataRoute=route))
+                result = self.observe()
+                summary = result["scenarios"][audit.LABELS[index]]
+                self.assertEqual(summary["unverifiedGroupFileRoutes"], expected)
+                self.assertEqual(result["observationsPassed"], expected == 0)
+
+    def test_file_steps_require_a_confirmed_transfer_to_each_planned_peer_or_a_real_skip(self):
+        def direct(row, outbound):
+            return next(m for m in row["chats"][0]["messages"]
+                        if m.get("file") and m["outbound"] is outbound)
+
+        def group(row):
+            return next(m for m in row["chats"][-1]["messages"] if m.get("file") and m["outbound"])
+
+        def omit_peer(row):
+            item = group(row)
+            peer = next(iter(item["recipients"]))
+            del item["recipients"][peer], item["groupFileReceipts"][peer]
+            item.update(fileConfirmationExpected=1, fileConfirmationsMs=[90])
+
+        def omit_sender(row):
+            row["chats"][0]["messages"].remove(direct(row, True))
+
+        def repeated_copy(row):
+            row["chats"][0]["messages"].append(direct(row, False))
+
+        for change in (omit_peer, omit_sender, repeated_copy,
+                       lambda r: direct(r, False).update(id="old"),
+                       lambda r: direct(r, False).update(available=False),
+                       lambda r: direct(r, False).update(fileCompletionMs=None),
+                       lambda r: direct(r, True).update(fileConfirmationsMs=[]),
+                       lambda r: direct(r, True)["traces"][0].update(route="lanDirect"),
+                       lambda r: group(r).update(fileConfirmationsMs=[90]),
+                       lambda r: next(s for s in r["steps"] if s["step"].startswith(
+                           "burst group file ")).update(result="unrelated")):
+            with self.subTest(change=change):
+                self.change(3, "android", change)
+                self.assertFalse(self.observe()["observationsPassed"])
+        self.change(3, "android", lambda r: None)
+        self.change(4, "windows", lambda r: next(s for s in r["steps"] if
+                    s["step"].startswith("burst group file ")).update(result="skipped: unrelated"))
+        self.assertFalse(self.observe()["observationsPassed"])
+
+    def test_interrupted_checkpoint_keeps_the_last_durable_status_and_allows_retry(self):
+        baseline = self.root / "baseline"
+        baseline.write_text(json.dumps({label: audit.gate.metrics(self.root / str(i))
+                                        for i, label in enumerate(audit.LABELS)}))
+        folder = self.root / "private"
+        audit._journal(["begin", str(folder), BUILD, str(baseline), *audit.LABELS])
+
+        def append(index, build=BUILD, pid=42):
+            audit._journal(["record", str(folder), build, audit.LABELS[index],
+                            f"20261229T120000Z-{pid}-{index}", "0", "600"])
+
+        with chdir(folder):
+            with self.assertRaises(ValueError):
+                append(0, BUILD.replace("412", "413"))
+            append(0)
+            path = folder / "statuses.json"
+            previous = path.read_bytes()
+            with patch.object(Path, "replace", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    append(1)
+            for index in (0, 2):
+                with self.assertRaises(ValueError):
+                    append(index)
+            with self.assertRaises(ValueError):
+                append(1, BUILD.replace("412", "413"))
+            with self.assertRaises(ValueError):
+                append(1, pid=43)
+            pinned = folder / "baseline.json"
+            original = pinned.read_bytes()
+            pinned.write_bytes(original + b"\n")
+            with self.assertRaises(ValueError):
+                append(1)
+            pinned.write_bytes(original)
+            self.assertEqual(path.read_bytes(), previous)
+            append(1)
+            self.assertEqual(tuple(json.loads(path.read_bytes())), audit.LABELS[:2])
 
     def test_partial_group_receipts_and_reused_identities_fail(self):
         def partial(row):

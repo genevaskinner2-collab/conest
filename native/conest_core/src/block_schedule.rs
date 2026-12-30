@@ -408,13 +408,83 @@ pub fn may_hedge(
     }
 }
 
+/// Masks use the caller's source order. Held sources can still own active
+/// requests, and those requests count toward path and provider limits.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowLimits {
+    pub held: u8,
+    pub linked: u8,
+    pub max_paths: u8,
+    pub retained: u8,
+    pub reads_per_account: u8,
+}
+
+impl WindowLimits {
+    fn valid(self, sources: &[Source]) -> bool {
+        (self.held | self.linked | self.retained) >> sources.len() == 0
+            && usize::from(self.max_paths) <= MAX_SOURCES
+            && self.reads_per_account <= MAX_LOAD
+            && sources.iter().enumerate().all(|(index, source)| {
+                let invalid = if source.provider {
+                    self.linked
+                } else {
+                    self.retained
+                };
+                invalid & (1 << index) == 0
+            })
+    }
+
+    fn exclusions(self, sources: &[Source]) -> u8 {
+        let mut excluded = self.held;
+        if self.linked == 0 && self.retained == 0 {
+            return excluded;
+        }
+        let mut active = 0u8;
+        for (index, source) in sources.iter().enumerate() {
+            let bit = 1 << index;
+            if source.load > 0 {
+                active |= self.linked & bit;
+            }
+            if source.load >= self.reads_per_account {
+                excluded |= self.retained & bit;
+            }
+        }
+        // After a downgrade existing paths drain. At the limit only an
+        // already occupied peer may take another request.
+        let count = active.count_ones() as u8;
+        if count > self.max_paths {
+            excluded |= self.linked;
+        } else if count == self.max_paths {
+            excluded |= self.linked & !active;
+        }
+        excluded
+    }
+}
+
 pub fn refill(input: &[Source], capacity: u8, provider_limit: u8) -> Option<Window> {
+    refill_with_limits(input, capacity, provider_limit, WindowLimits::default())
+}
+
+pub fn refill_with_limits(
+    input: &[Source],
+    capacity: u8,
+    provider_limit: u8,
+    limits: WindowLimits,
+) -> Option<Window> {
     let mut provider_slots = remaining(input, capacity, provider_limit)?;
+    if !limits.valid(input) {
+        return None;
+    }
     let mut storage = [Source::default(); MAX_SOURCES];
     let sources = &mut storage[..input.len()];
     sources.copy_from_slice(input);
     let mut window = Window::default();
-    while let Some(index) = next(sources, capacity, provider_slots, 0) {
+    while let Some(index) = next(
+        sources,
+        capacity,
+        provider_slots,
+        limits.exclusions(sources),
+    ) {
         window.picks[window.len] = index as u8;
         window.len += 1;
         sources[index].load += 1;
@@ -440,6 +510,61 @@ mod tests {
     fn full_window_is_round_robin_on_ties() {
         let result = refill(&[source(1.0); 4], 8, 0).unwrap();
         assert_eq!(result.picks(), [0, 1, 2, 3].repeat(8));
+    }
+
+    #[test]
+    fn limited_paths_count_held_work_and_preserve_the_direct_sender() {
+        let mut sources = [source(1.0); 4];
+        let mut limits = WindowLimits {
+            linked: 0b1110,
+            max_paths: 1,
+            ..Default::default()
+        };
+        let picks = |rows: &[Source], limits| {
+            refill_with_limits(rows, 2, 0, limits)
+                .unwrap()
+                .picks()
+                .to_vec()
+        };
+        assert_eq!(picks(&sources, limits), [0, 1, 0, 1]);
+        sources[2].load = 1;
+        assert_eq!(picks(&sources, limits), [0, 0, 2]);
+        limits.held = 1 << 2;
+        assert_eq!(picks(&sources, limits), [0, 0]);
+        sources[1].load = 1;
+        limits.held = 0;
+        assert_eq!(picks(&sources, limits), [0, 0]);
+        limits.max_paths = 2;
+        assert_eq!(picks(&sources, limits), [0, 0, 1, 2]);
+        limits.max_paths = 0;
+        assert_eq!(picks(&sources, limits), [0, 0]);
+    }
+
+    #[test]
+    fn retained_reads_share_the_provider_window_with_draining_relays() {
+        let mut sources = [source(1.0); 3];
+        sources[1].provider = true;
+        sources[2].provider = true;
+        sources[2].load = 2;
+        let mut limits = WindowLimits {
+            held: 0b101,
+            retained: 0b010,
+            reads_per_account: 2,
+            ..Default::default()
+        };
+        let picks = |limit, limits| {
+            refill_with_limits(&sources, 8, limit, limits)
+                .unwrap()
+                .picks()
+                .to_vec()
+        };
+        assert_eq!(picks(4, limits), [1, 1]);
+        assert_eq!(picks(3, limits), [1]);
+        assert_eq!(picks(2, limits), []);
+        limits.reads_per_account = 0;
+        assert_eq!(picks(4, limits), []);
+        limits.held = 1;
+        assert_eq!(picks(4, limits), [2, 2]);
     }
 
     #[test]

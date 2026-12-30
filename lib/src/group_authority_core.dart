@@ -29,6 +29,8 @@ typedef _Native =
 typedef _Decide = int Function(int, int, int, int, int, int, int);
 typedef _DeliveryNative = Int32 Function(Int32);
 typedef _Delivery = int Function(int);
+typedef _RecipientNative = Int32 Function(Int32, Int32, Int32, Int32);
+typedef _Recipient = int Function(int, int, int, int);
 typedef _OwnerNative = Int64 Function(Pointer<Int64>, UintPtr);
 typedef _Owner = int Function(Pointer<Int64>, int);
 typedef _Electorate = ({
@@ -46,6 +48,8 @@ typedef _Authority = ({
   _Decide? admission,
   _Decide admin,
   _Delivery? delivery,
+  _Delivery? identity,
+  _Recipient? recipient,
   _Owner? owner,
   _Owner? mergeAccount,
   _Owner? mergeDevices,
@@ -169,12 +173,45 @@ _Authority? _load() {
             delivery(128) != -1)) {
       throw StateError('Group delivery ABI mismatch');
     }
+    const identitySymbol = 'conest_group_recipient_identity_v1';
+    final identity = library.providesSymbol(identitySymbol)
+        ? library.lookupFunction<_DeliveryNative, _Delivery>(
+            identitySymbol,
+            isLeaf: true,
+          )
+        : null;
+    if (identity != null &&
+        (identity(7) != 1 ||
+            identity(15) != 0 ||
+            identity(63) != 1 ||
+            identity(127) != 0 ||
+            identity(255) != 1 ||
+            identity(23) != -1)) {
+      throw StateError('Group recipient identity ABI mismatch');
+    }
+    const recipientSymbol = 'conest_group_recipient_v1';
+    final recipient = library.providesSymbol(recipientSymbol)
+        ? library.lookupFunction<_RecipientNative, _Recipient>(
+            recipientSymbol,
+            isLeaf: true,
+          )
+        : null;
+    if (recipient != null &&
+        (recipient(49, 0, 0, 0) != 1 ||
+            recipient(53, 0, 0, 0) != 0 ||
+            recipient(14, 2, 3, 3) != 1 ||
+            recipient(14, 2, 3, 1) != 0 ||
+            recipient(2, 1, 2, 2) != -1)) {
+      throw StateError('Group recipient ABI mismatch');
+    }
     return (
       elect: elect,
       change: change,
       admission: admission,
       admin: admin,
       delivery: delivery,
+      identity: identity,
+      recipient: recipient,
       owner: _loadOwner(library),
       mergeAccount: _loadAccountMerge(library),
       mergeDevices: _loadDeviceMerge(library),
@@ -198,7 +235,93 @@ class GroupAuthorityCore {
   static bool get isDeviceMergeNative => _native?.mergeDevices != null;
   static bool get isSignedNative => _native?.signed != null;
   static bool get isAccountChangeNative => _native?.accountChange != null;
+  static bool get isRecipientNative => _native?.recipient != null;
+  static bool get isRecipientIdentityNative => _native?.identity != null;
   static const adminProjectionDelay = Duration(hours: 24);
+
+  /// An absent endpoint leaves other routes usable. A different endpoint
+  /// cannot replace a known pin, even with unchanged envelope keys.
+  static bool matchesRecipient(
+    ContactRecord peer, {
+    required String device,
+    required String account,
+    required String encryption,
+    required String? signer,
+    required String? endpoint,
+  }) {
+    final sameDevice = peer.deviceId == device;
+    final sameAccount = peer.accountId == account;
+    final sameEncryption = peer.publicKeyBase64 == encryption;
+    final signed = signer != null && signer.isNotEmpty;
+    final matchesSigner = signed && peer.signingPublicKeyBase64 == signer;
+    final pinned = endpoint != null && endpoint.isNotEmpty;
+    final supplied = peer.irohEndpointId?.isNotEmpty == true;
+    final matchesEndpoint =
+        pinned && supplied && peer.irohEndpointId == endpoint;
+    final native = _native?.identity;
+    if (native == null) {
+      return sameDevice &&
+          sameAccount &&
+          sameEncryption &&
+          (!signed || matchesSigner) &&
+          (!pinned || !supplied || matchesEndpoint);
+    }
+    return native(
+          (sameDevice ? 1 : 0) |
+              (sameAccount ? 2 : 0) |
+              (sameEncryption ? 4 : 0) |
+              (signed ? 8 : 0) |
+              (matchesSigner ? 16 : 0) |
+              (pinned ? 32 : 0) |
+              (supplied ? 64 : 0) |
+              (matchesEndpoint ? 128 : 0),
+        ) ==
+        1;
+  }
+
+  /// Parent bits describe direct grants to the departing device. A known
+  /// ancestral identity cannot be replaced by an effective sibling claim.
+  static bool membershipRecipient({
+    required bool current,
+    required bool departed,
+    required bool? pinMatches,
+    required bool? liveMatches,
+    required int parents,
+    required int held,
+    required int matching,
+  }) {
+    if (parents < 0 || parents > 16 || (held | matching) >> 16 != 0) {
+      return false;
+    }
+    final native = _native?.recipient;
+    if (native != null) {
+      final flags =
+          (current ? 1 : 0) |
+          (departed ? 2 : 0) |
+          (pinMatches == null
+              ? 0
+              : pinMatches
+              ? 12
+              : 4) |
+          (liveMatches == null
+              ? 0
+              : liveMatches
+              ? 48
+              : 16);
+      return native(flags, parents, held, matching) == 1;
+    }
+    if (pinMatches == false) return false;
+    if (departed) {
+      return liveMatches == null &&
+          held != 0 &&
+          held >> parents == 0 &&
+          held == matching;
+    }
+    return current &&
+        liveMatches == true &&
+        parents == 0 &&
+        (held | matching) == 0;
+  }
 
   /// Verified branches arrive latest first, with ties broken by record ID.
   /// Approval and exclusion sets use device IDs, so map them separately

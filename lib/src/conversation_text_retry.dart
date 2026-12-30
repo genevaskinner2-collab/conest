@@ -1,48 +1,38 @@
 part of 'messenger_controller.dart';
 
 typedef _DuplicateKey = (String, String, String);
+typedef _RetryTarget = (String, String?, ChatMessage);
 
 extension _ConversationTextRetry on MessengerController {
   // Only immutable histories can keep an index between polls. The rows
   // are candidates, never permission to send: due dates, membership and
   // message state are checked at dispatch.
-  List<ChatMessage> _waitingTextRows(ConversationRecord? chat) {
-    if (chat == null || chat.messages.isEmpty) return const [];
+  TextRetryIndex<ChatMessage>? _waitingTextRows(ConversationRecord? chat) {
+    if (chat == null || chat.messages.isEmpty) return null;
     final cacheable = _hasImmutableHistory(chat);
     if (cacheable) {
       final known = _textRetryRows[chat];
-      if (known != null) return known;
+      if (known is TextRetryIndex<ChatMessage>) return known;
     }
     ActivityCounters.instance.noteRebuild('textRetryHistory');
-    final direct = chat.kind == ConversationKind.direct;
-    bool waiting(ChatMessage row) =>
-        (direct
-            ? MessengerController._needsDirectMessageRetry(row)
-            : row.outbound &&
-                  row.groupFile == null &&
-                  row.recipientStates.values.any(
-                    (state) => state.awaitsRecipientAck,
-                  )) &&
-        MessengerController._isRenderableMessage(row);
-    List<ChatMessage>? pending;
-    for (final message in chat.messages) {
-      if (waiting(message)) (pending ??= []).add(message);
+    final group = chat.kind == ConversationKind.group;
+    if (!group && cacheable && _deliveryCounts.knownSettled(chat.messages)) {
+      final empty = TextRetryIndex<ChatMessage>.empty();
+      _textRetryRows[chat] = empty;
+      return empty;
     }
-    List<ChatMessage> rows = pending ?? const [];
-    if (rows.length > 1) {
-      // Equal direct timestamps have an unstable tie order. Mixed group
-      // journals also depend on the exact timeline comparator.
-      final stamps = <int>{};
-      if (direct &&
-          rows.every((m) => stamps.add(m.createdAt.microsecondsSinceEpoch))) {
-        rows.sort((a, b) => a.createdAt.compareTo(b.createdAt));
-      } else {
-        rows = _chatPreviews
-            .ordered(chat)
-            .where(waiting)
-            .toList(growable: false);
-      }
-    }
+    final rows = indexTextRetries<ChatMessage, DeliveryState>(
+      chat.messages,
+      group: group,
+      facts: (row) =>
+          _chatDeliveryFacts(row) |
+          ((group ? row.groupFile != null : row.attachment != null) ? 32 : 0),
+      recipients: (row) => row.recipientStates,
+      receipt: _receiptState,
+      visible: MessengerController._isRenderableMessage,
+      stamp: (row) => row.createdAt.microsecondsSinceEpoch,
+      timeline: () => _chatPreviews.ordered(chat),
+    );
     if (cacheable) _textRetryRows[chat] = rows;
     return rows;
   }
@@ -55,31 +45,63 @@ extension _ConversationTextRetry on MessengerController {
     Map<String, List<ChatMessage>> direct,
     Map<String, List<(String, ChatMessage)>> grouped,
   ) {
-    final chats = ChatListIndex(this);
-    for (final contact in _snapshot.contacts) {
-      if (contact.isHiddenDevice || !contact.canSendOutbound) continue;
-      final device = contact.deviceId;
-      for (final message in _waitingTextRows(chats._direct[device])) {
-        if (_textDue(device, message, message.state, force)) {
+    TextRetryPass.collect<_RetryTarget>(
+      force: force,
+      handedOff: (target) => _routeEvidence.handedOff(
+        _outboundAttemptKey(target.$1, target.$3.id),
+      ),
+      selected: (target) {
+        final (device, group, message) = target;
+        if (group == null) {
           (direct[device] ??= []).add(message);
+        } else {
+          (grouped[device] ??= []).add((group, message));
         }
-      }
-    }
-    for (final group in _snapshot.groups) {
-      final waiting = _waitingTextRows(chats._groups[group.groupId]);
-      if (waiting.isEmpty) continue;
-      final members = group.activeMemberDeviceIds.toSet();
-      if (!members.contains(me.deviceId)) continue;
-      for (final message in waiting) {
-        for (final entry in message.recipientStates.entries) {
-          if (entry.value.awaitsRecipientAck &&
-              members.contains(entry.key) &&
-              _textDue(entry.key, message, entry.value, force)) {
-            (grouped[entry.key] ??= []).add((group.groupId, message));
+      },
+      visit: (pass) {
+        final chats = ChatListIndex(this);
+        void consider(
+          String device,
+          String? group,
+          ChatMessage row,
+          DeliveryState state,
+        ) {
+          final key = _outboundAttemptKey(device, row.id);
+          final since = _outboundAttemptedAt[key] ?? row.createdAt;
+          pass.add(
+            (device, group, row),
+            _receiptState(state),
+            attempts: _outboundAttemptCount[key] ?? 0,
+            elapsedUs:
+                DateTime.now().microsecondsSinceEpoch -
+                since.microsecondsSinceEpoch,
+          );
+        }
+
+        for (final contact in _snapshot.contacts) {
+          if (contact.isHiddenDevice || !contact.canSendOutbound) continue;
+          final device = contact.deviceId;
+          final waiting = _waitingTextRows(chats._direct[device]);
+          if (waiting == null) continue;
+          for (final row in waiting) {
+            consider(device, null, row, row.state);
           }
         }
-      }
-    }
+        for (final group in _snapshot.groups) {
+          final waiting = _waitingTextRows(chats._groups[group.groupId]);
+          if (waiting == null || waiting.isEmpty) continue;
+          final members = group.activeMemberDeviceIds.toSet();
+          if (!members.contains(me.deviceId)) continue;
+          for (final row in waiting) {
+            for (final device in waiting.targets(row)) {
+              if (!members.contains(device)) continue;
+              final state = row.recipientStates[device];
+              if (state != null) consider(device, group.groupId, row, state);
+            }
+          }
+        }
+      },
+    );
   }
 
   Future<void> _retryUnacknowledgedMessages({bool force = false}) async {
@@ -208,14 +230,13 @@ extension _ConversationTextRetry on MessengerController {
     final elapsed = DateTime.now().toUtc().difference(
       _outboundAttemptedAt[key] ?? row.createdAt,
     );
-    return planTextRetry(
-          _receiptState(state),
-          attempts: _outboundAttemptCount[key] ?? 0,
-          elapsed: elapsed,
-          handedOff: _routeEvidence.handedOff(key),
-          force: force,
-        ) ==
-        TextRetry.send;
+    return textRetryDue(
+      _receiptState(state),
+      attempts: _outboundAttemptCount[key] ?? 0,
+      elapsed: elapsed,
+      handedOff: () => _routeEvidence.handedOff(key),
+      force: force,
+    );
   }
 
   /// Ask at most two members who actually received the message. A target

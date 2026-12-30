@@ -7685,4 +7685,12 @@ class AppLocalizationsAr extends AppLocalizations {
   @override
   String get devicesSyncHistoryAccounting =>
       'تنتظر مزامنة السجل التلقائية التحقق من رصيد البيانات المتاح. يمكنك استخدام شبكة غير محدودة البيانات.';
+
+  @override
+  String get telegramRelayPaused =>
+      'تم إيقاف خيارات ترحيل Telegram السابقة مؤقتًا.';
+
+  @override
+  String get telegramRelayReview =>
+      'اختر المحادثات التي تريد ترحيلها من هذا الحساب. سيستبدل الحفظ الاختيارات السابقة، بما فيها المحادثات غير المتاحة هنا.';
 }

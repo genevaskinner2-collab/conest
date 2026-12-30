@@ -62,6 +62,7 @@ class GroupHistoryCoordinator {
     required this.vault,
     required this.identity,
     required this.group,
+    this.contactFor,
     required this.send,
     required this.onMessage,
     required this.retainedMessages,
@@ -89,6 +90,7 @@ class GroupHistoryCoordinator {
   final VaultStore vault;
   final IdentityRecord Function() identity;
   final GroupRecord Function(String groupId) group;
+  final ContactRecord? Function(GroupRecord group, String device)? contactFor;
   final Future<void> Function(
     String groupId,
     String peer,
@@ -195,6 +197,36 @@ class GroupHistoryCoordinator {
     });
   }
 
+  /// A refreshed contact can occupy the same device slot as an admitted
+  /// member. Check the actual encryption recipient against the verified
+  /// roster, then pin it through the journal read and every handoff.
+  bool Function(GroupRecord)? _recipientGuard(
+    GroupHistoryReplica replica,
+    GroupRecord snapshot,
+    String device,
+  ) {
+    final resolve = contactFor;
+    if (resolve == null || device == replica.localDeviceId) return (_) => true;
+    final head = replica.currentRecord;
+    final recipient = resolve(snapshot, device);
+    if (head == null ||
+        recipient == null ||
+        recipient.deviceId != device ||
+        recipient.pendingVerification ||
+        recipient.isArchived ||
+        !replica.mayDeliverMembership(head, recipient, false)) {
+      return null;
+    }
+    return (group) {
+      final live = resolve(group, device);
+      return live != null &&
+          !live.pendingVerification &&
+          !live.isArchived &&
+          live.irohEndpointId == recipient.irohEndpointId &&
+          recipient.sameRecipientAs(live);
+    };
+  }
+
   /// Pin the exact signed authority through encryption and routing.
   /// Legacy device-only groups can send without a history journal.
   Future<bool Function()?> authorizeTextDelivery(
@@ -221,9 +253,12 @@ class GroupHistoryCoordinator {
     final view = viewFor?.call(id);
     final epoch = view?.epoch;
     bool Function()? allowed;
+    bool Function(GroupRecord)? recipientCurrent;
     if (snapshot.memberAccounts.isNotEmpty || !message.hasNoGroupHistoryOrder) {
       final replica = await _replica(id);
       if (_closed || replica.localDeviceId != me.deviceId) return null;
+      recipientCurrent = _recipientGuard(replica, snapshot, recipient);
+      if (recipientCurrent == null) return null;
       allowed = await replica.textAuthority(snapshot, message, recipient, view);
       if (allowed == null) return null;
     }
@@ -240,6 +275,7 @@ class GroupHistoryCoordinator {
             local.signingPublicKeyBase64 == me.signingPublicKeyBase64 &&
             identical(viewFor?.call(id), view) &&
             active(live) &&
+            recipientCurrent?.call(live) != false &&
             (identical(live, snapshot) ||
                 GroupMembershipHistory.sameMembership(
                   live.signedView,
@@ -287,6 +323,8 @@ class GroupHistoryCoordinator {
     if (_closed || replica.localDeviceId != me.deviceId || view?.epoch != epoch) {
       return null;
     }
+    final recipientCurrent = _recipientGuard(replica, snapshot, peer);
+    if (recipientCurrent == null) return null;
     final proof = await replica.storedFileAuthority(
       eventId,
       peer,
@@ -306,6 +344,7 @@ class GroupHistoryCoordinator {
             local.signingPublicKeyBase64 == me.signingPublicKeyBase64 &&
             latest.membershipVersion == snapshot.membershipVersion &&
             active(latest) &&
+            recipientCurrent(latest) &&
             identical(viewFor?.call(id), view);
       } on ArgumentError {
         // The group was removed while this frame was being prepared.
@@ -364,6 +403,15 @@ class GroupHistoryCoordinator {
     return !_closed &&
         replica is GroupHistoryReplica &&
         replica.hasMembershipConflict;
+  }
+
+  /// The owner may have signed the next head just before a vault write
+  /// failed. Read the verified replica without copying the signed graph.
+  bool loadedMembershipAhead(GroupRecord stored) {
+    final replica = _replicas[stored.groupId];
+    return !_closed &&
+        replica is GroupHistoryReplica &&
+        replica.hasNewerAccountMembership(stored);
   }
 
   Future<String?> projectOlderPage(String id, {String? beforeEventId}) async {
@@ -871,13 +919,25 @@ class GroupHistoryCoordinator {
   /// branch. Keep a single verified head and its live device evidence pinned
   /// across the asynchronous handoff to the controller. An explicit
   /// [proofId] retrieves only that signed ancestor for a removal retry.
-  Future<({GroupMembershipRecord head, bool Function() current})?>
+  Future<
+    ({
+      GroupMembershipRecord head,
+      bool Function() current,
+      bool Function(ContactRecord, bool) mayDeliver,
+    })?
+  >
   membershipPublication(String id, {String? proofId}) => _write(id, () async {
     final replica = await _replica(id);
     final head = replica.publishableHead(proofId: proofId);
     if (_closed || head == null) return null;
     final unchanged = replica.membershipGuard();
-    return (head: head, current: () => !_closed && unchanged());
+    bool current() => !_closed && unchanged();
+    return (
+      head: head,
+      current: current,
+      mayDeliver: (peer, departing) =>
+          current() && replica.mayDeliverMembership(head, peer, departing),
+    );
   });
 
   /// A pending device review must name the exact signed membership from

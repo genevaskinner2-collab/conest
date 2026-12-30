@@ -101,6 +101,23 @@ void main() {
     if (mode != null) expect(TelegramFileIndex.native, mode == '1');
   });
 
+  test(
+    'M30 unchanged progress still protects a pending history page',
+    () async {
+      progress(60);
+      await drain();
+      final held = engine.pause([document(100), text(50)]);
+      final reading = client.loadOlder(10);
+      await held.started.future.timeout(const Duration(seconds: 2));
+      progress(60);
+      await drain();
+      held.release.complete();
+      await reading;
+      expect(client.messagesOf(10).map((row) => row.id), [50, 100, 200]);
+      expect(client.visibleMessage(10, 100)!.content.file!.downloadedBytes, 60);
+    },
+  );
+
   test('M30 download progress does not starve an older history page', () async {
     final held = engine.pause([document(100), text(50)]);
     final reading = client.loadOlder(10);
@@ -118,6 +135,38 @@ void main() {
       hasLength(2),
     );
   });
+
+  for (final conflict in ['caption', 'replacement']) {
+    test(
+      'M30 progress rejects a held page with a conflicting $conflict',
+      () async {
+        final stale = document(100);
+        if (conflict == 'caption') {
+          (stale['content'] as Map)['caption'] = {'text': 'older caption'};
+        } else {
+          stale['content'] = text(100)['content'];
+        }
+        final held = engine.pause([stale, text(50)]);
+        final reading = client.loadOlder(10);
+        await held.started.future.timeout(const Duration(seconds: 2));
+        progress(70);
+        await drain();
+        held.release.complete();
+        await reading;
+        expect(client.messagesOf(10).map((row) => row.id), [100, 200]);
+        expect(
+          client.visibleMessage(10, 100)!.content.file!.downloadedBytes,
+          70,
+        );
+        final retry = engine.pause([document(100), text(50)]);
+        final loading = client.loadOlder(10);
+        await retry.started.future.timeout(const Duration(seconds: 2));
+        retry.release.complete();
+        await loading;
+        expect(client.visibleMessage(10, 50), isNotNull);
+      },
+    );
+  }
 
   for (final continuation in [false, true]) {
     test(

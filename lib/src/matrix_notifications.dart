@@ -7,8 +7,30 @@ typedef _MatrixNotice = ({
   String room,
   MatrixTimelineItem item,
   int revision,
+  int? alertRevision,
   int roomRequest,
 });
+
+/// A consumed tap can wait a frame for the route to open. Keep checking
+/// the same alert and message even after retiring its one-use OS token.
+final class MatrixNotificationTarget {
+  MatrixNotificationTarget._(_MatrixNotifications owner, this._notice)
+    : _owner = owner,
+      _lifetime = owner._lifetime;
+
+  final _MatrixNotifications _owner;
+  final _MatrixNotice _notice;
+  final Object _lifetime;
+
+  String get roomId => _notice.room;
+  Object get membership => _notice.membership;
+  Object get session => _notice.session;
+
+  MatrixTimelineItem? get currentItem =>
+      identical(_lifetime, _owner._lifetime) && _owner._current(_notice)
+      ? _notice.item
+      : null;
+}
 
 /// In-memory tap destinations. No Matrix identifiers or previews leave
 /// the service. A late platform response cannot resurrect a retired alert.
@@ -18,6 +40,7 @@ final class _MatrixNotifications {
   final MatrixClientService service;
   static const _capacity = 32;
   final _shown = <String, _MatrixNotice>{};
+  Object _lifetime = Object();
   int _pending = 0;
 
   // Replies can overtake already queued sync frames. Keep the revision
@@ -27,24 +50,27 @@ final class _MatrixNotifications {
   String? _editing;
   Object? _review;
 
-  bool _accepts(String id, Map candidate) {
+  bool _accepts(String id, Object? value) {
     if (!service._roomAlerts) return true;
-    final value = candidate['alertRevision'];
     if (value is! int || value < 0 || _editing == id) return false;
     return !_revisions.containsKey(id) ||
         (_revisions[id] != null && value >= _revisions[id]!);
   }
 
-  bool _valid(_MatrixNotice notice) =>
+  bool _current(_MatrixNotice notice) =>
       service.notificationsEnabled &&
+      identical(service._notices, this) &&
+      _accepts(notice.room, notice.alertRevision) &&
       identical(service.sessionIncarnation, notice.session) &&
       identical(service.roomIncarnation(notice.room), notice.membership) &&
       identical(
         service.loadedTimeline(notice.room)?[notice.item.eventId],
         notice.item,
       ) &&
-      notice.item.contentRevision == notice.revision &&
-      _shown[notice.room]?.token == notice.token;
+      notice.item.contentRevision == notice.revision;
+
+  bool _valid(_MatrixNotice notice) =>
+      _shown[notice.room]?.token == notice.token && _current(notice);
 
   void update(String roomId, Object? candidate) {
     final prior = _shown[roomId];
@@ -52,7 +78,7 @@ final class _MatrixNotifications {
     if (!service.notificationsEnabled ||
         !(service.notificationsAllowed?.call() ?? false) ||
         candidate is! Map ||
-        !_accepts(roomId, candidate) ||
+        !_accepts(roomId, candidate['alertRevision']) ||
         candidate['eventId'] is! String ||
         candidate['silent'] is! bool ||
         _pending >= _capacity) {
@@ -87,6 +113,9 @@ final class _MatrixNotifications {
       room: roomId,
       item: item,
       revision: item.contentRevision,
+      alertRevision: service._roomAlerts
+          ? candidate['alertRevision'] as int
+          : null,
       roomRequest: service._roomRequestSequence,
     );
     _shown[roomId] = notice;
@@ -127,12 +156,13 @@ final class _MatrixNotifications {
     unawaited(_dismiss(notice.token));
   }
 
-  void refresh(int request) {
+  void refresh(int request, {bool checkUnread = true}) {
     _revisions.removeWhere((id, _) => service.room(id)?.invited != false);
     if (_shown.isEmpty) return;
     for (final notice in _shown.values.toList(growable: false)) {
       if (!_valid(notice) ||
-          request > notice.roomRequest &&
+          checkUnread &&
+              request > notice.roomRequest &&
               service.room(notice.room)?.unread == 0) {
         _remove(notice);
       }
@@ -153,24 +183,21 @@ final class _MatrixNotifications {
   }
 
   void retire() {
+    _lifetime = Object();
     for (final notice in _shown.values.toList(growable: false)) {
       _remove(notice);
     }
   }
 
-  ({String roomId, Object membership, Object session})? take(String token) {
+  MatrixNotificationTarget? take(String token) {
     final notice = _shown.values.where((row) => row.token == token).firstOrNull;
     if (notice == null) return null;
     // A user tap can bring the app to the foreground before this callback.
-    final active = _valid(notice);
-    _remove(notice);
-    return active
-        ? (
-            roomId: notice.room,
-            membership: notice.membership,
-            session: notice.session,
-          )
+    final target = _valid(notice)
+        ? MatrixNotificationTarget._(this, notice)
         : null;
+    _remove(notice);
+    return target;
   }
 }
 

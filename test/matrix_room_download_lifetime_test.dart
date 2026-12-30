@@ -107,6 +107,40 @@ Future<_Client> _show(
 void main() {
   final download = find.widgetWithIcon(IconButton, Icons.download);
 
+  testWidgets('Matrix room keeps one thumbnail request as live rows move', (
+    tester,
+  ) async {
+    final client = await _show(tester, image: true);
+    expect(client.lookups, hasLength(1));
+    final provider = tester.widget<Image>(find.byType(Image)).image;
+    client.incoming();
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Next message'), findsOneWidget);
+    expect(tester.widget<Image>(find.byType(Image)).image, same(provider));
+    expect(client.lookups, hasLength(1));
+    client.lookups.single.completeError(StateError('thumbnail unavailable'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Image unavailable'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Matrix room does not retry failed previews on every post', (
+    tester,
+  ) async {
+    final client = await _show(tester, image: true);
+    client.lookups.single.completeError(StateError('thumbnail unavailable'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Image unavailable'), findsOneWidget);
+    client.incoming();
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Next message'), findsOneWidget);
+    expect(client.lookups, hasLength(1));
+    expect(find.textContaining('Image unavailable'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Matrix room download follows its event as live rows move', (
     tester,
   ) async {

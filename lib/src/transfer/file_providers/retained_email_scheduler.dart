@@ -230,23 +230,12 @@ extension RetainedEmailScheduler on MessengerController {
       if (!permitted() ||
           state.requiresLan ||
           state.lanOnly ||
-          state.servesOwnDevice ||
-          file.protocolVersion != 2 ||
-          file.chunkCount != 1 ||
-          file.chunkSize != MessengerController._attachmentChunkSize ||
-          file.chunkHashes.isNotEmpty ||
-          file.sizeBytes <= 0 ||
-          file.sizeBytes > file.chunkSize) {
+          state.servesOwnDevice) {
         return MailSubmission.skipped;
       }
-      final block = await _readOutboundAttachmentBlock(state, 0);
-      if (!permitted() ||
-          base64Encode(block.hash) != file.fileHashBase64 ||
-          block.ciphertext.length != file.sizeBytes + 16) {
-        return MailSubmission.skipped;
-      }
-      final digest = await PieceAttempt.digest(block.ciphertext);
-      if (!permitted()) return MailSubmission.skipped;
+      final prepared = await _prepareRetainedBlock(state);
+      if (prepared == null || !permitted()) return MailSubmission.skipped;
+      final (:block, :digest) = prepared;
       final descriptor = ProviderDescriptor(
         providerId: 'email',
         transferId: file.id,

@@ -65,7 +65,9 @@ void main() {
       loadNativeMatrixClient: false,
       telegramApiKeys: const TelegramApiKeys(1, 'fixture'),
       tdEngineFactory: () {
-        final engine = FakeTdEngine(loggedIn: true);
+        final engine = FakeTdEngine(loggedIn: true)
+          ..addChat(10, 'Current group', type: 'group')
+          ..addChat(11, 'Another group', type: 'group');
         engines.add(engine);
         return engine;
       },
@@ -112,6 +114,7 @@ void main() {
             'hidden': ['primary'],
           },
           'telegramBridgeSettings': {
+            'relayActor': 1,
             'chats': [10],
           },
           'other': {'label': 'keep'},
@@ -121,6 +124,97 @@ void main() {
     owner = await open();
     addTearDown(() => owner.dispose());
   });
+
+  Future<void> openLegacy() async {
+    final service = owner.telegram;
+    service.writeBridge!({
+      'saved': true,
+      'chats': [10, 11, 12],
+    });
+    await owner.flushPendingChanges();
+    expect(service.bridgeSendAllowed, isFalse);
+    await service.enable();
+    await ready();
+    await Future<void>.delayed(Duration.zero);
+    expect(service.relayReviewPending, isTrue);
+    expect(service.bridge.any, isFalse);
+    expect(service.bridgeSendAllowed, isFalse);
+  }
+
+  for (final change in ['failure', 'cancel', 'switch']) {
+    test(
+      'M30 relay review preserves unbound choices through $change and restart',
+      () async {
+        await openLegacy();
+        final service = owner.telegram;
+        final prior =
+            (await vault.load()).networkChats['telegramBridgeSettings'];
+        final review = service.reviewRelay()!;
+        expect(review.chats.map((chat) => chat.id), [10, 11]);
+        final selected = {review.chats.first};
+        final pending = vault.hold = _PendingWrite();
+        vault.failNextDecision = change == 'failure';
+        final saving = review.save(saved: false, selected: selected);
+        final proposed = await pending.entered.future.timeout(
+          const Duration(seconds: 3),
+        );
+        expect(proposed.networkChats['telegramBridgeSettings'], {
+          'relayActor': 1,
+          'saved': false,
+          'chats': [10],
+        });
+        expect(service.bridgeSendAllowed, isFalse);
+        expect(service.bridge.any, isFalse);
+        expect(service.readBridge!(), prior);
+        expect(await review.save(saved: true, selected: selected), isFalse);
+        Future<void>? switching;
+        if (change == 'cancel') review.cancel();
+        if (change == 'switch') switching = service.addAccount();
+        pending.release.complete();
+        expect(await saving, isFalse);
+        if (switching != null) {
+          await switching;
+          await ready();
+          expect(service.bridgeAvailable, isFalse);
+          expect(service.bridgeSendAllowed, isFalse);
+          await service.selectAccount(service.accounts.first);
+          await ready();
+        }
+        await owner.flushPendingChanges();
+        expect(
+          (await vault.load()).networkChats['telegramBridgeSettings'],
+          prior,
+        );
+        await service.stop();
+        owner.dispose();
+        owner = await open();
+        final again = owner.telegram;
+        await again.start();
+        final client = await ready();
+        await Future<void>.delayed(Duration.zero);
+        expect(again.relayReviewPending, isTrue);
+        expect(again.bridgeSendAllowed, isFalse);
+        expect(await client.sendText(10, 'ordinary message'), isTrue);
+        final retry = again.reviewRelay()!;
+        expect(
+          await retry.save(saved: false, selected: {retry.chats.last}),
+          isTrue,
+        );
+        expect(again.bridgeSendAllowed, isTrue);
+        expect((await vault.load()).networkChats['telegramBridgeSettings'], {
+          'relayActor': 1,
+          'saved': false,
+          'chats': [11],
+        });
+        await again.stop();
+        await again.start();
+        await ready();
+        expect(again.relayReviewPending, isFalse);
+        expect(again.bridge.chats, {11});
+        expect(again.bridge.savedMessages, isFalse);
+      },
+    );
+  }
 
   test('M30 failed enable cannot activate or leak into a later save', () async {
     final pending = vault.hold = _PendingWrite();

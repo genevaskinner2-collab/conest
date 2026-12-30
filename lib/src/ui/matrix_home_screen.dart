@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../app_locales.dart';
 import '../conest_theme.dart';
+import '../matrix_history_search.dart';
 import '../matrix_service.dart';
 import '../messenger_controller.dart';
 import '../models.dart';
@@ -25,6 +26,11 @@ bool openMatrixNotification(
   if (client == null) return true;
   final target = client.takeNotification(token);
   if (target == null) return true;
+  final item = target.currentItem;
+  final timeline = client.loadedTimeline(target.roomId);
+  if (item == null || timeline == null) return true;
+  final anchor = MatrixHistoryMatch.loaded(timeline, item);
+  if (anchor == null) return true;
   final profile = controller.appModeOwner;
   final mode = controller.appMode;
   bool current() =>
@@ -36,9 +42,7 @@ bool openMatrixNotification(
           mode == AppMode.both && controller.showsChatNetwork('matrix')) &&
       controller.identity?.notificationsEnabled != false &&
       identical(client, controller.matrixClient) &&
-      client.notificationsEnabled &&
-      identical(target.session, client.sessionIncarnation) &&
-      identical(target.membership, client.roomIncarnation(target.roomId));
+      identical(item, target.currentItem);
   if (current()) {
     unawaited(
       Navigator.of(context).push<void>(
@@ -47,6 +51,7 @@ bool openMatrixNotification(
               ? MatrixRoomScreen(
                   client: client,
                   roomId: target.roomId,
+                  initialMessage: anchor,
                   palette: ConestPalette.of(context),
                 )
               : Scaffold(
@@ -279,6 +284,33 @@ class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
   );
 }
 
+enum _RoomView {
+  all,
+  unread,
+  direct,
+  groups,
+  invitations;
+
+  bool includes(MatrixRoom room) => switch (this) {
+    all => true,
+    unread => !room.invited && room.unread > 0,
+    direct => !room.invited && room.direct,
+    groups => !room.invited && !room.direct,
+    invitations => room.invited,
+  };
+
+  String label(BuildContext context) {
+    final labels = l10nOf(context);
+    return switch (this) {
+      all => labels.uiAllChats398E5B,
+      unread => labels.telegramFilterUnread,
+      direct => labels.uiDirectMessagesE7596A,
+      groups => labels.uiGroupsAE9629,
+      invitations => labels.uiMatrixInvitation525106,
+    };
+  }
+}
+
 class _MatrixRoomList extends StatefulWidget {
   const _MatrixRoomList({
     required this.client,
@@ -300,6 +332,7 @@ class _MatrixRoomListState extends State<_MatrixRoomList>
   List<MatrixRoom> _matches = const [];
   Widget? _body;
   String _query = '';
+  _RoomView _view = _RoomView.all;
   Object _revision = Object();
 
   @override
@@ -319,32 +352,38 @@ class _MatrixRoomListState extends State<_MatrixRoomList>
     if (state == AppLifecycleState.resumed) setState(() {});
   }
 
-  void _filter(String value) {
-    final next = value.trim().toLowerCase();
-    if (!mounted || !widget.current() || next == _query) return;
+  void _filter(String query, _RoomView view) {
+    if (!mounted || !widget.current() || query == _query && view == _view) {
+      return;
+    }
     setState(() {
-      _query = next;
+      _query = query;
+      _view = view;
       _ordered = null;
       _revision = Object();
     });
   }
 
+  bool _includes(MatrixRoom room) =>
+      _view.includes(room) && room.matches(_query);
+
   void _openRoom(String roomId, Object? incarnation, Object revision) {
-    if (!mounted || !identical(revision, _revision) || !_visible(context)) {
-      return;
-    }
+    if (!mounted || !_visible(context)) return;
     final client = widget.client;
     final palette = widget.palette;
-    bool current() =>
-        mounted &&
-        widget.current() &&
-        incarnation != null &&
-        identical(client.roomIncarnation(roomId), incarnation);
-    if (!current()) return;
-    final room = client.room(roomId);
-    if (room == null || !room.matches(_query)) {
-      return;
+    bool current() {
+      if (!mounted ||
+          !widget.current() ||
+          !identical(revision, _revision) ||
+          incarnation == null ||
+          !identical(client.roomIncarnation(roomId), incarnation)) {
+        return false;
+      }
+      final room = client.room(roomId);
+      return room != null && _includes(room);
     }
+
+    if (!current()) return;
     // Login and room membership can change before the pushed route builds.
     bool? admitted;
     unawaited(
@@ -372,16 +411,22 @@ class _MatrixRoomListState extends State<_MatrixRoomList>
     final client = widget.client;
     final ordered = client.orderedRooms;
     final revision = _revision;
-    final query = _query;
+    final showAll = _query.isEmpty && _view == _RoomView.all;
+    void choose(_RoomView view) {
+      if (mounted && identical(revision, _revision) && _visible(context)) {
+        _filter(_query, view);
+      }
+    }
+
     // The service only replaces this immutable order on room refresh.
     // Live messages, edits and redactions still refresh visible previews.
     if (!identical(_ordered, ordered)) {
       _ordered = ordered;
-      _matches = query.isEmpty
+      _matches = showAll
           ? ordered
           : [
               for (final room in ordered)
-                if (room.matches(query)) room,
+                if (_includes(room)) room,
             ];
     }
     final rooms = _matches;
@@ -390,9 +435,33 @@ class _MatrixRoomListState extends State<_MatrixRoomList>
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
           child: TextField(
-            onChanged: _filter,
+            onChanged: (value) => _filter(value.trim().toLowerCase(), _view),
             decoration: InputDecoration(
-              prefixIcon: Icon(Icons.search),
+              prefixIcon: _view == _RoomView.all
+                  ? const Icon(Icons.search)
+                  : IconButton(
+                      key: const ValueKey('matrix-room-clear-filter'),
+                      icon: const Icon(Icons.filter_alt_off_outlined),
+                      tooltip: l10nOf(context).uiAllChats398E5B,
+                      onPressed: () => choose(_RoomView.all),
+                    ),
+              suffixIcon: PopupMenuButton<_RoomView>(
+                key: const ValueKey('matrix-room-filter'),
+                tooltip: l10nOf(context).uiFilterD7DECF,
+                icon: const Icon(Icons.filter_list),
+                initialValue: _view,
+                onSelected: choose,
+                itemBuilder: (context) => [
+                  for (final view in _RoomView.values)
+                    CheckedPopupMenuItem(
+                      key: ValueKey('matrix-room-view-${view.name}'),
+                      value: view,
+                      checked: _view == view,
+                      child: Text(view.label(context)),
+                    ),
+                ],
+              ),
+              helperText: _view == _RoomView.all ? null : _view.label(context),
               hintText: l10nOf(context).uiSearchRoomsCCE4F9,
               isDense: true,
             ),
@@ -402,7 +471,7 @@ class _MatrixRoomListState extends State<_MatrixRoomList>
           child: rooms.isEmpty
               ? Center(
                   child: Text(
-                    query.isEmpty
+                    showAll
                         ? l10nOf(context).uiNoMatrixChatsYet23B023
                         : l10nOf(context).uiNoRoomsFoundAD2C3E,
                   ),

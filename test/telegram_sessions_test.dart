@@ -225,11 +225,75 @@ void main() {
 
     await removed(7, ids);
     await removed(8, [...ids, 300]);
+    await removed(7, [...ids, 257]);
     expect(dismissed, isNot(contains(token)));
     await removed(7, [...ids, 300]);
     expect(dismissed, contains(token));
     expect(service.takeNotification(token), isNull);
   });
+
+  for (final scenario in ['removed', 'duplicate', 'newest', 'unsupported']) {
+    test('M30 notification selection includes the $scenario tail', () async {
+      final service = make();
+      addTearDown(service.dispose);
+      final client = await ready(service);
+      await service.setNotificationsEnabled(client.bridgeLogin!, true);
+      final engine = engines.single;
+      Map<String, Object?> notice(int id, {bool silent = false}) => {
+        '@type': 'notification',
+        'id': id,
+        'is_silent': silent,
+        'type': {
+          '@type': 'notificationTypeNewMessage',
+          'message': FakeTdEngine.message(id: id, chatId: 10),
+        },
+      };
+      final prefix = List.generate(TelegramNotices.capacity, (i) => i + 1);
+      engine.emit({
+        '@type': 'updateNotificationGroup',
+        'notification_group_id': 7,
+        'chat_id': 10,
+        'total_count': 1,
+        'removed_notification_ids': [
+          if (scenario == 'removed') ...[...prefix, 500],
+        ],
+        'added_notifications': [
+          if (scenario != 'removed')
+            for (final id in prefix)
+              notice(id == 1 && scenario == 'duplicate' ? 500 : id),
+          if (scenario == 'unsupported')
+            {
+              ...notice(500),
+              'type': {'@type': 'notificationTypeNewCall'},
+            }
+          else
+            notice(500, silent: true),
+        ],
+      });
+      await Future<void>.delayed(Duration.zero);
+      if (scenario == 'newest') {
+        expect(shown.single.$2, isTrue);
+        final token = shown.single.$1;
+        engine.emit({
+          '@type': 'updateNotification',
+          'notification_group_id': 7,
+          'notification': {'@type': 'notification', 'id': 500},
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(dismissed, contains(token));
+        expect(service.takeNotification(token), isNull);
+      } else {
+        expect(shown, isEmpty);
+      }
+      final visible = shown.length;
+      engine.alert(500);
+      await Future<void>.delayed(Duration.zero);
+      expect(shown, hasLength(visible));
+      engine.alert(501);
+      await Future<void>.delayed(Duration.zero);
+      expect(shown, hasLength(visible + 1));
+    });
+  }
 
   test(
     'M30 only a current incoming TDLib alert can open a local chat',

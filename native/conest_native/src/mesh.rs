@@ -218,6 +218,31 @@ pub extern "C" fn conest_mesh_turn_v2(
     .unwrap_or(-1)
 }
 
+/// Return the request debit, a negated return size, or zero to park an
+/// invalid frame. Only local comparisons and lengths cross this boundary.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_forward_frame_v1(flags: i64, wire: i64, received: i64) -> i64 {
+    use conest_core::mesh::{ForwardAdmission, ForwardFrame};
+    let Ok(facts) = u8::try_from(flags) else {
+        return 0;
+    };
+    let frame = ForwardFrame {
+        sealed: facts & 1 != 0,
+        supported: facts & 2 != 0,
+        addressed: facts & 4 != 0,
+        recipient_matches: facts & 8 != 0,
+        to_sender: facts & 16 != 0,
+        from_sender: facts & 32 != 0,
+        return_endpoint: facts & 64 != 0,
+        hints_empty: facts & 128 != 0,
+    };
+    match frame.admit(wire, received) {
+        Some(ForwardAdmission::Request(debit)) => debit,
+        Some(ForwardAdmission::Reply(size)) => -size,
+        None => 0,
+    }
+}
+
 /// Positive results carry the updated bytes, count at bit 32, and a
 /// rollover bit at 48. Zero denies capacity, including malformed inputs.
 #[unsafe(no_mangle)]
@@ -287,6 +312,42 @@ pub unsafe extern "C" fn conest_mesh_gateway_v1(
         *word = index as u64;
     }
     elected as i32
+}
+
+/// Change a running account's quota. Return the retained token credit or
+/// -1 for invalid input. The first pair receives the retained unit count.
+///
+/// # Safety
+/// `rows` must reference one scratch pair followed by `len` age/cost
+/// pairs of aligned i64 values, exclusively writable for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_mesh_quota_change_v1(
+    rows: *mut [i64; 2],
+    len: usize,
+    gap: i64,
+    burst: i64,
+    quota: i64,
+    window: i64,
+    tokens: f64,
+) -> f64 {
+    use conest_core::mesh::{MAX_PROJECTION, QuotaChange};
+    if rows.is_null() || !rows.is_aligned() || len > MAX_PROJECTION {
+        return -1.0;
+    }
+    // SAFETY: the caller owns this bounded scratch array for this call.
+    let rows = unsafe { std::slice::from_raw_parts_mut(rows, len + 1) };
+    let change = QuotaChange {
+        gap,
+        burst,
+        quota,
+        window,
+        tokens,
+    };
+    let Some((spent, credit)) = change.carry(&rows[1..]) else {
+        return -1.0;
+    };
+    rows[0][0] = spent;
+    credit
 }
 
 /// Simulate a bounded batch without changing the caller's live budget.
@@ -460,6 +521,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quota_change_only_publishes_a_complete_bounded_plan() {
+        let change = conest_mesh_quota_change_v1;
+        let mut rows = [[-1, 0], [100, 4], [10, 2], [0, 1]];
+        let ptr = rows.as_mut_ptr();
+        // SAFETY: the oversized length is rejected before slicing. Other
+        // requests borrow exactly one scratch pair and three input rows.
+        unsafe {
+            assert_eq!(change(ptr, usize::MAX, 20, 3, 4, 100, 5.0), -1.0);
+            assert_eq!(change(ptr, 3, 20, 3, 4, 100, f64::NAN), -1.0);
+            assert_eq!(change(ptr, 3, 20, 0, 4, 100, 5.0), -1.0);
+            assert_eq!(change(ptr, 3, 20, 3, 4, 0, 5.0), -1.0);
+            assert_eq!(rows[0][0], -1);
+            assert_eq!(change(ptr, 3, 20, 3, 4, 100, 5.0), 1.5);
+            assert_eq!(rows, [[3, 0], [100, 4], [10, 2], [0, 1]]);
+        }
+    }
+
+    #[test]
     fn peer_abi_distinguishes_ordinary_and_private_consent() {
         let allows = conest_mesh_peer_v1;
         assert_eq!(allows(515, 1), 1);
@@ -491,6 +570,27 @@ mod tests {
         for (flags, removed) in [(9, 1), (256, 1), (192, 257), (192, -1), (-1, 4)] {
             assert_eq!(keep(flags, removed), -2);
         }
+    }
+
+    #[test]
+    fn frame_abi_checks_every_role_and_rejects_oversized_lengths() {
+        let frame = conest_mesh_forward_frame_v1;
+        for flags in 0..=255 {
+            let expected = match flags {
+                47 | 111 | 175 | 239 => 64,
+                207 => -64,
+                _ => 0,
+            };
+            assert_eq!(frame(flags, 64, 0), expected, "facts={flags}");
+        }
+        assert_eq!(frame(47, 42, 43), 43);
+        assert_eq!(frame(47, 65_536, 42), 65_536);
+        assert_eq!(frame(47, 65_537, 42), 0);
+        assert_eq!(frame(47, 42, 65_537), 0);
+        assert_eq!(frame(207, 42, 1), 0);
+        assert_eq!(frame(47 + 256, 42, 0), 0);
+        assert_eq!(frame(47 - 256, 42, 0), 0);
+        assert_eq!(frame(47, 1 << 32, 1), 0);
     }
 
     #[test]

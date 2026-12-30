@@ -176,6 +176,7 @@ class MatrixRoom {
     required this.invited,
     required this.unread,
     required this.highlight,
+    this.readThrough,
     this.members = 0,
     this.directTargets = const [],
     this.priority,
@@ -193,6 +194,16 @@ class MatrixRoom {
     invited: json['invited'] == true,
     unread: (json['unread'] as num?)?.toInt() ?? 0,
     highlight: (json['highlight'] as num?)?.toInt() ?? 0,
+    readThrough: switch (json) {
+      {'unread': int count, 'readThrough': String event}
+          when count > 0 &&
+              json['invited'] != true &&
+              event.startsWith(r'$') &&
+              event.length > 1 &&
+              event.length <= 255 =>
+        event,
+      _ => null,
+    },
     members: (json['members'] as num?)?.toInt() ?? 0,
     priority: _priorities[json['priority']],
     alias: json['alias'] is String ? json['alias'] as String : null,
@@ -210,6 +221,10 @@ class MatrixRoom {
   final bool invited;
   final int unread;
   final int highlight;
+
+  /// The SDK's last active receipt for this account, when known. A
+  /// notification count on its own does not locate a message.
+  final String? readThrough;
   static final _priorities = MatrixRoomPriority.values.asNameMap();
   final MatrixRoomPriority? priority;
   final String? alias;
@@ -500,9 +515,8 @@ class MatrixClientService extends ChangeNotifier {
 
   void retireNotifications() => _notices?.retire();
 
-  ({String roomId, Object membership, Object session})? takeNotification(
-    String token,
-  ) => _notices?.take(token);
+  MatrixNotificationTarget? takeNotification(String token) =>
+      _notices?.take(token);
 
   Future<void> setNotificationsEnabled(Object login, bool enabled) async {
     if (!supportsNotifications ||
@@ -1076,6 +1090,33 @@ class MatrixClientService extends ChangeNotifier {
     return identical(owner, sessionIncarnation) ? directory : null;
   }
 
+  void _forgetRoomHistory(String id) {
+    _pages.remove(id);
+    _timelines.remove(id);
+    _olderFrom.remove(id);
+    _exhausted.remove(id);
+    _previewed.remove(id);
+    if (_openHistory?.roomId == id) _openHistory = null;
+  }
+
+  // SDK leaves include bans. Waiting for the room list alone misses
+  // a complete leave and rejoin between two coalesced refreshes.
+  void _leftRooms(Object? ids) {
+    if (ids is! List || ids.isEmpty) return;
+    var changed = false;
+    for (final id in ids.whereType<String>()) {
+      _forgetRoomHistory(id);
+      _roomIncarnations.remove(id);
+      if (_rooms.remove(id) != null) changed = true;
+    }
+    // A reply already on its way may still name the old membership.
+    final request = ++_roomRequestSequence;
+    if (!changed) return;
+    if (_orderedRooms != null) _orderedRooms = List.unmodifiable(_rooms.values);
+    _notices?.refresh(request, checkUnread: false);
+    _notify();
+  }
+
   Future<void> refreshRooms() async {
     final session = sessionIncarnation;
     if (session == null || _disposed) return;
@@ -1100,11 +1141,7 @@ class MatrixClientService extends ChangeNotifier {
     // and joined. Its cursor and local contents belong to one membership.
     for (final entry in _roomIncarnations.entries) {
       if (identical(incarnations[entry.key], entry.value)) continue;
-      _pages.remove(entry.key);
-      _timelines.remove(entry.key);
-      _olderFrom.remove(entry.key);
-      _exhausted.remove(entry.key);
-      _previewed.remove(entry.key);
+      _forgetRoomHistory(entry.key);
     }
     _orderedRooms = result['roomOrder'] == 1
         ? List.unmodifiable(next.values)
@@ -1826,6 +1863,7 @@ class MatrixClientService extends ChangeNotifier {
     switch (event['type']) {
       case 'sync':
         _lastError = null;
+        _leftRooms(event['leftRooms']);
         _invalidateRoomPins(event['roomPinsChanged']);
         final typing = event['typing'];
         if (_typing.hasListener && typing is Map) _typing.add(typing);

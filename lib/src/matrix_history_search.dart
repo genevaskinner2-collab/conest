@@ -4,8 +4,25 @@ import 'matrix_timeline.dart';
 /// Hold only a reference to the current visible item. A redaction, edit or
 /// replaced timeline immediately invalidates the search result.
 final class MatrixHistoryMatch {
-  MatrixHistoryMatch._(this.item, this.position)
+  MatrixHistoryMatch._(this.item, this.position, {this.firstUnread = false})
     : revision = item.contentRevision;
+
+  /// Unread encrypted placeholders still mark the opening position even
+  /// though they have no searchable text.
+  static MatrixHistoryMatch? unread(
+    MatrixTimeline timeline,
+    MatrixTimelineRows rows,
+    String readThrough,
+    String owner,
+  ) {
+    final item = rows.firstUnreadAfter(readThrough, owner);
+    if (item == null || !identical(timeline[item.eventId], item)) return null;
+    return MatrixHistoryMatch._(
+      item,
+      timeline.positionOf(item.eventId)!,
+      firstUnread: true,
+    );
+  }
 
   /// Anchor an already visible reply or its target without searching the
   /// room, requesting a page, or accepting a row from an older timeline.
@@ -27,11 +44,12 @@ final class MatrixHistoryMatch {
   final MatrixTimelineItem item;
   final int position;
   final int revision;
+  final bool firstUnread;
 
   bool current(MatrixTimeline timeline) =>
       identical(item, timeline[item.eventId]) &&
       item.contentRevision == revision &&
-      _searchable(item);
+      (firstUnread || _searchable(item));
 
   /// Available surrounding messages. Never initiate media or history reads.
   Iterable<MatrixTimelineItem> context(MatrixTimeline timeline) sync* {

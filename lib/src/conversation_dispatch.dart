@@ -130,13 +130,17 @@ extension _ConversationDispatch on MessengerController {
       }
       if (unit.isEmpty) break;
       if (contact == null || contact.isArchived) {
-        for (final entry in unit) {
-          _clearPendingAckDelivery(
-            targetDeviceId: entry.targetDeviceId,
-            acknowledgedMessageId: entry.acknowledgedMessageId,
-            kind: entry.kind,
-            expected: entry,
-          );
+        // A single stale chat can contain a whole offline backlog. Drop
+        // only the selected instances and keep all other chats in order.
+        final retired = Set<PendingAckDelivery>.identity()..addAll(unit);
+        final remaining = [
+          for (final row in source.pendingAckDeliveries)
+            if (!retired.contains(row)) row,
+        ];
+        _snapshot = _snapshot.copyWith(pendingAckDeliveries: remaining);
+        for (final entry in retired) {
+          _invalidateSyncEntry(entry);
+          _receiptDiagnostics?.clear(MessengerController._receiptKey(entry));
         }
         continue;
       }

@@ -1,6 +1,8 @@
 //! Value-only ABI for attachment source windows. No pointers, source
 //! identities, object names, keys or file bytes cross this boundary.
-use conest_core::block_schedule::{MAX_SOURCES, Source, choose, may_hedge, refill};
+use conest_core::block_schedule::{
+    MAX_SOURCES, Source, Window, WindowLimits, choose, may_hedge, refill, refill_with_limits,
+};
 
 /// Positive results are late-route milliseconds. Zero preserves existing
 /// evidence, -1 rests the route and -2 consumes its early probe.
@@ -53,7 +55,41 @@ pub extern "C" fn conest_block_schedule_v1(flags: u64, a: f64, b: f64, c: f64, d
     let Some(input) = decode(flags, [a, b, c, d]) else {
         return -1;
     };
-    let Some(window) = refill(&input.sources[..input.count], input.capacity, input.limit) else {
+    pack(refill(
+        &input.sources[..input.count],
+        input.capacity,
+        input.limit,
+    ))
+}
+
+/// Extend the v1 header with held (44..47), linked peers (48..51), the
+/// active peer cap (52..54), retained providers (55..58) and their read
+/// limit (59..62). The high bit is reserved. The result is a v1 window.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_block_schedule_v2(flags: u64, a: f64, b: f64, c: f64, d: f64) -> i64 {
+    if flags >> 63 != 0 {
+        return -1;
+    }
+    let Some(input) = decode(flags & ((1 << 44) - 1), [a, b, c, d]) else {
+        return -1;
+    };
+    let limits = WindowLimits {
+        held: ((flags >> 44) & 15) as u8,
+        linked: ((flags >> 48) & 15) as u8,
+        max_paths: ((flags >> 52) & 7) as u8,
+        retained: ((flags >> 55) & 15) as u8,
+        reads_per_account: ((flags >> 59) & 15) as u8,
+    };
+    pack(refill_with_limits(
+        &input.sources[..input.count],
+        input.capacity,
+        input.limit,
+        limits,
+    ))
+}
+
+fn pack(window: Option<Window>) -> i64 {
+    let Some(window) = window else {
         return -1;
     };
     let mut packed = 0;
@@ -287,6 +323,32 @@ fn decode(flags: u64, rates: [f64; MAX_SOURCES]) -> Option<Input> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constrained_windows_preserve_the_old_header_and_reject_wrong_masks() {
+        let header = (2 << 32) | (2 << 36) | (2 << 40) | 0x8000;
+        let plan = |limits| conest_block_schedule_v2(header | limits, 1.0, 1.0, 0.0, 0.0);
+        assert_eq!(
+            plan(0),
+            conest_block_schedule_v1(header, 1.0, 1.0, 0.0, 0.0)
+        );
+        assert_eq!(plan(1 << 44), 2 | 2 << 3);
+        assert_eq!(plan(2 << 55 | 1 << 59), 1 | 2 << 3 | 1 << 6);
+        assert_eq!(plan(1 << 48 | 2 << 55 | 1 << 59), 2);
+        assert_eq!(plan(1 << 48 | 1 << 52 | 2 << 55), 1 | 1 << 3);
+        for invalid in [
+            4 << 44,
+            4 << 48,
+            2 << 48,
+            5 << 52,
+            1 << 55,
+            4 << 55,
+            9 << 59,
+            1 << 63,
+        ] {
+            assert_eq!(plan(invalid), -1);
+        }
+    }
 
     #[test]
     fn indexed_routes_and_hedge_limits() {

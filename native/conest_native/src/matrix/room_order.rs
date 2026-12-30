@@ -55,10 +55,52 @@ pub fn order(rows: &mut [Value]) {
     });
 }
 
+/// A notification count cannot identify the first unread message.
+/// Only publish a client-side unread count with its corresponding SDK
+/// receipt. Legacy stores and rooms without a marker keep the server badge.
+pub(super) fn read_position(summary: &mut Value, marker: Option<&str>, unread: u64) {
+    let Some(event) = marker else { return };
+    if summary["invited"] == true
+        || !(1..=i64::MAX as u64).contains(&unread)
+        || !event.starts_with('$')
+        || !(2..=255).contains(&event.len())
+        || event.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return;
+    }
+    summary["readThrough"] = Value::String(event.to_owned());
+    summary["unread"] = Value::from(unread);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn receipts_reorder_muted_rooms_without_fabricating_read_markers() {
+        let mut muted = json!({"id":"muted","unread":0,"highlight":0});
+        read_position(&mut muted, Some("$last"), 5);
+        assert_eq!(muted["unread"], 5);
+        assert_eq!(muted["highlight"], 0);
+        assert_eq!(muted["readThrough"], "$last");
+        let mut rooms = [json!({"id":"one","unread":1}), muted];
+        order(&mut rooms);
+        assert_eq!(rooms[0]["id"], "muted");
+
+        for (marker, unread, invited) in [
+            (None, 42, false),
+            (Some("$last"), 0, false),
+            (Some("$last"), 2, true),
+            (Some("last"), 2, false),
+            (Some("$bad id"), 2, false),
+        ] {
+            let mut room = json!({"unread":1,"invited":invited});
+            read_position(&mut room, marker, unread);
+            assert!(room.get("readThrough").is_none());
+            assert_eq!(room["unread"], 1);
+        }
+    }
 
     #[test]
     fn priorities_then_unread_with_invitations_last() {

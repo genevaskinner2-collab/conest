@@ -2,7 +2,7 @@ import 'dart:async';
 
 import '../path_stats.dart';
 import 'block_schedule.dart';
-import 'route_lifecycle.dart';
+import 'route_timing.dart';
 
 /// Shares a file's blocks between the routes to one peer (LAN, Iroh…) in
 /// proportion to what each delivers: each block goes to the route whose
@@ -28,7 +28,6 @@ class RouteStriper<R> {
   final int maxHedgesInFlight;
 
   static const _defaultPrior = 1024.0 * 1024; // 1 MB/s until measured.
-  static const _minHedgeDelay = Duration(seconds: 3);
 
   final Map<R, _RouteState> _routes = {};
   final Set<Timer> _deadlines = {};
@@ -49,6 +48,9 @@ class RouteStriper<R> {
       deadline.cancel();
     }
     _deadlines.clear();
+    for (final state in _routes.values) {
+      state.timing?.close();
+    }
     _routes.clear();
     _hedgesInFlight = 0;
     if (retirePending) {
@@ -80,7 +82,7 @@ class RouteStriper<R> {
   /// Forget only a retired route's measurements. A live lease must still
   /// settle against its original state and the file keeps its byte budget.
   void forgetIdle(R route) {
-    if (inFlightOn(route) == 0) _routes.remove(route);
+    if (inFlightOn(route) == 0) _routes.remove(route)?.timing?.close();
   }
 
   /// [available] routes, best first for the next block: resting routes
@@ -286,7 +288,7 @@ class RouteStriper<R> {
     final elapsed = now.difference(lease.startedAt);
     if (elapsed > Duration.zero && lease.bytes > 0) {
       state.stats.recordSuccess(now, bytes: lease.bytes, took: elapsed);
-      state.addSample(elapsed.inMicroseconds);
+      (state.timing ??= RouteSamples()).record(elapsed.inMicroseconds);
     } else {
       state.stats.recordSuccess(now);
     }
@@ -350,20 +352,8 @@ class RouteStriper<R> {
   /// How long a block on [route] may take before another route may send
   /// it too: twice the slow end (90th percentile) of its recent blocks, at
   /// least 3 s.
-  Duration hedgeDelay(R route) {
-    final state = _state(route);
-    final cached = state.cachedDelay;
-    if (cached != null) return cached;
-    final length = state.blockUs.length;
-    final rank = ((length - 1) * 9 + 5) ~/ 10;
-    // On ordinary fast routes P90 cannot exceed the three-second floor.
-    // Avoid copying and sorting a sample table after every delivered block.
-    if (length == 0 || state.slowSamples < length - rank) {
-      return state.cachedDelay = _minHedgeDelay;
-    }
-    final times = List<int>.of(state.blockUs)..sort();
-    return state.cachedDelay = Duration(microseconds: times[rank] * 2);
-  }
+  Duration hedgeDelay(R route) =>
+      _routes[route]?.timing?.delay ?? RouteSamples.minimum;
 
   /// Whether a block of [bytes] may be sent once more on another route. A
   /// block on a route not measured yet ([probing]) may always be, within the
@@ -438,7 +428,10 @@ class RouteStriper<R> {
     required bool Function(Object error) isCancellation,
   }) async {
     final turn = _turn;
-    bool current() => identical(turn, _turn) && stillActive();
+    // The host can retire this interface while checking a peer or a
+    // transfer. Never start a stale handoff under the replacement turn.
+    bool current() =>
+        identical(turn, _turn) && stillActive() && identical(turn, _turn);
     Future<bool> attempt(StripeLease<R> lease) async {
       try {
         final ok = await send(lease.route);
@@ -555,21 +548,5 @@ class _RouteState {
   int sequence = 0;
   int lastSuccess = 0;
   DateTime? lateUntil;
-  final List<int> blockUs = [];
-  int _nextSample = 0;
-  int slowSamples = 0;
-  Duration? cachedDelay;
-
-  void addSample(int elapsedUs) {
-    final floor = RouteStriper._minHedgeDelay.inMicroseconds ~/ 2;
-    if (blockUs.length < 32) {
-      blockUs.add(elapsedUs);
-    } else {
-      if (blockUs[_nextSample] > floor) slowSamples--;
-      blockUs[_nextSample] = elapsedUs;
-      _nextSample = (_nextSample + 1) & 31;
-    }
-    if (elapsedUs > floor) slowSamples++;
-    cachedDelay = null;
-  }
+  RouteSamples? timing;
 }

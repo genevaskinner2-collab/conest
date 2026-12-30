@@ -63,6 +63,33 @@ Map<String, dynamic> redaction(String id, String target) => {
 };
 
 void main() {
+  test('Matrix quote paging excludes unavailable and already indexed IDs', () {
+    final timeline = MatrixTimeline()
+      ..appendAll([
+        message(r'$original', 'body'),
+        edit(r'$edit', r'$original', 'corrected'),
+        reaction(r'$reaction', r'$original', '👍'),
+        redaction(r'$removed', r'$hidden'),
+      ]);
+    for (final id in [
+      '',
+      'bad',
+      r'$',
+      r'$trailing ',
+      r'$' + 'x' * 255,
+      r'$original',
+      r'$edit',
+      r'$reaction',
+      r'$removed',
+      r'$hidden',
+    ]) {
+      expect(timeline.mayLoadQuote(id), isFalse);
+    }
+    expect(timeline.mayLoadQuote(r'$older'), isTrue);
+    timeline.prependPage([message(r'$older', 'earlier')]);
+    expect(timeline.mayLoadQuote(r'$older'), isFalse);
+  });
+
   group('Matrix timeline rows', () {
     Map<String, dynamic> joined(String id) => {
       'event_id': id,
@@ -76,6 +103,141 @@ void main() {
     List<String> ids(MatrixTimelineRows rows) => [
       for (var index = 0; index < rows.length; index++) rows[index].eventId,
     ];
+
+    test('previews follow the last visible event across both ends', () {
+      final timeline = MatrixTimeline()..prependPage([joined('first')]);
+      String? preview() => timeline.lastVisible(showMembership: false)?.eventId;
+      expect(preview(), isNull);
+      timeline
+        ..prependPage([joined('older')])
+        ..appendAll([joined('latest')]);
+      expect(preview(), isNull);
+      timeline.prependPage([
+        joined('earlier'),
+        message('previous', 'previous'),
+        message('start', 'start'),
+      ]);
+      expect(preview(), 'previous');
+      expect(timeline.lastVisible(showMembership: true)?.eventId, 'latest');
+      timeline.appendAll([edit('update', 'older', 'changed')]);
+      expect(preview(), 'older');
+      timeline.appendAll([redaction('undo', 'update')]);
+      expect(preview(), 'previous');
+      timeline.appendAll([redaction('remove', 'first')]);
+      expect(preview(), 'first');
+      timeline.appendAll([message('live', 'live'), joined('next')]);
+      expect(preview(), 'live');
+      expect(timeline.lastVisible(showMembership: true)?.eventId, 'next');
+      expect(timeline.visibleBodies(showMembership: false), [
+        'start',
+        'previous',
+        '',
+        'live',
+      ]);
+    });
+
+    test('large overlapping history pages keep exact signed positions', () {
+      final timeline = MatrixTimeline();
+      final rows = timeline.displayRows(showMembership: false);
+      for (var p = 0; p < 120; p++) {
+        timeline
+          ..prependPage([
+            if (p > 0) message('-${p * 50}', 'overlap'),
+            for (var i = 1; i <= 50; i++) message('-${p * 50 + i}', 'old'),
+          ])
+          ..appendAll([message('$p', 'live')]);
+        expect(
+          timeline.displayRows(showMembership: false, reuse: rows),
+          same(rows),
+        );
+        expect(rows.length, (p + 1) * 51);
+        expect(rows[0], same(timeline['-${(p + 1) * 50}']));
+        expect(rows[rows.length - 1], same(timeline['$p']));
+      }
+      final snapshot = timeline.items;
+      expect(snapshot, hasLength(6120));
+      for (var position = -6000; position < 120; position++) {
+        final item = timeline.atPosition(position);
+        expect(item.eventId, '$position');
+        expect(rows.rowForAnchor(item), position + 6000);
+        expect(snapshot[position + 6000], same(item));
+      }
+      timeline.prependPage([message('-6001', 'older')]);
+      expect(snapshot.first.eventId, '-6000');
+      expect(() => snapshot.clear(), throwsUnsupportedError);
+    });
+
+    for (final membership in [true, false]) {
+      test(
+        'Matrix first unread resolves hidden receipts, membership=$membership',
+        () {
+          final timeline = MatrixTimeline()
+            ..appendAll([
+              message('a', 'original'),
+              edit('edit', 'a', 'corrected'),
+              reaction('reaction', 'a', '👍'),
+              joined('join'),
+              joined('join-2'),
+              message('mine', 'my own', sender: '@me:x'),
+              message('removed', 'old'),
+              redaction('remove', 'removed'),
+              message('first', 'after', ts: 100),
+              message('second', 'later in sync', ts: 5),
+            ]);
+          final rows = timeline.displayRows(showMembership: membership);
+          for (final receipt in [
+            'a',
+            'edit',
+            'reaction',
+            'join',
+            'removed',
+            'remove',
+          ]) {
+            expect(rows.firstUnreadAfter(receipt, '@me:x')?.eventId, 'first');
+          }
+          expect(rows.firstUnreadAfter('wrong', '@me:x'), isNull);
+          expect(rows.firstUnreadAfter('first', '@me:x')?.eventId, 'second');
+          expect(rows.firstUnreadAfter('second', '@me:x'), isNull);
+          expect(timeline['reaction'], isNull);
+          expect(timeline.positionOf('edit'), isNull);
+          timeline.appendAll([redaction('later', 'first')]);
+          expect(rows.firstUnreadAfter('edit', '@me:x')?.eventId, 'second');
+        },
+      );
+    }
+
+    for (final lazy in [true, false]) {
+      test(
+        'Matrix first unread keeps signed order across a page, lazy=$lazy',
+        () {
+          final timeline = MatrixTimeline()
+            ..appendAll([message('new', 'latest')]);
+          final page = [
+            message('new', 'duplicate'),
+            reaction('new reaction', 'middle', '👍'),
+            message('middle', 'older'),
+            edit('older edit', 'old', 'changed'),
+            message('old', 'old'),
+          ];
+          timeline.prependPage(lazy ? page.map((event) => event) : page);
+          timeline.prependPage([message('start', 'first')]);
+          timeline.appendAll([message('extra', 'after')]);
+          final rows = timeline.displayRows(showMembership: true);
+          expect(
+            rows.firstUnreadAfter('new reaction', '@me:x')?.eventId,
+            'new',
+          );
+          expect(
+            rows.firstUnreadAfter('older edit', '@me:x')?.eventId,
+            'middle',
+          );
+          expect(rows.firstUnreadAfter('start', '@me:x')?.eventId, 'old');
+          expect(rows.firstUnreadAfter('new', '@me:x')?.eventId, 'extra');
+          expect(timeline['old']?.body, 'changed');
+          expect(timeline['middle']?.reactions['👍'], {'@b:x'});
+        },
+      );
+    }
 
     test(
       'direct indexing survives both ends growing and live message edits',
@@ -125,6 +287,8 @@ void main() {
         );
         expect(ids(shown), ['after', 'tail']);
         final group = shown.membershipAt(0);
+        expect(shown.rowForAnchor(group.anchor), 0);
+        expect(shown.rowForAnchor(timeline['after']!), isNull);
         expect(group.items.map((m) => m.eventId), [
           'before',
           'middle',
@@ -146,6 +310,10 @@ void main() {
         expect(ids(shown), ['head', 'after', 'tail', 'last']);
         expect(ids(hidden), ['head', 'tail']);
         expect(shown.membershipAt(1).anchor, same(group.anchor));
+        expect(shown.rowForAnchor(group.anchor), 1);
+        expect(hidden.rowForAnchor(group.anchor), isNull);
+        final unrelated = MatrixTimeline()..appendAll([joined('middle')]);
+        expect(shown.rowForAnchor(unrelated['middle']!), isNull);
         expect(shown.membershipAt(1).items.map((m) => m.eventId), [
           'first',
           'before',
@@ -641,6 +809,7 @@ void main() {
         final timeline = MatrixTimeline()..appendAll([original, change]);
         final item = timeline['m']!;
         final revision = item.contentRevision;
+        final display = timeline.displayRevision;
         final removed = removedCopy(change, targetAt: targetAt);
         timeline
           ..prependPage([removed])
@@ -649,6 +818,7 @@ void main() {
         expect(item.body, 'original');
         expect(item.edited, isFalse);
         expect(item.contentRevision, revision + 1);
+        expect(timeline.displayRevision, greaterThan(display));
       });
     }
 

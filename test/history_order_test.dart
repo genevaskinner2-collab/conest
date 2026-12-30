@@ -86,6 +86,159 @@ void main() {
     }
   });
 
+  test(
+    'short pages use the native order only for a complete eligible page',
+    () {
+      final active = available && HistoryOrder.hasNativeTies;
+      final index = _index();
+      List<_Row>? page(List<_Row> rows, {int? before, int? oldest}) =>
+          index.select(
+            rows,
+            immutable: true,
+            limit: 51,
+            distinct: true,
+            before: before,
+            oldest: oldest,
+          );
+      for (final n in [51, 52, 200, 511]) {
+        final rows = List<_Row>.unmodifiable(
+          List.generate(n, (i) => (stamp: i, id: 'm$i', original: i)),
+        );
+        expect(page(rows, before: 12), isNull);
+        expect(
+          index.select(rows, immutable: false, limit: 51, distinct: true),
+          isNull,
+        );
+        expect(
+          index.select(rows, immutable: true, limit: 200, distinct: false),
+          isNull,
+        );
+        expect(
+          _index(
+            enabled: false,
+          ).select(rows, immutable: true, limit: 51, distinct: true),
+          isNull,
+        );
+        expect(page(rows), active && n > 51 ? _scan(rows, limit: 51) : isNull);
+        if (!active || n <= 51) continue;
+        expect(page(rows, before: 12), _scan(rows, limit: 51, before: 12));
+        final copy = List<_Row>.unmodifiable(rows);
+        expect(page(copy, before: 12), isNull);
+        index.receipted(rows, copy);
+        expect(page(copy, before: 12), _scan(copy, limit: 51, before: 12));
+        expect(
+          index.select(
+            copy,
+            immutable: true,
+            limit: 51,
+            distinct: true,
+            cachedOnly: true,
+          ),
+          isNull,
+        );
+        index.clear();
+        expect(page(copy, before: 12), isNull);
+      }
+      final interior = List<_Row>.unmodifiable(
+        List.generate(
+          128,
+          (i) => (
+            stamp: i == 0
+                ? null
+                : i == 127
+                ? 3
+                : i,
+            id: 'm$i',
+            original: i,
+          ),
+        ),
+      );
+      // Neither endpoint qualifies. The caller must scan for interior rows.
+      expect(page(interior, oldest: 10), isNull);
+      expect(_scan(interior, oldest: 10, limit: 51), hasLength(51));
+    },
+  );
+
+  if (HistoryOrder.hasNativeTies) {
+    test(
+      'short pages retain exact UTF-16 ties, first duplicates and exclusive windows',
+      () {
+        final index = _index();
+        const names = ['é', 'a', '😀', '🙂', '\ue000', 'A', 'я', 'a', '\ud800'];
+        final rows = List<_Row>.unmodifiable(
+          List.generate(
+            477,
+            (i) => (
+              stamp: i == 0 || i == 476 || i % 17 != 0
+                  ? i ~/ names.length
+                  : null,
+              id: names[i % names.length],
+              original: i,
+            ),
+          ),
+        );
+        List<_Row>? page(int? floor, [_Row? cursor]) => index.select(
+          rows,
+          immutable: true,
+          limit: 51,
+          distinct: true,
+          oldest: floor,
+          before: cursor?.stamp,
+          beforeId: cursor?.id ?? '',
+        );
+        for (final floor in [21, 31, 1, null]) {
+          _Row? cursor;
+          for (var pass = 0; pass < 12; pass++) {
+            final actual = page(floor, cursor);
+            final expected = _scan(
+              rows,
+              limit: 51,
+              oldest: floor,
+              before: cursor?.stamp,
+              beforeId: cursor?.id ?? '',
+            );
+            expect(actual, expected);
+            if (expected.length < 51) break;
+            cursor = expected[49];
+          }
+        }
+        index.clear();
+        expect(page(10), _scan(rows, oldest: 10, limit: 51));
+        expect(page(0, rows[100]), isNull);
+      },
+    );
+
+    test('short pages never evict a large history or reuse another source', () {
+      final index = _index();
+      List<_Row> make(int n) => List<_Row>.unmodifiable(
+        List.generate(n, (i) => (stamp: i, id: 'm$i', original: i)),
+      );
+      List<_Row>? page(List<_Row> rows, {int? before, bool cached = false}) =>
+          index.select(
+            rows,
+            immutable: true,
+            limit: 51,
+            distinct: true,
+            before: before,
+            cachedOnly: cached,
+          );
+      final large = List.generate(8, (i) => make(512 + i));
+      for (final rows in large) {
+        expect(page(rows), _scan(rows, limit: 51));
+      }
+      final first = make(98);
+      expect(page(first), _scan(first, limit: 51));
+      for (var n = 101; n < 135; n++) {
+        final rows = make(n);
+        expect(page(rows), _scan(rows, limit: 51));
+      }
+      expect(page(first, before: 21), isNull);
+      for (final rows in large) {
+        expect(page(rows, cached: true), _scan(rows, limit: 51));
+      }
+    });
+  }
+
   if (!available) return;
 
   test(

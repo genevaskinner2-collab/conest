@@ -243,6 +243,61 @@ void main() {
     },
   );
 
+  for (final recharge in [true, false]) {
+    test(
+      'an unchanged accounting snapshot retires older saves, recharge=$recharge',
+      () async {
+        (await fund(7 * mib)).commit();
+        final pending = recharge
+            ? await fund(mib)
+            : quota.reserve(first, outgoing, metered, mib, now)!;
+        final before = await receipt().readAsBytes();
+        final staleGrant = quota.snapshot;
+        pending.refund();
+        quota.trim();
+        final staleRefund = quota.snapshot;
+        if (recharge) {
+          (await fund(mib)).commit();
+        } else {
+          await persist();
+        }
+        expect(await receipt().readAsBytes(), before);
+        final expected = recharge ? cap : 7 * mib;
+        expect((await reopen()).usage(now, metered)!.sentHistory, expected);
+        await writer.save(
+          original.copyWith(
+            syncQuota: recharge ? staleRefund : staleGrant,
+            localeCode: 'ru',
+          ),
+        );
+        final restored = await reopen();
+        expect(restored.usage(now, metered)!.sentHistory, expected);
+        expect(
+          restored.reserve(other, outgoing, metered, cap - expected + 1, now),
+          isNull,
+        );
+        expect(await receipt().readAsBytes(), before);
+      },
+    );
+  }
+
+  test(
+    'an unchanged receipt follows the latest live ledger on reopen',
+    () async {
+      (await fund(7 * mib)).commit();
+      final abandoned = quota.reserve(first, outgoing, metered, mib, now)!;
+      abandoned.refund();
+      quota.trim();
+      await persist();
+      quota = writer.openSyncQuota(owner, quota.snapshot);
+      final next = await fund(mib);
+      next.refund();
+      quota.trim();
+      await persist();
+      expect((await reopen()).usage(now, metered)!.sentHistory, 7 * mib);
+    },
+  );
+
   for (final serialized in [false, true]) {
     test(
       'a stale revision cannot undo a verified refund, serialized=$serialized',
@@ -458,10 +513,19 @@ void main() {
     'receipt write failure holds an in-flight grant but permits ordinary saves',
     () async {
       (await fund(7 * mib)).commit();
+      final before = (await body())['syncAccountingV2'];
       final blocker = await Directory('${receipt().path}.tmp').create();
       final grant = quota.reserve(other, outgoing, metered, mib, now)!;
       expect(await grant.ensure(persist), isFalse);
       expect(grant.permits(metered, now), isFalse);
+      // Discard any optimistic primary prepared alongside the failed write.
+      // Only a hold referencing the prior verified generation can be opened.
+      expect((await body())['syncAccountingV2'], [
+        0,
+        now.millisecondsSinceEpoch ~/ Duration.millisecondsPerDay,
+        before,
+      ]);
+      expect((await reopen()).meteredHeld(now), isTrue);
       grant.refund();
       grant.refund();
       quota.trim();
@@ -477,6 +541,81 @@ void main() {
       await blocker.delete();
     },
   );
+
+  test('an unopened writer cannot clear a prior metered hold', () async {
+    (await fund(7 * mib)).commit();
+    final before = (await body())['syncAccountingV2'];
+    final blocker = await Directory('${receipt().path}.tmp').create();
+    final grant = quota.reserve(other, outgoing, metered, mib, now)!;
+    expect(await grant.ensure(persist), isFalse);
+    await blocker.delete();
+    final held = await store().load();
+    await store().save(held.copyWith(localeCode: 'ru'));
+    expect((await body())['syncAccountingV2'], [
+      0,
+      now.millisecondsSinceEpoch ~/ Duration.millisecondsPerDay,
+      before,
+    ]);
+    final disk = store();
+    final restored = await disk.load();
+    expect(restored.localeCode, 'ru');
+    final ledger = disk.openSyncQuota(owner, restored.syncQuota);
+    expect(ledger.meteredHeld(now), isTrue);
+    expect(ledger.usage(now, metered)!.sentHistory, cap);
+  });
+
+  test(
+    'contact review rechecks the owner after accounting, before staging',
+    () async {
+      (await fund(7 * mib)).commit();
+      final prior = await vault.readAsBytes();
+      final bound = base64Encode(await receipt().readAsBytes());
+      final grant = quota.reserve(other, outgoing, metered, mib, now)!;
+      var changed = false;
+      var prepared = false;
+      final accepted = await grant.ensure(() {
+        return writer.saveContactDecision(
+          original.copyWith(syncQuota: quota.snapshot, localeCode: 'ru'),
+          () {
+            if (base64Encode(receipt().readAsBytesSync()) == bound) return true;
+            changed = true;
+            prepared = File('${vault.path}.tmp').existsSync();
+            return false;
+          },
+        );
+      });
+      expect(changed, isTrue);
+      expect(prepared, isFalse);
+      expect(accepted, isFalse);
+      expect(grant.permits(metered, now), isFalse);
+      expect(await vault.readAsBytes(), prior);
+      expect((await reopen()).usage(now, metered)!.sentHistory, cap);
+    },
+  );
+
+  for (final suffix in ['.tmp', '.bak.tmp']) {
+    test(
+      'a failed $suffix cannot acknowledge or undo a durable grant',
+      () async {
+        (await fund(7 * mib)).commit();
+        final prior = await vault.readAsBytes();
+        final blocker = await Directory('${vault.path}$suffix').create();
+        final grant = quota.reserve(other, outgoing, metered, mib, now)!;
+        expect(await grant.ensure(persist), isFalse);
+        expect(grant.permits(metered, now), isFalse);
+        await blocker.delete();
+        expect(await vault.readAsBytes(), prior);
+        final recovered = await reopen();
+        expect(recovered.usage(now, metered)!.sentHistory, cap);
+        expect(recovered.reserve(first, outgoing, metered, 1, now), isNull);
+        // The serialized save cannot return while a companion still runs.
+        // A retry may settle the same grant, never a second reservation.
+        expect(await grant.ensure(persist), isTrue);
+        grant.commit();
+        expect((await reopen()).usage(now, metered)!.sentHistory, cap);
+      },
+    );
+  }
 
   test(
     'one secure key lookup covers the primary and both companions',

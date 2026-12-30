@@ -561,6 +561,8 @@ Future<void> _openLockedProfile(
       ? NetworkMonitor.android(platformBridge, controller.primeNetworkCost)
       : Platform.isLinux
       ? NetworkMonitor.linux(controller.primeNetworkCost)
+      : Platform.isWindows
+      ? NetworkMonitor.windows(controller.primeNetworkCost)
       : null;
   if (networkMonitor != null) {
     controller.attachNetworkEvents(networkMonitor.dispose);

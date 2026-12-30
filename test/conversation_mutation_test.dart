@@ -2,6 +2,60 @@ import 'package:conest/src/conversation_mutation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('read slots replace full pages and keep appended tails independent', () {
+    for (final n in [2, 127, 128, 129, 256, 257, 512, 8192]) {
+      final slots = List.generate(n, (i) => i);
+      final source = List<int>.unmodifiable(slots);
+      final next = HistoryChange.replaceSlots(source, slots, (i) => 1 + i);
+      expect(next, List.generate(n, (i) => 1 + i));
+      expect(() => next[0] = 4, throwsUnsupportedError);
+      final appended = HistoryChange.plan(
+        n,
+        -1,
+        immutable: true,
+      ).apply(next, (_) => false, insert: n + 1);
+      expect(appended, List.generate(n + 1, (i) => 1 + i));
+      expect(next.length, n);
+      expect(source, slots);
+      expect(
+        HistoryChange.replaceSlots(source, [
+          ...slots.take(n - 1),
+          0,
+        ], (i) => -1).last,
+        n - 1,
+      );
+    }
+  });
+
+  test(
+    'read slots preserve old pages and tolerate a final trace-only target',
+    () {
+      final old = HistoryChange.replaceOrdinal(
+        List<int>.generate(8201, (i) => i),
+        8,
+        8,
+      );
+      final slots = [for (var i = 9; i < old.length; i++) i, 8];
+      final patched = HistoryChange.replaceSlots(old, slots, (i) => -old[i]);
+      expect(patched, [for (var i = 0; i < old.length; i++) i < 8 ? i : -i]);
+      expect(HistoryChange.replaceSlots(patched, [], (_) => -1), same(patched));
+      expect(HistoryChange.replaceSlots(patched, [127], (_) => 72)[127], 72);
+      expect(patched[127], -127);
+      expect(
+        () => HistoryChange.replaceSlots(old, [0, old.length], (_) => -1),
+        throwsRangeError,
+      );
+      expect(
+        () => HistoryChange.replaceSlots(old, [1, 200], (i) {
+          if (i == 200) throw StateError('interrupted');
+          return -1;
+        }),
+        throwsStateError,
+      );
+      expect(old, List<int>.generate(old.length, (i) => i));
+    },
+  );
+
   test(
     'one delivery patch preserves the shared prefix, pages and old tails',
     () {

@@ -27,13 +27,19 @@ Future<Map<String, dynamic>> Function(
 )? legacyHistoryForTesting;
 
 class _HistoryDisk extends VaultStore {
-  _HistoryDisk(this.folder, {bool trial = false, bool fresh = false})
-      : super(
+  static const defaultAccounting = bool.fromEnvironment(
+    'CONEST_M33_ACCOUNTING_TRIAL',
+    defaultValue: true,
+  );
+
+  _HistoryDisk(
+    this.folder, {
+    bool trial = false,
+    bool fresh = false,
+    bool accounting = defaultAccounting,
+  }) : super(
           enableSavedDeletionTrial: trial,
-          enableSyncAccountingTrial: const bool.fromEnvironment(
-            'CONEST_M33_ACCOUNTING_TRIAL',
-            defaultValue: true,
-          ),
+          enableSyncAccountingTrial: accounting,
           enrollFreshSavedProfiles: fresh,
           vaultFileProvider: () async => File('${folder.path}/vault'),
           keyProvider: FileVaultKeyProvider(
@@ -6404,6 +6410,63 @@ void registerMessengerControllerShard10() {
 
       registerHistoryRecoveryResumeCases(linkedPair, idleHistory);
 
+      test('short Saved history preserves all ties across three linked pages', () async {
+        final vault = _MemoryVaultStore();
+        final (alice, _, phone, network, relay, advance) = await linkedPair(
+          aliceVault: vault,
+        );
+        await idleHistory(alice, phone);
+        await alice.flushPendingChanges();
+        final me = alice.identity!;
+        final peer = phone.identity!.deviceId;
+        final base = me.createdAt.toUtc();
+        final rows = List.generate(123, (n) => ChatMessage(
+          id: 'short-${n.toString().padLeft(3, '0')}',
+          conversationId: 'notes',
+          senderDeviceId: me.deviceId,
+          recipientDeviceId: me.deviceId,
+          body: 'note $n',
+          outbound: true,
+          state: DeliveryState.delivered,
+          createdAt: base.subtract(Duration(seconds: (122 - n) ~/ 7)),
+        ));
+        final notes = ConversationRecord(
+          id: 'notes', kind: ConversationKind.direct, peerDeviceId: me.deviceId,
+          messages: [...rows]..shuffle(Random(152)),
+        );
+        vault._snapshot = VaultSnapshot.fromJson(
+          vault._snapshot.copyWith(conversations: [notes]).toJson(),
+        );
+        expect(vault._snapshot.conversations.single.hasDecodedHistory, isTrue);
+        await alice.initialize();
+        network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+        relay.shouldFailStore = (_, _, _, target, _) => target == peer;
+        List<Map<String, dynamic>> pages() => alice
+            .queuedSyncEventsForTesting('history_page', peer)
+            .where((event) => event['chat'] == 'saved')
+            .toList();
+        final ids = <String>[];
+        Object? cursor;
+        for (var n = 0; n < 3; n++) {
+          advance(const Duration(seconds: 5));
+          final request = await historyEnvelope(phone, me.deviceId, 'short-page-$n', {
+            'type': 'history_req',
+            'chats': [{'chat': 'saved', 'cursor': ?cursor}],
+          });
+          await alice.processEnvelopesForTesting([request], failOnProcessingError: true);
+          await _waitForIroh(() => pages().length == n + 1,
+              reason: 'short Saved page $n did not reach the queue');
+          final page = pages().last;
+          final messages = page['messages'] as List;
+          expect(messages.length, n < 2 ? 50 : 23);
+          expect(page['more'], n < 2);
+          ids.addAll(messages.map((row) => jsonDecode(row as String)['id'] as String));
+          cursor = page['cursor'];
+          expect((cursor as Map)['id'], ids.last);
+        }
+        expect(ids, rows.reversed.map((row) => row.id));
+      });
+
       test('M29 concurrent revocations retain settings and all signed removals', () async {
         final vault = _MemoryVaultStore();
         final (alice, _, phone, _, _, _) = await linkedPair(aliceVault: vault);
@@ -6695,10 +6758,14 @@ void registerMessengerControllerShard10() {
 
       const profileSamples = int.fromEnvironment('CONEST_PAGE_SAMPLES');
       if (Platform.environment['CONEST_CHECK_MODE'] != null || profileSamples > 0) {
-        Future<void> benchmark(int pages, int sample) async {
+        Future<void> benchmark(
+          int pages,
+          int sample, {
+          bool accounting = _HistoryDisk.defaultAccounting,
+        }) async {
           final root = await Directory.systemTemp.createTemp('m33-pages-');
           addTearDown(() => root.delete(recursive: true));
-          final disk = _HistoryDisk(root);
+          final disk = _HistoryDisk(root, accounting: accounting);
           final (alice, _, phone, network, relay, _) = await linkedPair(aliceVault: disk);
           await idleHistory(alice, phone);
           final a = alice.identity!;
@@ -6759,7 +6826,7 @@ void registerMessengerControllerShard10() {
           final used = cpu() - ticks;
           final rss = ProcessInfo.currentRss;
           final read = Stopwatch()..start();
-          final data = await _HistoryDisk(root).load();
+          final data = await _HistoryDisk(root, accounting: accounting).load();
           read.stop();
           final messages = data.conversations.expand((c) => c.messages)
               .where((m) => m.id.startsWith('row-'));
@@ -6840,7 +6907,17 @@ void registerMessengerControllerShard10() {
           RangeError.checkValueInInterval(profileSamples, 1, 32);
           RangeError.checkValueInInterval(pages, 1, 40);
           for (var n = 0; n < profileSamples; n++) {
-            test('M33 repeated encrypted pages $n', () => benchmark(pages, n));
+            if (const bool.fromEnvironment('CONEST_PAGE_PAIRED')) {
+              // Keep both arms on one compilation and alternate their order.
+              for (final on in n.isEven ? [false, true] : [true, false]) {
+                test(
+                  'M33 repeated encrypted pages $n accounting=$on',
+                  () => benchmark(pages, n, accounting: on),
+                );
+              }
+            } else {
+              test('M33 repeated encrypted pages $n', () => benchmark(pages, n));
+            }
           }
         }
       }
@@ -6991,6 +7068,9 @@ void registerMessengerControllerShard10() {
         'M33 missing metered evidence preserves direct messages and Wi-Fi history',
         () async {
           final root = _tempDirRemovedAfterTest('m33-metered-');
+          const plugged = PowerState(hasBattery: true, charging: true);
+          final power = _MutablePower(plugged);
+          final energy = EnergyPolicy(source: power, isPhone: false);
           final disk = VaultStore(
             vaultFileProvider: () async => File('${root.path}/vault'),
             keyProvider: FileVaultKeyProvider(
@@ -6999,6 +7079,7 @@ void registerMessengerControllerShard10() {
           );
           final (alice, bob, phone, network, relay, _) = await linkedPair(
             aliceVault: disk,
+            aliceEnergyPolicy: energy,
           );
           await idleHistory(alice, phone);
           final me = alice.identity!;
@@ -7041,7 +7122,30 @@ void registerMessengerControllerShard10() {
           await alice.initialize();
           alice.onConnectivityChanged(interfaceLabel: 'mobile');
           expect(alice.ownSyncStatus().history.allowed, isFalse);
+          expect(alice.ownSyncStatus().history.limit, SyncLimit.historyAccounting);
+          expect(alice.ownDeviceSyncPermission.limit, SyncLimit.historyAccounting);
           expect(alice.ownSyncStatus().quota!.historyLimit, isNull);
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          expect(alice.ownSyncStatus().history.limit, SyncLimit.paused);
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          alice.setAppForegroundState(true);
+          power.state = const PowerState(
+            hasBattery: true,
+            charging: false,
+            batteryPercent: 5,
+          );
+          await energy.refresh(force: true);
+          expect(alice.ownSyncStatus().history.limit, SyncLimit.lowBattery);
+          power.state = const PowerState(
+            hasBattery: true,
+            charging: false,
+            batterySaver: true,
+          );
+          await energy.refresh(force: true);
+          expect(alice.ownSyncStatus().history.limit, SyncLimit.batterySaver);
+          power.state = plugged;
+          await energy.refresh(force: true);
+          expect(alice.ownSyncStatus().history.limit, SyncLimit.historyAccounting);
           await deliver('held-on-mobile');
           expect(alice.messagesFor(me.deviceId).map((m) => m.id),
               isNot(contains('held-on-mobile')));
@@ -7056,6 +7160,7 @@ void registerMessengerControllerShard10() {
           });
           alice.onConnectivityChanged(interfaceLabel: 'wifi');
           expect(alice.ownSyncStatus().history.allowed, isTrue);
+          expect(alice.ownDeviceSyncPermission.allowed, isTrue);
           await deliver('restored-on-wifi');
           final ids = alice.messagesFor(me.deviceId).map((m) => m.id);
           expect(ids, containsAll(['before-loss', 'restored-on-wifi']));
@@ -11030,7 +11135,13 @@ void registerMessengerControllerShard10() {
           ]);
           if (change == 'held revoke') {
             try {
-              await entered.future.timeout(const Duration(seconds: 5));
+              // A receipt can take the relay before the direct link is warm.
+              // Drain it up to the same decryption barrier as a direct send.
+              await _waitForIroh(() {
+                if (!entered.isCompleted) unawaited(alice.pollNow());
+                return entered.isCompleted;
+              }, reason: 'receipt did not reach decryption',
+                  timeout: const Duration(seconds: 5));
               await alice.revokeAccountDevice(sender);
               expect(alice.accountDevices!.deviceFor(sender), isNull);
               vault._snapshot = VaultSnapshot.fromJson(original);

@@ -67,6 +67,126 @@ void main() {
       client.visibleMessage(chat, id)?.content.file;
 
   test(
+    'M30 unchanged file updates keep live rows and controls stable',
+    () async {
+      for (var id = 1; id <= 128; id++) {
+        add(10, id, 77);
+      }
+      progress(77, 20);
+      await drain();
+      final visible = client.messagesOf(10);
+      final transfer = client.files[77]!;
+      var changes = 0;
+      client.addListener(() => changes++);
+      for (var i = 0; i < 40; i++) {
+        progress(77, 20);
+      }
+      await drain();
+      expect(changes, 0);
+      expect(client.files[77], same(transfer));
+      for (final prior in visible) {
+        expect(client.visibleMessage(10, prior.id), same(prior));
+      }
+      progress(77, 21);
+      await drain();
+      expect(changes, 1);
+      expect(client.files[77], isNot(same(transfer)));
+      expect(row(10, 128)?.downloadedBytes, 21);
+      expect(
+        client.chats[10]!.lastMessage,
+        same(client.visibleMessage(10, 128)),
+      );
+    },
+  );
+
+  test('M30 repeated file progress still repairs a late reference', () async {
+    add(10, 1, 77);
+    progress(77, 45);
+    await drain();
+    final initial = client.visibleMessage(10, 1)!;
+    add(11, 3, 77);
+    edit(11, 3, 77);
+    await drain();
+    var changes = 0;
+    client.addListener(() => changes++);
+    progress(77, 45);
+    await drain();
+    expect(changes, 1);
+    expect(row(11, 3)?.downloadedBytes, 45);
+    expect(row(11, 3)?.name, 'revised.pdf');
+    expect(client.visibleMessage(10, 1), same(initial));
+    expect(client.chats[11]!.lastMessage, same(client.visibleMessage(11, 3)));
+  });
+
+  test(
+    'M30 shared file revisions survive uncached progress and split on edits',
+    () async {
+      for (var id = 1; id <= maxTelegramMessagesPerChat; id++) {
+        add(10, id, 77);
+      }
+      await drain();
+      final visible = client.messagesOf(10);
+      final revisions = visible.map((row) => row.content.revision).toSet();
+      expect(revisions, hasLength(maxTelegramMessagesPerChat));
+      var changes = 0;
+      client.addListener(() => changes++);
+      for (var bytes = 1; bytes <= 8; bytes++) {
+        progress(77, bytes);
+        progress(77, bytes);
+      }
+      await drain();
+      expect(changes, 8);
+      expect(client.cachedFileRowsForTesting(77), isNull);
+      for (final prior in visible) {
+        final current = client.visibleMessage(10, prior.id)!;
+        expect(current.content.revision, same(prior.content.revision));
+        expect(current.content.file!.downloadedBytes, 8);
+      }
+      edit(10, 2, 77);
+      progress(77, 9);
+      await drain();
+      expect(
+        revisions.contains(client.visibleMessage(10, 2)!.content.revision),
+        isFalse,
+      );
+      expect(row(10, 2)?.name, 'revised.pdf');
+      expect(row(10, 2)?.downloadedBytes, 9);
+    },
+  );
+
+  test(
+    'M30 noncanonical file aliases cannot replace a live download',
+    () async {
+      add(10, 2, 77);
+      progress(77, 20);
+      await drain();
+      final initial = client.visibleMessage(10, 2)!;
+      for (final id in ['077', '0x4d', '77 ', '+77']) {
+        engine.emit({
+          '@type': 'updateFile',
+          'file': {
+            '@type': 'file',
+            'id': id,
+            'size': 100,
+            'local': {
+              'is_downloading_completed': true,
+              'path': '/fixture/other',
+            },
+          },
+        });
+      }
+      await drain();
+      expect(client.activeDownloads.single.downloadedBytes, 20);
+      expect(client.visibleMessage(10, 2), same(initial));
+      expect(row(10, 2)?.path, isNull);
+      expect(TgFile.parse({'id': '0x4d'}), isNull);
+      expect(TgFile.parse({'id': 0}), isNull);
+      expect(TgFile.parse({'id': -1}), isNull);
+      expect(TgFile.parse({'id': '77'})?.id, 77);
+    },
+  );
+
+  test(
     'M30 an uncached file skips unrelated windows and exact checks reject collisions',
     () async {
       final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];

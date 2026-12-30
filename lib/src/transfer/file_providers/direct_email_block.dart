@@ -140,11 +140,11 @@ final class _DirectProviderAccess implements ProviderAccess {
     this._binding,
     this._current, {
     this.renewing = false,
-    this.matrixPiece,
+    this.position,
   });
 
   final bool renewing;
-  final int? matrixPiece;
+  final int? position;
   final ProviderAccess _access;
   final DirectProviderTransfer _binding;
   final DirectProviderTransfer? Function(ProviderDescriptor) _current;
@@ -171,7 +171,7 @@ final class _DirectProviderAccess implements ProviderAccess {
         !identical(live.sender, sender) ||
         !identical(live.message, message) ||
         (!identical(live.transfer, original) &&
-            (matrixPiece == null ||
+            (position == null ||
                 !identical(live.transfer.attachment, original.attachment) ||
                 live.transfer.relativePath != original.relativePath)) ||
         sender.isHiddenDevice ||
@@ -189,7 +189,7 @@ final class _DirectProviderAccess implements ProviderAccess {
 
     final transfer = live.transfer;
     final file = transfer.attachment;
-    final index = matrixPiece;
+    final index = position;
     return message.id.isNotEmpty &&
         message.id == transfer.messageId &&
         !message.deleted &&
@@ -230,7 +230,8 @@ final class _DirectProviderAccess implements ProviderAccess {
             ? file.chunkCount == 1 &&
                   transfer.completedChunks.isEmpty &&
                   transfer.bytesTransferred == 0
-            : descriptor.providerId == 'matrix' &&
+            : (descriptor.providerId == 'matrix' ||
+                      descriptor.providerId == 'xmpp') &&
                   !transfer.completedChunks.contains(index) &&
                   transfer.bytesTransferred >= 0 &&
                   transfer.bytesTransferred < file.sizeBytes) &&

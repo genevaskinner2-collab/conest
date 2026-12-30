@@ -43,6 +43,199 @@ void main() {
   );
   Future<void> settle() => Future<void>.delayed(Duration.zero);
 
+  group('Windows network cost', () {
+    const channel = MethodChannel('dev.conest.conest/network_cost');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    late List<Completer<int?>> reads;
+    late int stops;
+
+    Future<void> changed() async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(const MethodCall('changed')),
+        null,
+      );
+    }
+
+    setUp(() {
+      stream = StreamController(sync: true);
+      reads = [];
+      stops = 0;
+      primed = [];
+      changes = [];
+      initial = [];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.arguments, isNull);
+        if (call.method == 'stop') {
+          stops++;
+          return null;
+        }
+        expect(call.method, 'read');
+        reads.add(Completer());
+        return reads.last.future;
+      });
+      monitor = NetworkMonitor.windows(primed.add, events: stream.stream);
+    });
+
+    tearDown(() async {
+      await monitor.dispose();
+      await stream.close();
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+
+    test(
+      'the Windows transport stream owns startup and cancellation',
+      () async {
+        await monitor.dispose();
+        primed.clear();
+        const transports = EventChannel(
+          'dev.fluttercommunity.plus/connectivity_status',
+        );
+        var cancelled = false;
+        late MockStreamHandlerEventSink source;
+        messenger.setMockStreamHandler(
+          transports,
+          MockStreamHandler.inline(
+            onListen: (_, events) {
+              source = events;
+              events.success(['wifi', 'vpn']);
+            },
+            onCancel: (_) => cancelled = true,
+          ),
+        );
+        monitor = NetworkMonitor.windows(primed.add);
+        expect(primed, ['metered']);
+        await settle();
+        expect(reads, hasLength(1));
+        reads.single.complete(1);
+        await settle();
+        activate();
+        expect(initial, ['wifi,vpn']);
+        source.success(['none']);
+        await settle();
+        await changed();
+        expect(changes, ['none']);
+        expect(reads, hasLength(1));
+        await monitor.dispose();
+        expect(cancelled, isTrue);
+        expect(stops, 2);
+      },
+    );
+
+    test(
+      'startup and cost-only changes revoke unlimited before reading',
+      () async {
+        expect(primed, ['metered']);
+        stream.add(wifi);
+        reads.single.complete(1);
+        await settle();
+        activate();
+        expect(initial, ['wifi']);
+        for (final flags in [2, 4, 0x40004, 0x80001, 1, 1]) {
+          await changed();
+          expect(primed.last, 'metered');
+          reads.last.complete(flags);
+          await settle();
+        }
+        expect(changes, [
+          'wifi,metered',
+          'wifi,roaming',
+          'wifi,metered',
+          'wifi',
+        ]);
+        expect(reads.length, 7);
+      },
+    );
+
+    test(
+      'unknown, extra cost flags and failed reads never grant free access',
+      () async {
+        activate();
+        for (final flags in [null, 0, -1, 0x10001, 0x20001, 0x100000001]) {
+          stream.add(wifi);
+          reads.last.complete(flags);
+          await settle();
+          expect(primed.last, 'wifi,metered');
+        }
+        await changed();
+        reads.last.completeError(PlatformException(code: 'no_network'));
+        await settle();
+        expect(changes, ['wifi,metered']);
+        messenger.setMockMethodCallHandler(channel, null);
+        stream.add(['ethernet']);
+        await messenger.platformMessagesFinished;
+        await settle();
+        expect(primed.last, 'ethernet,metered');
+      },
+    );
+
+    test(
+      'late free reading cannot overwrite a newer route or its cost',
+      () async {
+        activate();
+        stream.add(wifi);
+        await changed();
+        for (var i = 0; i < 50; i++) {
+          await changed();
+        }
+        stream.add(['ethernet']);
+        expect(reads, hasLength(2));
+        reads.last.complete(1);
+        await settle();
+        expect(reads, hasLength(3));
+        reads.last.complete(0x40002);
+        await settle();
+        reads.first.complete(1);
+        await settle();
+        expect(primed.last, 'ethernet,roaming');
+        expect(changes, ['ethernet,roaming']);
+      },
+    );
+
+    test(
+      'cost events cannot resurrect offline or lost transport state',
+      () async {
+        activate();
+        await changed();
+        expect(reads, isEmpty);
+        stream.add(wifi);
+        stream.add(['none']);
+        await changed();
+        expect(reads, hasLength(1));
+        reads.single.complete(1);
+        await settle();
+        expect(primed.last, 'none');
+        stream.add(wifi);
+        stream.addError(MissingPluginException());
+        await changed();
+        expect(reads, hasLength(2));
+        reads.last.complete(1);
+        await settle();
+        stream.add(['ethernet']);
+        reads.last.complete(1);
+        await settle();
+        await stream.close();
+        await changed();
+        expect(reads, hasLength(3));
+        expect(changes, ['none', 'metered', 'ethernet', 'metered']);
+      },
+    );
+
+    test('dispose retires a pending read and stops exactly once', () async {
+      activate();
+      stream.add(wifi);
+      await monitor.dispose();
+      await monitor.dispose();
+      expect(stream.hasListener, isFalse);
+      reads.single.complete(1);
+      await settle();
+      expect(stops, 1);
+      expect(changes, isEmpty);
+      expect(primed, ['metered']);
+    });
+  });
+
   group('Android network labels', () {
     setUp(() {
       stream = StreamController(sync: true);

@@ -200,6 +200,9 @@ const _localCarriers = [
 /// provider's wait applies after the same account reconnects. Only opaque,
 /// local slot keys reach the limiter. No address goes in a route identifier.
 final class _CarrierBudgets {
+  // The ordinary mailbox window also covers an hour of prior Chatmail
+  // traffic when this address is restored with a different server.
+  static final _mailHistory = NetworkBudgets.email();
   // XMPP, Matrix, mail and both bot networks can retain a bounded history.
   // Keep room for one default slot per kind, including unconfigured adapters.
   final _book = LimiterBook(
@@ -225,8 +228,8 @@ final class _CarrierBudgets {
         if (limiter != null) {
           if (limiter.hasOutstandingTurns) outstanding |= bit;
           if (limiter.isResting) waiting |= bit;
-          if (!limiter.burstIsFull || limiter.usedShare > 0) spent |= bit;
-          if (limiter.currentGap > limiter.budget.gap) throttled |= bit;
+          if (!limiter.burstIsFull || limiter.hasQuotaDebt) spent |= bit;
+          if (limiter.isThrottled) throttled |= bit;
         }
         bit <<= 1;
       }
@@ -283,7 +286,15 @@ final class _CarrierBudgets {
     TransportKind kind,
     LimiterBudget policy,
   ) {
-    final turns = _book.forAccount(_key(snapshot, kind, true)!, policy);
+    final mailQuota =
+        kind == TransportKind.deltaChat &&
+        policy.quota != null &&
+        policy.gap > Duration.zero;
+    final turns = _book.forAccount(
+      _key(snapshot, kind, true)!,
+      policy,
+      retainFor: mailQuota ? _mailHistory : null,
+    );
     _managed[turns] = true;
     return turns;
   }
@@ -621,7 +632,71 @@ final class PrivateHolderReview {
   final bool Function() _current;
 }
 
+// A reload can read the prior vault while a withdrawal is writing, or
+// after its write failed but before the next flush. Keep only the rights
+// to remove, scoped to this profile's save queue and exact signed link.
+// Neither a vault nor a callback is retained. A replaced owner gets a new
+// save queue and can never inherit these records.
+final _holderWithdrawals = Expando<Map<String, _HolderWithdrawal>>();
+
+final class _HolderWithdrawal {
+  _HolderWithdrawal(this.link, this.recipient, this.disabled);
+  final String? link;
+  final String recipient;
+  final Set<TransportKind>? disabled;
+  bool writing = true;
+}
+
 extension PrivateHolderChoices on MessengerController {
+  void _restoreHolderWithdrawals(VaultSnapshot restored) {
+    _snapshot = restored;
+    final pending = _holderWithdrawals[_snapshotSaves];
+    if (pending == null || pending.isEmpty) return;
+    final retry = _snapshotSaves.needsWrite();
+    final retained = <String, _HolderWithdrawal>{};
+    List<ContactRecord>? changed;
+    for (var index = 0; index < restored.contacts.length; index++) {
+      final peer = restored.contacts[index];
+      final id = peer.deviceId;
+      final record = pending[id];
+      if (record == null ||
+          (!record.writing && !retry) ||
+          !peer.ownDevice ||
+          record.recipient != _returnRecipient(peer) ||
+          record.link != _privateLinkBinding(peer)) {
+        continue;
+      }
+      retained[id] = record;
+      final link = record.link;
+      final disabled = record.disabled;
+      var settings = peer.routing.privateHolder;
+      if (disabled == null || link == null) {
+        settings = const PrivateHolderSettings.off();
+        _withdrawForwards((device) => device == id);
+      } else {
+        for (final kind in disabled) {
+          final keep = settings.retainOtherRoutes(link, kind);
+          settings = settings.reviewed(
+            link: link,
+            kind: kind,
+            mode: PrivateHolderMode.off,
+            owner: null,
+          );
+          _withdrawForwards(
+            (device) => device == id,
+            retain: settings.denied ? null : keep,
+          );
+        }
+      }
+      changed ??= List.of(restored.contacts);
+      changed[index] = peer.copyWith(
+        routing: peer.routing.copyWith(privateHolder: settings),
+      );
+    }
+    pending.removeWhere((id, _) => !retained.containsKey(id));
+    if (changed != null) _snapshot = _snapshot.copyWith(contacts: changed);
+  }
+
   @visibleForTesting
   void clearOwnDeviceRoleForTesting(String deviceId) {
     final peer = ownDevices.singleWhere((c) => c.deviceId == deviceId);
@@ -821,6 +896,7 @@ extension PrivateHolderChoices on MessengerController {
       next,
       review._current,
       withdrawing: review.mode == PrivateHolderMode.off,
+      route: review.kind,
       retain: review.mode == PrivateHolderMode.off && !next.denied
           ? peer.routing.privateHolder.retainOtherRoutes(
               review._link,
@@ -854,6 +930,7 @@ extension PrivateHolderChoices on MessengerController {
     PrivateHolderSettings next,
     bool Function() current, {
     required bool withdrawing,
+    TransportKind? route,
     bool Function(String? binding)? retain,
   }) async {
     final id = peer.deviceId;
@@ -899,12 +976,34 @@ extension PrivateHolderChoices on MessengerController {
       if (withdrawing || next.denied) {
         // Restrict immediately, including while an older approval is
         // blocked writing its candidate. It no longer owns this link.
+        final pending = _holderWithdrawals[_snapshotSaves] ??= {};
+        final previous = pending[id];
+        final link = _privateLinkBinding(peer);
+        final recipient = _returnRecipient(peer);
+        final same =
+            previous != null &&
+            previous.link == link &&
+            previous.recipient == recipient;
+        final record = pending[id] = _HolderWithdrawal(
+          link,
+          recipient,
+          next.denied || route == null || (same && previous.disabled == null)
+              ? null
+              : {if (same) ...?previous.disabled, route},
+        );
         _snapshot = apply(_snapshot);
         _withdrawForwards((device) => device == id, retain: retain);
         _forwardReturnPaths.removeWhere(
           (_, path) => path.$1 == peer.irohEndpointId,
         );
-        await _saveSnapshotSilently(notify: false);
+        // A failed write leaves both the restriction and the pruned queue
+        // in memory. A lifecycle flush must publish them together.
+        try {
+          await _saveSnapshotSilently(notify: false, retryOnFlush: true);
+          if (identical(pending[id], record)) pending.remove(id);
+        } finally {
+          record.writing = false;
+        }
       } else {
         // Keep the previous restriction in memory and in unrelated saves
         // until the reviewed carrier is still live at atomic publication.
@@ -915,6 +1014,7 @@ extension PrivateHolderChoices on MessengerController {
             apply: apply,
           );
           if (owns()) {
+            _holderWithdrawals[_snapshotSaves]?.remove(id);
             _transportRegistry?.withdrawQueuedHolders(
               (device) => device == id,
               previousChoice: peer.routing.privateHolder,

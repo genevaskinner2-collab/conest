@@ -272,6 +272,39 @@ pub fn valid_channel_text(text: &str) -> bool {
             .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
 }
 
+/// Display a bounded aggregate, never member identities or externally
+/// fetched custom emoji. Discord can omit the name of a deleted emoji.
+pub fn channel_reaction<'a>(
+    id: Option<&str>,
+    name: Option<&'a str>,
+    count: u64,
+) -> Option<(Option<&'a str>, u32)> {
+    let count = u32::try_from(count).ok().filter(|n| *n != 0)?;
+    if let Some(id) = id {
+        snowflake(id)?;
+        if let Some(name) = name
+            && (!(1..=32).contains(&name.len())
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            return None;
+        }
+    } else {
+        let text = name?;
+        if text.is_ascii()
+            || text.len() > 128
+            || text.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || (c.is_ascii() && !matches!(c, '#' | '*' | '0'..='9'))
+                    || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return None;
+        }
+    }
+    Some((name, count))
+}
+
 /// One incoming webhook, one signed-in session. Only posts acknowledged by
 /// Discord in this session can be reviewed or changed. A new revision also
 /// invalidates old controls when an edit restores the exact original text.
@@ -1237,6 +1270,29 @@ mod tests {
         assert!(!valid_channel_text(&"🗺".repeat(1001)));
         assert!(!valid_channel_text(" \r\n\t "));
         assert!(!valid_channel_text("nul\0"));
+    }
+
+    #[test]
+    fn channel_reactions_are_bounded_visible_counts_only() {
+        for emoji in ["🧑🏽‍💻", "1️⃣", "❤️", "🇩🇪"] {
+            assert_eq!(
+                channel_reaction(None, Some(emoji), 2),
+                Some((Some(emoji), 2))
+            );
+        }
+        assert_eq!(channel_reaction(Some("1"), None, 1), Some((None, 1)));
+        assert_eq!(
+            channel_reaction(Some("1"), Some("cloud_9"), 3),
+            Some((Some("cloud_9"), 3))
+        );
+        for bad in ["", "custom", "👍\n", "👍\u{202e}", "👍 https://example.org"] {
+            assert!(channel_reaction(None, Some(bad), 1).is_none());
+        }
+        assert!(channel_reaction(Some("id"), Some("custom"), 1).is_none());
+        assert!(channel_reaction(Some("1"), Some("custom:bad"), 1).is_none());
+        assert!(channel_reaction(None, None, 1).is_none());
+        assert!(channel_reaction(None, Some("👍"), 0).is_none());
+        assert!(channel_reaction(None, Some("👍"), u64::MAX).is_none());
     }
 
     #[test]

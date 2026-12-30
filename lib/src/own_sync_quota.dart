@@ -21,7 +21,10 @@ extension _OwnSyncQuota on MessengerController {
       _syncQuota?.close();
       _syncQuota = _vaultStore.openSyncQuota(owner, _snapshot.syncQuota);
       _historyService?.close();
-      _historyService = HistoryService(owner, _snapshot.historyService);
+      _historyService = _vaultStore.openHistoryService(
+        owner,
+        _snapshot.historyService,
+      );
     }
     _quotaIdentity = WeakReference(me);
     return _syncQuota;

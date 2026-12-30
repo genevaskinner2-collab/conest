@@ -178,11 +178,11 @@ final class XmppSlotRequest {
     try {
       if (!_active) return null;
       // Never reopen the source or read mutable caller bytes after a wait.
-      final bytes = Uint8List.fromList(sealed).asUnmodifiableView();
-      final actual = length <= ProviderDigest.inlineLimit
-          ? ProviderDigest.name(bytes)
-          : await ProviderDigest.onWorker(bytes);
-      if (actual != descriptor.digest || !_active) return null;
+      final bytes = await ProviderDigest.verifiedSnapshot(
+        sealed,
+        descriptor.digest,
+      );
+      if (bytes == null || !_active) return null;
       ProviderClaim? claim;
       if (_reservations case final reservations?) {
         _uncertain = true;

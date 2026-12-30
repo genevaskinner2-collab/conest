@@ -119,6 +119,55 @@ pub extern "C" fn conest_group_device_admission_v1(
     })
 }
 
+/// Device, account and encryption comparisons, signer pin and match,
+/// endpoint pin, supplied endpoint and match. No identifiers cross the ABI.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_group_recipient_identity_v1(flags: i32) -> i32 {
+    use conest_core::authority::RecipientIdentity;
+    if !(0..256).contains(&flags) || flags & 24 == 16 || flags & 128 != 0 && flags & 96 != 96 {
+        return -1;
+    }
+    RecipientIdentity {
+        same_device: flags & 1 != 0,
+        same_account: flags & 2 != 0,
+        same_encryption: flags & 4 != 0,
+        pinned_signer_matches: (flags & 8 != 0).then_some(flags & 16 != 0),
+        pinned_endpoint_matches: (flags & 96 == 96).then_some(flags & 128 != 0),
+    }
+    .allows() as i32
+}
+
+/// Flags denote the current head, departure, a known pin, matching pin,
+/// a live grant and matching live keys. Actual keys stay outside the ABI.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_group_recipient_v1(
+    flags: i32,
+    parents: i32,
+    held: i32,
+    matching: i32,
+) -> i32 {
+    use conest_core::authority::MembershipRecipient;
+    if !(0..64).contains(&flags)
+        || flags & 12 == 8
+        || flags & 48 == 32
+        || !(0..=16).contains(&parents)
+        || (held | matching) >> 16 != 0
+    {
+        return -1;
+    }
+    MembershipRecipient {
+        current: flags & 1 != 0,
+        departed: flags & 2 != 0,
+        pin_matches: (flags & 4 != 0).then_some(flags & 8 != 0),
+        live_matches: (flags & 16 != 0).then_some(flags & 32 != 0),
+        parents: parents as u8,
+        held: held as u16,
+        matching: matching as u16,
+    }
+    .allows()
+    .map_or(-1, i32::from)
+}
+
 /// Bits 0..6 indicate pending, local, relayed, delivered, read, canceled,
 /// failed. Return the best single bit and the eligible gateway bits at 8..14.
 #[unsafe(no_mangle)]
@@ -426,6 +475,50 @@ pub extern "C" fn conest_group_admin_v1(
 mod tests {
     use super::conest_group_admin_v1 as edit;
     use super::conest_group_device_admission_v1 as admit;
+
+    #[test]
+    fn recipient_pins_distinguish_omissions_from_conflicting_endpoints() {
+        let allow = super::conest_group_recipient_identity_v1;
+        for flags in -1..=256 {
+            let expected = match (flags & 24, flags & 224) {
+                _ if !(0..=255).contains(&flags) => -1,
+                (16, _) | (_, 128 | 160 | 192) => -1,
+                (8, _) | (_, 96) => 0,
+                _ => i32::from(flags & 7 == 7),
+            };
+            assert_eq!(allow(flags), expected, "flags={flags}");
+        }
+    }
+
+    #[test]
+    fn membership_recipients_need_an_exact_live_grant_or_departure_witness() {
+        let allow = super::conest_group_recipient_v1;
+        for flags in 0..128 {
+            for parents in [0, 1, 2, 16] {
+                for held in [0, 1, 2, 3, 0x8001, 0xffff] {
+                    for matching in [0, 1, 2, 3, 0x8001, 0xffff] {
+                        let grant = allow(flags, parents, held, matching);
+                        let expected = match flags {
+                            49 | 61 => parents == 0 && held == 0 && matching == 0,
+                            2 | 3 | 14 | 15 => {
+                                held != 0 && held == matching && held < (1 << parents)
+                            }
+                            _ => false,
+                        };
+                        assert_eq!(grant == 1, expected);
+                    }
+                }
+            }
+        }
+        for bad in [-1, 17, i32::MAX] {
+            assert_eq!(allow(2, bad, 1, 1), -1);
+        }
+        for mask in [-1, 65536, i32::MAX] {
+            assert_eq!(allow(2, 16, mask, mask), -1);
+        }
+        assert_eq!(allow(2, 2, 1, 2), -1);
+        assert_eq!(allow(15, 2, 3, 2), 0);
+    }
 
     #[test]
     fn delivery_rejects_unknown_states_and_preserves_receipt_classes() {

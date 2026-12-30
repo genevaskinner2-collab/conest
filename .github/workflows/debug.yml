@@ -559,8 +559,8 @@ jobs:
           exit 1
       - name: Build Tor's pluggable transports
         run: tool/build_lyrebird.sh android-arm64 build/app/lyrebirdJniLibs/arm64-v8a/liblyrebird.so
-      - name: Reuse the pinned Android TDLib inputs for raw builds
-        if: ${{ inputs.raw_canary && !inputs.isolated_lab }}
+      - name: Reuse the pinned Android TDLib inputs
+        if: ${{ !inputs.isolated_lab }}
         id: android-tdlib
         uses: actions/cache@v4
         with:
@@ -932,8 +932,8 @@ jobs:
           tool/build_lyrebird.sh windows-x64 build/windows/x64/runner/Profile/lyrebird.exe
           mkdir -p dist-stage/conest-debug-windows-x64 dist
           cp -a build/windows/x64/runner/Profile/. dist-stage/conest-debug-windows-x64/
-      - name: Reuse the pinned Windows TDLib inputs for raw builds
-        if: ${{ inputs.raw_canary && !inputs.isolated_lab }}
+      - name: Reuse the pinned Windows TDLib inputs
+        if: ${{ !inputs.isolated_lab }}
         id: windows-tdlib
         uses: actions/cache@v4
         with:

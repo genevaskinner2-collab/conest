@@ -32,6 +32,8 @@ class _AlertApi extends FakeMatrixNative {
     rooms = [_room('Current room')];
   }
 
+  final reads = <String>[];
+
   @override
   Future<Map<String, dynamic>> request(
     String op, [
@@ -39,6 +41,7 @@ class _AlertApi extends FakeMatrixNative {
     Duration timeout = const Duration(minutes: 2),
   ]) async {
     if (op == 'start_sync') return {'notifications': 1};
+    if (op == 'read_receipt') reads.add(parameters['eventId'] as String);
     return super.request(op, parameters, timeout);
   }
 }
@@ -161,7 +164,154 @@ void main() {
   NavigatorState navigator(WidgetTester tester) =>
       Navigator.of(tester.element(room));
 
-  for (final outcome in ['tap', 'replacement', 'profile change']) {
+  final filter = find.byKey(const ValueKey('matrix-room-filter'));
+  final clear = find.byKey(const ValueKey('matrix-room-clear-filter'));
+  Future<void> choose(WidgetTester tester, String view) async {
+    await tester.tap(filter);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('matrix-room-view-$view')));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('Matrix room filters narrow search without opening a room', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 480);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final native = FakeMatrixNative(FakeMatrixHub())
+      ..rooms = [
+        {..._room('Direct A'), 'direct': true},
+        {'roomId': '!b:test', 'name': 'Direct B', 'direct': true},
+        {'roomId': '!c:test', 'name': 'Group', 'unread': 1},
+        {
+          'roomId': '!invite:test',
+          'name': 'Pending',
+          'invited': true,
+          'direct': true,
+          'unread': 1,
+        },
+      ];
+    final owner = await _controller(native);
+    await _show(tester, owner);
+    final stale = tester.widget<ListTile>(room).onTap!;
+    final requests = List.of(native.ops);
+    await choose(tester, 'unread');
+    expect(find.text('Direct A'), findsOneWidget);
+    expect(find.text('Group'), findsOneWidget);
+    expect(find.text('Direct B'), findsNothing);
+    expect(find.textContaining('Pending'), findsNothing);
+    await tester.enterText(search, 'direct');
+    await tester.pumpAndSettle();
+    expect(find.text('Direct A'), findsOneWidget);
+    expect(find.text('Group'), findsNothing);
+    await choose(tester, 'direct');
+    expect(find.text('Direct A'), findsOneWidget);
+    expect(find.text('Direct B'), findsOneWidget);
+    await choose(tester, 'groups');
+    expect(find.text('No rooms found'), findsOneWidget);
+    await tester.enterText(search, '');
+    await tester.pumpAndSettle();
+    expect(find.text('Group'), findsOneWidget);
+    expect(find.text('Direct A'), findsNothing);
+    expect(find.textContaining('Pending'), findsNothing);
+    await choose(tester, 'invitations');
+    expect(find.textContaining('Pending'), findsOneWidget);
+    expect(find.text('Group'), findsNothing);
+    expect(find.text('Direct A'), findsNothing);
+    await tester.tap(clear);
+    await tester.pumpAndSettle();
+    stale();
+    await tester.pumpAndSettle();
+    expect(clear, findsNothing);
+    expect(find.byType(MatrixRoomScreen), findsNothing);
+    expect(find.text('Direct B'), findsOneWidget);
+    expect(native.ops, requests);
+  });
+
+  testWidgets('Matrix unread filter refreshes once and retires on new login', (
+    tester,
+  ) async {
+    final native = FakeMatrixNative(FakeMatrixHub())
+      ..rooms = [
+        _room('Original'),
+        for (var i = 0; i < 512; i++)
+          {
+            'roomId': '!other$i:test',
+            'name': 'Other $i',
+            'invited': true,
+            if (i == 0) 'unread': 9,
+          },
+      ];
+    final owner = await _controller(native);
+    final client = owner.matrixClient;
+    await _show(tester, owner);
+    final nav = navigator(tester);
+    await choose(tester, 'unread');
+    final order = client.order!;
+    final reads = order.reads;
+    final oldTap = tester.widget<ListTile>(room).onTap!;
+    for (var i = 0; i < 4; i++) {
+      client.changed();
+      await tester.pump();
+    }
+    expect(order.reads, reads);
+    native.rooms[0] = {..._room('Original'), 'unread': 0};
+    await client.refreshRooms();
+    oldTap();
+    expect(nav.canPop(), isFalse);
+    await tester.pumpAndSettle();
+    expect(find.text('No rooms found'), findsOneWidget);
+    native.rooms[0] = _room('Replacement');
+    await client.refreshRooms();
+    await tester.pumpAndSettle();
+    expect(find.text('Replacement'), findsOneWidget);
+    final oldClear = tester.widget<IconButton>(clear).onPressed!;
+    await client.login();
+    oldClear();
+    await tester.pumpAndSettle();
+    expect(clear, findsNothing);
+    expect(find.textContaining('Other 0'), findsOneWidget);
+    await choose(tester, 'unread');
+    oldClear();
+    await tester.pumpAndSettle();
+    expect(clear, findsOneWidget);
+    expect(find.textContaining('Other 0'), findsNothing);
+    expect(native.ops, isNot(contains('read_receipt')));
+  });
+
+  testWidgets('a Matrix room can leave the unread filter before navigation', (
+    tester,
+  ) async {
+    final native = FakeMatrixNative(FakeMatrixHub())..rooms = [_room('First')];
+    final owner = await _controller(native);
+    await _show(tester, owner);
+    await choose(tester, 'unread');
+    final nav = navigator(tester);
+    await tester.tap(room);
+    expect(nav.canPop(), isTrue);
+    native.rooms[0] = {..._room('First'), 'unread': 0};
+    await owner.matrixClient.refreshRooms();
+    await tester.pumpAndSettle();
+    expect(find.byType(MatrixRoomScreen), findsNothing);
+    expect(native.ops, isNot(contains('read_receipt')));
+    nav.pop();
+    await tester.pumpAndSettle();
+    expect(find.text('No rooms found'), findsOneWidget);
+  });
+
+  for (final outcome in [
+    'tap',
+    'replacement',
+    'profile change',
+    'edit before navigation',
+    'redaction before navigation',
+    'gap before navigation',
+    'retirement before navigation',
+    'newer posts before navigation',
+    'redaction after navigation',
+  ]) {
     testWidgets(
       'Matrix notification opens only the bound room after $outcome',
       (tester) async {
@@ -201,10 +351,75 @@ void main() {
         if (outcome == 'profile change') {
           owner.appModeOwner = Object();
         }
+        // The tap is synchronous. The route first builds on the next frame.
+        final timeline = client.timeline('!room:test');
+        switch (outcome) {
+          case 'edit before navigation':
+            timeline.appendAll([
+              {
+                ..._message(r'$edit', '* edited'),
+                'content': {
+                  'm.relates_to': {
+                    'rel_type': 'm.replace',
+                    'event_id': r'$new',
+                  },
+                  'm.new_content': {'msgtype': 'm.text', 'body': 'edited'},
+                },
+              },
+            ]);
+          case 'redaction before navigation':
+            timeline.appendAll([
+              {
+                'type': 'm.room.redaction',
+                'event_id': r'$remove',
+                'redacts': r'$new',
+              },
+            ]);
+          case 'gap before navigation':
+            client.resetTimelines();
+            client.timeline('!room:test').appendAll([
+              _message(r'$new', 'Private text'),
+            ]);
+          case 'retirement before navigation':
+            client.retireNotifications();
+          case 'newer posts before navigation':
+            timeline.appendAll([
+              for (var i = 0; i < 50; i++) _message('\$later$i', 'Newer $i'),
+            ]);
+        }
         await tester.pumpAndSettle();
-        if (outcome == 'tap') {
+        expect(native.reads, isEmpty);
+        if (outcome == 'tap' ||
+            outcome == 'newer posts before navigation' ||
+            outcome == 'redaction after navigation') {
           expect(find.byType(MatrixRoomScreen), findsOneWidget);
           expect(find.text('Private text'), findsOneWidget);
+          if (outcome == 'newer posts before navigation') {
+            expect(find.text('Newer 49'), findsNothing);
+            await tester.tap(
+              find.byKey(const ValueKey('matrix-history-latest')),
+            );
+            await tester.pumpAndSettle();
+            expect(find.text('Newer 49'), findsOneWidget);
+            expect(native.reads, [r'$later49']);
+          } else if (outcome == 'redaction after navigation') {
+            native.emit({
+              'type': 'timeline',
+              'roomId': '!room:test',
+              'events': [
+                {
+                  'type': 'm.room.redaction',
+                  'event_id': r'$remove',
+                  'redacts': r'$new',
+                },
+                _message(r'$later', 'Later'),
+              ],
+            });
+            await tester.pumpAndSettle();
+            expect(find.text('Private text'), findsNothing);
+            expect(find.text('Later'), findsNothing);
+            expect(native.reads, isEmpty);
+          }
           Navigator.of(tester.element(find.byType(MatrixRoomScreen))).pop();
           await tester.pumpAndSettle();
           opened.add(taps.single);

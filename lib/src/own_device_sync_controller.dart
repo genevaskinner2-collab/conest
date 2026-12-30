@@ -759,7 +759,11 @@ extension OwnDeviceSyncController on MessengerController {
       return null;
     }
     final updated = List<ConversationRecord>.of(conversations);
-    final appended = _OwnedChatHistory([...held, ...imported]);
+    final appended = _appendImportedRows(
+      index < 0 ? null : conversations[index],
+      held,
+      imported,
+    );
     if (index < 0) {
       updated.add(ConversationRecord(
         id: _crypto.conversationIdFor(peer),
@@ -1921,28 +1925,43 @@ extension OwnDeviceSyncController on MessengerController {
     return file == null ? null : (id: file.id, hash: file.fileHashBase64);
   }
 
+  ReceiptUpdate _planLinkedReceipt(
+    LinkedReceipt event,
+    String chat,
+    ChatMessage message,
+    _FileCompletion? proof, {
+    ContactRecord? sender,
+  }) => LinkedReceiptPolicy.decide(
+    event,
+    message.state.index,
+    outbound: message.outbound,
+    deleted: message.deleted,
+    exact: proof == _fileCompletion(message),
+    completion: proof != null,
+    localOrigin: message.senderDeviceId == identity?.deviceId,
+    siblingOrigin: message.senderDeviceId == sender?.deviceId,
+    recipient: message.recipientDeviceId == chat,
+    shared: proof != null && _ownSyncAllowsChat(chat),
+    transferring: proof != null && _outboundAttachments.containsKey(proof.id),
+  );
+
   /// Only the device which received attachment_complete from the contact
   /// tells its siblings. A later read carries the same evidence in case it
   /// replaces a queued delivery or arrives before the sent copy.
   void _syncConfirmedFile(String chat, String id, AttachmentDescriptor file) {
     final message = _messageById(chat, id);
-    if (message == null ||
-        !message.outbound ||
-        message.deleted ||
-        message.senderDeviceId != identity?.deviceId ||
-        message.recipientDeviceId != chat ||
-        _fileCompletion(message) != (id: file.id, hash: file.fileHashBase64) ||
-        _outboundAttachments.containsKey(file.id) ||
-        (message.state != DeliveryState.delivered &&
-            message.state != DeliveryState.read)) {
-      return;
-    }
+    if (message == null) return;
+    final proof = (id: file.id, hash: file.fileHashBase64);
+    final action = _planLinkedReceipt(
+      LinkedReceipt.announce, chat, message, proof,
+    );
+    if (action != ReceiptUpdate.announce) return;
     _syncToOwnDevices({
       'type': 'state',
       'chat': chat,
       'id': id,
       'state': message.state.name,
-      'attachmentComplete': {'id': file.id, 'sha256': file.fileHashBase64},
+      'attachmentComplete': {'id': proof.id, 'sha256': proof.hash},
     });
   }
 
@@ -1953,34 +1972,24 @@ extension OwnDeviceSyncController on MessengerController {
     DeliveryState receipt,
     _FileCompletion? proof,
   ) {
-    if (!message.outbound ||
-        message.deleted ||
-        proof != _fileCompletion(message)) {
-      return false;
-    }
-    if (proof != null) {
-      // Only a copy of the sending sibling's row. A local transfer is
-      // settled exclusively by the intended recipient's attachment_complete.
-      if (message.senderDeviceId != sender.deviceId ||
-          message.senderDeviceId == identity?.deviceId ||
-          message.recipientDeviceId != chat ||
-          !_ownSyncAllowsChat(chat) ||
-          _outboundAttachments.containsKey(proof.id) ||
-          message.state == DeliveryState.canceled ||
-          message.state == DeliveryState.failed) {
-        return false;
-      }
-    }
-    if (message.state.awaitsRecipientAck &&
-        (proof != null || receipt == DeliveryState.delivered)) {
+    final event = switch (receipt) {
+      DeliveryState.delivered => LinkedReceipt.delivered,
+      DeliveryState.read => LinkedReceipt.read,
+      _ => null,
+    };
+    if (event == null) return false;
+    final update = _planLinkedReceipt(
+      event, chat, message, proof, sender: sender,
+    );
+    if (update == ReceiptUpdate.deliver ||
+        update == ReceiptUpdate.deliverAndRead) {
       _updateMessageState(chat, message.id, DeliveryState.delivered);
-    } else if (receipt != DeliveryState.read) {
-      return false;
     }
-    if (receipt == DeliveryState.read) {
+    if (update == ReceiptUpdate.read || update == ReceiptUpdate.deliverAndRead) {
       _markMessagesReadThroughMessage(chat, message.id);
+      return true;
     }
-    return true;
+    return update == ReceiptUpdate.deliver;
   }
 
   bool get _syncContactsAllowed =>
@@ -2189,6 +2198,9 @@ extension OwnDeviceSyncController on MessengerController {
     });
     final key = SyncOutbox.slot(event).key;
     final outbox = SyncOutbox.plan(event['type']);
+    final telegramChoice = event['type'] == 'tgx'
+        ? telegram.guardBridgeEvent(event)
+        : null;
     for (final device in devices) {
       if (!identical(owner, _directInboxOwner) ||
           (publication != null && !_currentPublication(publication))) {
@@ -2209,6 +2221,7 @@ extension OwnDeviceSyncController on MessengerController {
       final certificate = token == null ? null : accountDevices?.deviceFor(peer);
       final link = certificate == null ? null : _HistoryLink(certificate);
       bool current() => identical(owner, _directInboxOwner) &&
+          (telegramChoice?.call() ?? true) &&
           (token == null ||
               (identical(_coalescingSync[peer]?[key], token) &&
                   (link == null || link.matches(accountDevices?.deviceFor(peer)))));
@@ -2270,7 +2283,7 @@ extension OwnDeviceSyncController on MessengerController {
         payload: payload,
         kind: PendingAckKind.accountSync,
         syncSent: event['type'] == 'sent',
-        editCurrent: token == null ? null : current,
+        editCurrent: token == null && telegramChoice == null ? null : current,
         telegramTurn: event['type'] == 'tgx' ? _telegramBridgeTurn : null,
         deferred: deferred,
         manual: manual,
@@ -2339,7 +2352,9 @@ extension OwnDeviceSyncController on MessengerController {
       return identical(event, _projectSharedSettings(event));
     }
     if (kind == 'reach') return _syncContactsAllowed;
-    if (kind == 'tgx') return conestActive && telegram.bridgeAvailable;
+    if (kind == 'tgx') {
+      return conestActive && telegram.bridgeEventAllowed(event);
+    }
     if (kind == 'have' || kind == 'have_q') {
       final id = event['id'];
       if (id is! String) return false;

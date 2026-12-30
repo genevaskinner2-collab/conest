@@ -39,7 +39,9 @@ extension TelegramRetry on TelegramClient {
         'chat_id': id,
         'message_id': message.id,
       });
-      if (!active() || !_matchesRetry(message, result)) return false;
+      if (!active() || !TelegramRetryPolicy.matches(message, result)) {
+        return false;
+      }
       return await _sendMessage(id, recovered, {
         '@type': 'resendMessages',
         'chat_id': id,
@@ -49,35 +51,5 @@ extension TelegramRetry on TelegramClient {
     } finally {
       _retrying.remove(key);
     }
-  }
-
-  static bool _matchesRetry(TgMessage shown, Map<String, dynamic> result) {
-    if (result['@type'] != 'message' ||
-        tdDecimalInt(result['id']) != shown.id ||
-        tdDecimalInt(result['chat_id']) != shown.chatId) {
-      return false;
-    }
-    final state = result['sending_state'];
-    if (state is! Map ||
-        state['@type'] != 'messageSendingStateFailed' ||
-        state['can_retry'] != true ||
-        state['need_another_sender'] != false ||
-        state['need_another_reply_quote'] != false ||
-        state['need_drop_reply'] != false ||
-        tdDecimalInt(state['required_paid_message_star_count']) != 0 ||
-        state['retry_after'] != 0) {
-      return false;
-    }
-    final row = TgMessage.parse(result);
-    return row != null &&
-        row.outgoing &&
-        !row.scheduled &&
-        row.senderId == shown.senderId &&
-        row.date == shown.date &&
-        row.editedAt == shown.editedAt &&
-        row.replyToId == shown.replyToId &&
-        row.content.kind == shown.content.kind &&
-        row.content.sameText(shown.content) &&
-        row.content.file?.id == shown.content.file?.id;
   }
 }
