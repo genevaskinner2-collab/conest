@@ -30,6 +30,9 @@ class _HistoryDisk extends VaultStore {
   _HistoryDisk(this.folder, {bool trial = false, bool fresh = false})
       : super(
           enableSavedDeletionTrial: trial,
+          enableSyncAccountingTrial: const bool.fromEnvironment(
+            'CONEST_M33_ACCOUNTING_TRIAL',
+          ),
           enrollFreshSavedProfiles: fresh,
           vaultFileProvider: () async => File('${folder.path}/vault'),
           keyProvider: FileVaultKeyProvider(
@@ -256,6 +259,7 @@ class _HistoryReadProbe extends ChatMessage {
 void registerMessengerControllerShard10() {
   _attachmentCheckpointControllerTests();
   registerProviderControllerCases();
+  registerMatrixCacheControllerCases();
   registerRetainedEmailCleanupCases();
   final mode = Platform.environment['CONEST_CHECK_MODE'];
   if (mode != null) {
@@ -6796,6 +6800,7 @@ void registerMessengerControllerShard10() {
           // ignore: avoid_print
           print('M33_BENCH ${jsonEncode({
             'sample': sample, 'notifications': notifications,
+            'accounting': disk.enableSyncAccountingTrial,
             'envelope': VaultEnvelope.isNative,
             'worker_rows': const bool.fromEnvironment('CONEST_VAULT_WORKER_ROWS'),
             'parallel': const bool.fromEnvironment('CONEST_VAULT_PARALLEL'),
@@ -8896,7 +8901,9 @@ void registerMessengerControllerShard10() {
                 // They cannot cost an extra five-hour repair window or hide
                 // the one withdrawal the other device actually needs.
                 final localOnly = {
-                  for (var n = 0; n < 24; n++)
+                  // Even a full directory of private refusals consumes no
+                  // positions in the shared withdrawal sequence.
+                  for (var n = 0; n < 4096; n++)
                     'dev-${(500 + n).toRadixString(16).padLeft(20, '0')}':
                         ContactRemovalTombstone(
                           deviceId: 'dev-${(500 + n).toRadixString(16).padLeft(20, '0')}',
@@ -9280,11 +9287,65 @@ void registerMessengerControllerShard10() {
             expect(allowed, !trial || chat == 'direct');
           }
           fresh.askHistoryForTesting(peer.deviceId);
+          final tagsAdvertised = fresh.contactByDeviceId(peer.deviceId)!
+              .featureCapabilities.contains(ApplicationCapability.ownHistoryRequestV1);
+          if (const bool.fromEnvironment('CONEST_M33_HISTORY_IDS') &&
+              tagsAdvertised) {
+            expect(
+              fresh.historyRequestIdForTesting(peer.deviceId, 'saved'),
+              isNotNull,
+              reason: 'The negotiated Saved replay needs a live request.',
+            );
+          }
+          final page = [
+            row.toJson(),
+            {...row.toJson(), 'id': 'unrelated-id', 'body': 'unrelated'},
+          ];
+          // Tagged producers send strictly descending timestamp/id pairs,
+          // including a deleted row before the receiver filters it.
+          page.sort((left, right) {
+            final at = DateTime.parse(right['createdAt'] as String)
+                .compareTo(DateTime.parse(left['createdAt'] as String));
+            return at != 0
+                ? at
+                : (right['id'] as String).compareTo(left['id'] as String);
+          });
+          final requestId =
+              fresh.historyRequestIdForTesting(peer.deviceId, 'saved');
+          if (requestId != null) {
+            final malformed = await historyEnvelope(
+              phone,
+              me.deviceId,
+              'saved-out-of-order',
+              {
+                'rid': requestId,
+                'type': 'history_page',
+                'chat': 'saved',
+                'more': false,
+                'messages': [
+                  for (final item in page.reversed) jsonEncode(item),
+                ],
+              },
+            );
+            await fresh.processEnvelopesForTesting(
+              [malformed],
+              failOnProcessingError: true,
+            );
+            expect(
+              fresh.messagesFor(me.deviceId)
+                  .where((m) => m.id == row.id || m.id == 'unrelated-id'),
+              isEmpty,
+            );
+            expect(
+              fresh.historyRequestIdForTesting(peer.deviceId, 'saved'),
+              requestId,
+              reason: 'Refused wire order must preserve the live request.',
+            );
+          }
           final payload=await historyEnvelope(phone,me.deviceId,'saved-after-legacy',{
-            'rid': ?fresh.historyRequestIdForTesting(peer.deviceId, 'saved'),
+            'rid': ?requestId,
             'type':'history_page','chat':'saved','more':false,
-            'messages':[jsonEncode(row.toJson()),
-              jsonEncode({...row.toJson(),'id':'unrelated-id','body':'unrelated'})],
+            'messages': [for (final item in page) jsonEncode(item)],
           });
           await fresh.processEnvelopesForTesting([payload],failOnProcessingError:true);
           expect(fresh.messagesFor(me.deviceId).where((m)=>m.id==row.id),hasLength(trial?0:1));
@@ -11706,7 +11767,7 @@ void registerMessengerControllerShard10() {
         });
       }
 
-      Future<void> exhaustedReceiver({required bool peers}) async {
+      Future<void> exhaustedReceiver({required bool peers, bool partial = false}) async {
         final root = await Directory.systemTemp.createTemp('m33-file-quota-');
         addTearDown(() => root.delete(recursive: true));
         final disk = _HistoryDisk(root);
@@ -11728,7 +11789,9 @@ void registerMessengerControllerShard10() {
         network.onAttachmentRange = (path, range, dropped) async {
           if (!dropped && path.$2 == target) blocks++;
         };
-        final bytes = (await fileBytes()).sublist(0, 100 * 1024);
+        final bytes = partial
+            ? (Uint8List(9 << 20)..last = 29)
+            : (await fileBytes()).sublist(0, 100 * 1024);
         const name = 'exhausted-receiver.bin';
         String? staged;
         disk.after = (image) async {
@@ -11768,7 +11831,7 @@ void registerMessengerControllerShard10() {
               for (var i = 0; i < 32; i++)
                 [i.toRadixString(16).padLeft(64, '0'), 1, 0, 0, 0]
             else
-              ['a' * 64, 0, 0, cap, 0],
+              ['a' * 64, 0, 0, partial ? cap - (4 << 20) : cap, 0],
           ],
         ]));
         final receiver = await _createController(
@@ -11784,7 +11847,7 @@ void registerMessengerControllerShard10() {
           receiver.dispose();
           await receiver.flushPendingChanges();
         });
-        expect(receiver.ownSyncStatus().quota!.receivedFile, peers ? 0 : cap);
+        expect(receiver.ownSyncStatus().quota!.receivedFile, peers ? 0 : partial ? cap - (4 << 20) : cap);
         final waits = <(Duration, Timer, void Function())>[];
         addTearDown(() {
           for (final entry in waits) { entry.$2.cancel(); }
@@ -11794,23 +11857,73 @@ void registerMessengerControllerShard10() {
           waits.add((delay, timer, callback));
           return timer;
         });
-        await receiver.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        final firstRange = Completer<void>();
+        final releaseRange = Completer<void>();
+        addTearDown(() {
+          if (!releaseRange.isCompleted) releaseRange.complete();
+        });
+        if (partial) {
+          await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+          network.onAttachmentRange = (path, range, dropped) async {
+            if (dropped || path.$2 != receiver.identity!.irohEndpointId) return;
+            blocks++;
+            if (!firstRange.isCompleted) firstRange.complete();
+            await releaseRange.future;
+          };
+        }
+        await receiver.setOwnDeviceSyncSpeed(
+          partial ? SyncSpeed.fast : SyncSpeed.steady,
+          confirmFast: partial,
+        );
         if (receiver.attachmentAwaitingAcceptance(id!)) {
           await receiver.acceptIncomingAttachment(id!);
         }
+        if (partial) {
+          await firstRange.future.timeout(const Duration(seconds: 10));
+          // Give every request in the same window a chance to reach the
+          // sender while the first authenticated reply remains held.
+          await Future<void>.delayed(const Duration(milliseconds: 150));
+          expect(
+            receiver.blockSourcesForTesting(id!)!.inFlightOn(
+              BlockSource.peer(phone.identity!.deviceId),
+            ),
+            1,
+            reason: 'Only one range fits the remaining allowance.',
+          );
+          expect(blocks, 1, reason: 'Only one range should reach the sender.');
+          expect(phone.ownSyncStatus().quota!.sentFile, 4 << 20);
+          releaseRange.complete();
+          await _waitForIroh(() =>
+              receiver.ownSyncStatus().quota!.receivedFile == cap &&
+              !receiver.blockSourcesForTesting(id!)!.hasRequests &&
+              waits.any((entry) => entry.$1 == midnight.difference(now)),
+              reason: 'The received range did not settle into the full ledger');
+        }
         await _waitForIroh(() => waits.isNotEmpty, reason: 'Missing quota refill');
-        expect(waits.first.$1, midnight.difference(now));
+        final wake = partial
+            ? waits.firstWhere((entry) => entry.$1 == midnight.difference(now))
+            : waits.first;
+        expect(wake.$1, midnight.difference(now));
         expect(receiver.blockSourcesForTesting(id!)!.hasRequests, isFalse);
-        expect(blocks, 0);
-        expect(phone.ownSyncStatus().quota!.sentFile, 0);
+        expect(blocks, partial ? 1 : 0);
+        expect(phone.ownSyncStatus().quota!.sentFile, partial ? 4 << 20 : 0);
         now = midnight;
-        waits.first.$2.cancel();
-        waits.first.$3();
+        if (partial) {
+          // Fast consent expires while the simulated clock crosses midnight.
+          await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+          await receiver.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+        }
+        wake.$2.cancel();
+        wake.$3();
         expect(await waitForFile(receiver, chat, name, receiver, phone, bob), id);
-        expect(blocks, 1);
-        expect(receiver.ownSyncStatus().quota!.receivedFile, bytes.length);
-        expect(phone.ownSyncStatus().quota!.sentFile, bytes.length);
+        expect(blocks, partial ? 3 : 1);
+        final today = bytes.length - (partial ? 4 << 20 : 0);
+        expect(receiver.ownSyncStatus().quota!.receivedFile, today);
+        expect(phone.ownSyncStatus().quota!.sentFile, today);
       }
+
+      test('M33 pending file ranges fit the remaining daily allowance',
+          () => exhaustedReceiver(peers: false, partial: true));
 
       test('M33 exhausted receiver holds linked requests until UTC rollover',
           () => exhaustedReceiver(peers: false));
@@ -12117,6 +12230,13 @@ void registerMessengerControllerShard10() {
               await resumed.closeGroupHistory();
               resumed = _HistoryDisk(root);
               final image = await resumed.load();
+              if (resumed.enableSyncAccountingTrial) {
+                final records = await Directory('${root.path}/vault.sync-usage')
+                    .list().where((entry) => entry is File &&
+                        RegExp(r'[a-f0-9]{64}$').hasMatch(entry.path)).length;
+                expect(records, greaterThan(0),
+                    reason: 'Restart must exercise retained accounting checkpoints.');
+              }
               final persisted = image.transferSessions.singleWhere((s) => s.id == id);
               final count = persisted.bytesTransferred;
               expect(count, inExclusiveRange(previous, size));
@@ -12209,7 +12329,8 @@ void registerMessengerControllerShard10() {
             print(
               'M33_FILE bytes=$size durable=$durable paid=$charges arrivals=$arrivals '
               'resumed_ranges=${resumedOffsets.length} elapsed_ms=${watch.elapsedMilliseconds} '
-              'mode=$mode charged=$charged policy_ms=${(elapsed() - start).inMilliseconds}',
+              'mode=$mode charged=$charged accounting=${resumed.enableSyncAccountingTrial} '
+              'policy_ms=${(elapsed() - start).inMilliseconds}',
             );
           },
           timeout: Timeout(Duration(seconds: real ? pacedSeconds + 180 : 360)),
@@ -13005,7 +13126,8 @@ void registerMessengerControllerShard10() {
             Uint8List bytes,
           })
         >
-        accountWithTwoWaiting() async {
+        accountWithTwoWaiting({bool fullTabletLedger = false}) async {
+          final vault = fullTabletLedger ? _MemoryVaultStore() : null;
           final network = _InProcessIrohNetwork();
           final relay = _FakeRelayClient();
           var now = DateTime.now().toUtc();
@@ -13013,6 +13135,7 @@ void registerMessengerControllerShard10() {
             final controller = await _createController(
               relayClient: relay,
               displayName: name,
+              vaultStore: name == 'Tablet' ? vault : null,
               transportRegistryFactory: network.registry,
               nowProvider: () => now,
             );
@@ -13029,6 +13152,17 @@ void registerMessengerControllerShard10() {
           // elapsed time when a block's pacing delay has expired.
           Timer advanceBlock(Duration wait, void Function() fire) {
             final deadline = now.add(wait);
+            // Accelerate pacing only. A held path cannot open tomorrow's
+            // allowance to rescue a broken choice of today's source.
+            // Quota wakeups are computed in milliseconds. The pacing clock
+            // can still carry a sub-millisecond remainder after a block.
+            if (fullTabletLedger &&
+                deadline.millisecondsSinceEpoch ==
+                    DateTime.utc(now.year, now.month, now.day + 1).millisecondsSinceEpoch) {
+              final wake = Timer(wait, fire);
+              addTearDown(wake.cancel);
+              return wake;
+            }
             return Timer(Duration.zero, () {
               if (deadline.isAfter(now)) now = deadline;
               fire();
@@ -13117,6 +13251,29 @@ void registerMessengerControllerShard10() {
                 'phoneLog=${phone.recentDebugLog.reversed.take(5).join(' | ')}',
             timeout: const Duration(seconds: 40),
           );
+          if (vault != null) {
+            await tablet.flushPendingChanges();
+            final image = await vault.load();
+            final me = image.identity!;
+            final phoneCert = tablet.accountDevices!.deviceFor(phone.identity!.deviceId)!;
+            String stamp(List<Object?> fields) =>
+                hashes.sha256.convert(utf8.encode(jsonEncode(fields))).toString();
+            await vault.save(image.copyWith(syncQuota: [
+              1,
+              stamp([me.accountId, me.accountKeyPublicBase64, me.deviceId,
+                  me.publicKeyBase64, me.signingPublicKeyBase64]),
+              now.millisecondsSinceEpoch ~/ Duration.millisecondsPerDay,
+              [
+                for (var i = 0; i < 31; i++)
+                  [i.toRadixString(16).padLeft(64, '0'), 1, 0, 0, 0],
+                [stamp([phoneCert.deviceId, phoneCert.linkedAt.microsecondsSinceEpoch,
+                    phoneCert.encryptionKeyBase64, phoneCert.signingKeyBase64]), 1, 0, 0, 0],
+              ],
+            ]));
+            await tablet.initialize();
+            tablet.setOwnPullClockForTesting(() => now, advanceBlock);
+            expect(tablet.ownSyncStatus().quota!.receivedHistory, 32);
+          }
           return (
             laptop: laptop,
             bob: bob,
@@ -13227,6 +13384,26 @@ void registerMessengerControllerShard10() {
             greaterThan(0),
             reason: 'the phone was not asked for any block',
           );
+        }, timeout: const Timeout(Duration(seconds: 240)));
+
+        test('M33 paid sibling serves the file when the primary has no quota row', () async {
+          final s = await accountWithTwoWaiting(fullTabletLedger: true);
+          final ledgerDay = s.tablet.ownSyncStatus().quota!.day;
+          await phoneFetchesAndTabletLearns(s);
+          final sources = s.tablet.blockSourcesForTesting(s.id)!;
+          final laptop = BlockSource.peer(s.laptop.identity!.deviceId);
+          final phone = BlockSource.peer(s.phone.identity!.deviceId);
+          expect(sources.sources, [laptop, phone]);
+          final alreadyServed = s.laptop.ownSyncStatus().quota!.sentFile;
+          await s.tablet.acceptIncomingAttachment(s.id);
+          await finish(s.tablet, [s.laptop, s.bob, s.phone], s.id);
+          expect(s.tablet.ownSyncStatus().quota!.day, ledgerDay);
+          expect(sources.deliveredBy(laptop), 0);
+          expect(s.laptop.ownSyncStatus().quota!.sentFile, alreadyServed);
+          expect(sources.deliveredBy(phone),
+              s.tablet.messageForAttachment(s.id)!.attachment!.effectiveChunkCount);
+          expect(s.tablet.ownSyncStatus().quota!.receivedFile, s.bytes.length);
+          expect(await File((await s.tablet.attachmentCachePathFor(s.id))!).readAsBytes(), s.bytes);
         }, timeout: const Timeout(Duration(seconds: 240)));
 
         test('a device that starts or resumes a fetch asks the others who '

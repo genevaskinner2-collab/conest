@@ -64,6 +64,85 @@ extension VaultCarrierInstances on VaultSnapshot {
     );
   }
 
+  /// Compare only fields that bind a running radio or relay connection.
+  /// A fresh vault decode gives lists and radio maps new object identities.
+  ({int retire, int preferences}) _localBindings(VaultSnapshot next) {
+    var presence = 0;
+    var principal = 0;
+    var endpoint = 0;
+    var network = 0;
+    var preferences = 0;
+    var cursor = 0;
+    for (final (kind, bit) in _localCarriers) {
+      final before = carrierAccounts[kind.name];
+      final after = next.carrierAccounts[kind.name];
+      if (identical(before, after)) continue;
+      if (before == null || after == null) {
+        presence |= bit;
+        continue;
+      }
+      bool changed(String field) => before[field] != after[field];
+      if (kind == TransportKind.bitchat) {
+        // This flat record also owns visibility, direct chat and gateway
+        // settings. A restored hidden profile must never keep advertising.
+        final a = BitchatCarrierConfig.fromJson(before);
+        final b = BitchatCarrierConfig.fromJson(after);
+        if (a == null || b == null || !mapEquals(a.toJson(), b.toJson())) {
+          principal |= bit;
+        }
+        continue;
+      }
+      if (kind == TransportKind.tor) {
+        final a = TorCarrierConfig.fromJson(before);
+        final b = TorCarrierConfig.fromJson(after);
+        if (a == null || b == null) {
+          principal |= bit;
+          continue;
+        }
+        if (a.address != b.address) principal |= bit;
+        if (a.pluggableTransports != b.pluggableTransports ||
+            !listEquals(a.bridges, b.bridges)) {
+          network |= bit;
+        }
+        continue;
+      }
+      if (kind == TransportKind.nostr) {
+        if (changed('secretKey')) principal |= bit;
+        final a = before['relays'];
+        final b = after['relays'];
+        if (a is! List || b is! List || !listEquals(a, b)) network |= bit;
+        if (changed('since')) cursor |= bit;
+        continue;
+      }
+      if (changed('link') || changed('host') || changed('port')) {
+        endpoint |= bit;
+      }
+      if (kind == TransportKind.reticulum) {
+        if (changed('identityKey') || changed('nameHash')) principal |= bit;
+        final a = before['radio'];
+        final b = after['radio'];
+        if (!identical(a, b) && (a is! Map || b is! Map || !mapEquals(a, b))) {
+          network |= bit;
+        }
+      } else {
+        if (changed(kind == TransportKind.meshCore ? 'publicKey' : 'nodeNum')) {
+          principal |= bit;
+        }
+        if ((before['appMessages'] == true) != (after['appMessages'] == true)) {
+          preferences |= bit;
+        }
+      }
+    }
+    return MeshOwner.localBindings(
+      presence: presence,
+      principal: principal,
+      endpoint: endpoint,
+      network: network,
+      preferences: preferences,
+      cursor: cursor,
+    );
+  }
+
   /// A private lookup within this vault only. Device ids and resource
   /// changes do not buy a second allowance on the same server account.
   String? _carrierOwner(TransportKind kind) {
@@ -79,6 +158,15 @@ extension VaultCarrierInstances on VaultSnapshot {
     return kind == TransportKind.matrix ? address : address.toLowerCase();
   }
 }
+
+const _localCarriers = [
+  (TransportKind.meshCore, 1),
+  (TransportKind.meshtastic, 2),
+  (TransportKind.reticulum, 4),
+  (TransportKind.nostr, 8),
+  (TransportKind.bitchat, 16),
+  (TransportKind.tor, 32),
+];
 
 /// One book per local installation. A registration is short-lived, but a
 /// provider's wait applies after the same account reconnects. Only opaque,
@@ -251,15 +339,27 @@ extension _PrivateCarrierInstances on MessengerController {
       _carrierKeys.clear();
       _carrierRefreshAskedAt.clear();
       _carrierRefreshAskedDigest.clear();
-      _bitchatChannel = null;
       _discordChannel = null;
-      _meshCoreChannel = null;
-      _meshtasticChannel = null;
-      _nostrChannel = null;
-      _reticulumChannel = null;
       _telegramChannel = null;
-      _torChannel = null;
     } else {
+      final local = _snapshot._localBindings(retaining);
+      for (final (kind, bit) in _localCarriers) {
+        if (local.retire & bit != 0) changes.add(kind);
+      }
+      if (local.preferences & 1 != 0) {
+        _meshCoreChannel?.appMessages =
+            retaining.carrierAccounts[TransportKind
+                .meshCore
+                .name]?['appMessages'] ==
+            true;
+      }
+      if (local.preferences & 2 != 0) {
+        _meshtasticChannel?.appMessages =
+            retaining.carrierAccounts[TransportKind
+                .meshtastic
+                .name]?['appMessages'] ==
+            true;
+      }
       if (retireMask & 1 != 0) changes.add(TransportKind.xmpp);
       if (retireMask & 4 != 0) changes.add(TransportKind.deltaChat);
       final xmpp = _xmppChannel;
@@ -270,6 +370,28 @@ extension _PrivateCarrierInstances on MessengerController {
       if (email != null && !changes.contains(TransportKind.deltaChat)) {
         _retainedCarrierGeneration[email] = _contactApprovalGeneration;
       }
+    }
+
+    if (replace || changes.contains(TransportKind.tor)) {
+      _torChannel = null;
+      _loggedTorError = null;
+    }
+    Future<void>? bluetooth;
+    if (replace || changes.contains(TransportKind.bitchat)) {
+      _bitchatInboxTimer?.cancel();
+      _bitchatInboxTimer = null;
+      bluetooth = _closeBitchatIdentity();
+      _bitchatChannel = null;
+    }
+    if (replace || changes.contains(TransportKind.meshCore)) {
+      _meshCoreChannel = null;
+    }
+    if (replace || changes.contains(TransportKind.meshtastic)) {
+      _meshtasticChannel = null;
+    }
+    if (replace || changes.contains(TransportKind.nostr)) _nostrChannel = null;
+    if (replace || changes.contains(TransportKind.reticulum)) {
+      _reticulumChannel = null;
     }
 
     final registry = _transportRegistry;
@@ -320,13 +442,16 @@ extension _PrivateCarrierInstances on MessengerController {
     // first withdrawal. Neither may start a conflicting session while
     // the old adapter is still draining.
     final previous = _closingCarrierBindings;
-    if (subscriptions.isEmpty && retired.isEmpty) return previous;
+    if (bluetooth == null && subscriptions.isEmpty && retired.isEmpty) {
+      return previous;
+    }
     final closing = Completer<void>();
     _closingCarrierBindings = closing.future;
     Future<void> drain() async {
       try {
         await Future.wait<void>([
           ?previous,
+          ?bluetooth,
           for (final subscription in subscriptions) subscription.cancel(),
           for (final adapter in retired) adapter.detach(),
         ]);

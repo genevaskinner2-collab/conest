@@ -149,19 +149,34 @@ void _cableLinkControllerTests() {
       }
     });
 
-    /// What a probe answer does: the entry is confirmed and the controller
-    /// hears of it.
+    /// Enter through the authenticated reply boundary so the proof retains
+    /// the current contact authorization alongside its interface binding.
     LinkEntry confirmBob() {
-      final entry = alice.cableLinks!.table.confirm(
+      final links = alice.cableLinks!;
+      expect(links.observeBeacon(
         deviceId: bobId,
         ifIndex: 7,
-        ifName: 'enp3s0',
         address: '169.254.20.2',
         relayPort: 7667,
-      );
-      alice.cableLinks!.onConfirmed?.call(entry);
-      return entry;
+      ), isTrue);
+      final probe = links.pendingProbeIdsForTesting
+          .singleWhere((id) => links.awaitingReply(id, bobId));
+      expect(links.onProbeReply(probe, bobId), isTrue);
+      return links.table.confirmedAddress(bobId, '169.254.20.2')!;
     }
+
+    test('a raw table confirmation cannot authorize cable delivery', () async {
+      await rig(bobAnswers: false);
+      final links = alice.cableLinks!;
+      final entry = links.table.confirm(
+        deviceId: bobId, ifIndex: 7, ifName: 'enp3s0',
+        address: '169.254.20.2', relayPort: 7667,
+      );
+      links.onConfirmed?.call(entry);
+      expect(links.candidateRoutes(bobId), isEmpty);
+      expect(alice.peerLanDirectEndpointForTesting(bobId), isNull);
+      expect(leaksLinkLocal(savedState()), isFalse);
+    });
 
     Future<void> foundBob() => _waitForIroh(
       () => alice.cableLinks!.table.all.any((e) => e.deviceId == bobId),
@@ -1261,10 +1276,14 @@ void _cableLinkControllerTests() {
           members: owner.contacts,
         );
         await _waitForIroh(
-          () =>
-              alice.groups.isNotEmpty &&
-              bob.groups.isNotEmpty &&
-              owner.pendingGroupMembershipDeliveries.isEmpty,
+          () {
+            unawaited(owner.pollNow());
+            unawaited(alice.pollNow());
+            unawaited(bob.pollNow());
+            return alice.groups.isNotEmpty &&
+                bob.groups.isNotEmpty &&
+                owner.pendingGroupMembershipDeliveries.isEmpty;
+          },
           reason: 'signed membership did not arrive',
         );
         final a = alice.cableLinks!;
@@ -1521,6 +1540,9 @@ void _cableLinkControllerTests() {
         final settings = alice.identity!.connectivity;
         expect(alice.peerLanDirectEndpointForTesting(bobId)?.host,
             bobHost.address);
+        // The helper now completes a real challenge. A second challenge
+        // observes the existing probe cooldown before revocation is tested.
+        aliceClockOffset += const Duration(seconds: 31);
         links.reprobeConfirmed();
         final pending = links.pendingProbeIdsForTesting.single;
         if (scope == 'peer') {

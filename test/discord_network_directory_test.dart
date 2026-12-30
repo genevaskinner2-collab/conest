@@ -37,6 +37,7 @@ class _Connection extends Fake
             'id': '43',
             'username': 'other',
             'avatar': '0123456789abcdef0123456789abcdef',
+            'banner': 'a_0123456789abcdef0123456789abcdef',
           }
         : {'id': '42', 'username': 'person'},
     [
@@ -48,6 +49,8 @@ class _Connection extends Fake
         'permissions': '0',
         if (applicationId.endsWith('2'))
           'icon': 'a_0123456789abcdef0123456789abcdef',
+        if (applicationId.endsWith('2'))
+          'banner': '0123456789abcdef0123456789abcdef',
       },
     ],
   );
@@ -60,6 +63,7 @@ class _Connection extends Fake
           'communication_disabled_until': '2099-01-01T10:00:00Z',
           if (guildId == '53') 'flags': (1 << 3) | (1 << 7),
           if (guildId == '54') 'avatar': '0123456789abcdef0123456789abcdef',
+          if (guildId == '54') 'banner': '0123456789abcdef0123456789abcdef',
         },
         expected: userId,
         guildId: guildId,
@@ -838,6 +842,11 @@ void main() {
         return;
       }
       final stale = tester.widget<TextButton>(avatar).onPressed!;
+      final banners = DiscordDirectory.features.nativePictures;
+      expect(
+        find.text('Load profile banner'),
+        banners ? findsOneWidget : findsNothing,
+      );
       final maple = find.text('Maple');
       await tester.ensureVisible(maple);
       await tester.pumpAndSettle();
@@ -847,6 +856,14 @@ void main() {
       final icon = tester
           .widget<TextButton>(find.byKey(const ValueKey('discord-server-icon')))
           .onPressed!;
+      expect(
+        find.text('Load server banner'),
+        banners ? findsOneWidget : findsNothing,
+      );
+      expect(
+        find.text('Load server profile banner'),
+        banners ? findsOneWidget : findsNothing,
+      );
       final member = find.byKey(const ValueKey('discord-member-avatar'));
       expect(
         member,
@@ -864,6 +881,7 @@ void main() {
       expect(find.text('Load server icon'), findsNothing);
       expect(find.text('Load profile photo'), findsNothing);
       expect(find.text('Load server profile photo'), findsNothing);
+      expect(find.text('Load server profile banner'), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
     skip: !DiscordDirectory.available,

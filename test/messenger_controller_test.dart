@@ -195,6 +195,7 @@ import 'package:conest/src/conest_theme.dart';
 import 'package:conest/src/ui/seal_avatar.dart';
 import 'package:conest/src/matrix_media.dart';
 import 'package:conest/src/attachment_block_worker.dart';
+import 'package:conest/src/transfer/attachment_block_header.dart';
 import 'package:conest/src/transfer/file_providers/email_cleanup.dart';
 import 'package:conest/src/transfer/file_providers/email_object_io.dart'
     show AccountSmtp, MailSubmission, ObjectImap;
@@ -202,6 +203,7 @@ import 'package:conest/src/transfer/file_providers/provider.dart';
 import 'package:conest/src/transfer/file_providers/provider_session.dart';
 
 part 'forward_broker_cases.dart';
+part 'm45_local_session_cases.dart';
 part 'g9_nostr_receipt_cases.dart';
 part 'g9_receipt_recovery_cases.dart';
 part 'g9_nostr_timeout_cases.dart';
@@ -216,6 +218,7 @@ part 'history_recovery_resume_cases.dart';
 part 'xmpp_controller_cases.dart';
 part 'telegram_controller_cases.dart';
 part 'provider_controller_cases.dart';
+part 'matrix_cache_controller_cases.dart';
 part 'retained_email_cleanup_cases.dart';
 part 'discord_controller_cases.dart';
 part 'cable_links_controller_cases.dart';

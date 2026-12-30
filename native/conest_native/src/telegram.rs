@@ -311,6 +311,17 @@ pub unsafe extern "C" fn conest_telegram_history_media_v2(input: *const i64, wor
     unsafe { history_media(input, words, conest_core::telegram::history_media_v2) }
 }
 
+/// Include saveable documents in the visible history check.
+///
+/// # Safety
+/// Caller provides two consecutive initialized rows of eight i64 values
+/// aligned and readable throughout this synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_history_media_v3(input: *const i64, words: usize) -> u8 {
+    // SAFETY: identical input contract.
+    unsafe { history_media(input, words, conest_core::telegram::history_media_v3) }
+}
+
 unsafe fn history_media(
     input: *const i64,
     words: usize,
@@ -360,6 +371,47 @@ pub unsafe extern "C" fn conest_telegram_dialogs_v1(
             std::slice::from_raw_parts_mut(out, rows),
         );
         result.map_or(-1, |r| r.count as i32 | (i32::from(r.ties) << 16))
+    }
+}
+
+/// Check the old and resumed composer, without copying private text.
+///
+/// # Safety
+/// Caller provides ten initialized, readable, aligned i64 values for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_draft_resume_v1(input: *const i64, words: usize) -> u8 {
+    if words != 10 || input.is_null() || !input.is_aligned() {
+        return 0;
+    }
+    // SAFETY: count and alignment checked, initialized storage supplied by caller.
+    let row = unsafe { &*input.cast::<[i64; 10]>() };
+    u8::from(conest_core::telegram::draft_resume(row))
+}
+
+/// Select rows in one already ordered dialog list.
+///
+/// # Safety
+/// Caller provides distinct, initialized, aligned buffers with the
+/// indicated row count and exclusive access to the output for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_dialog_filter_v1(
+    input: *const u8,
+    rows: usize,
+    filter: u8,
+    out: *mut u16,
+) -> i32 {
+    use conest_core::telegram::{MAX_CHATS, dialog_filter};
+    if input.is_null() || out.is_null() || !out.is_aligned() || !(1..=MAX_CHATS).contains(&rows) {
+        return -1;
+    }
+    // SAFETY: disjoint arrays as promised above; count checked before slicing.
+    unsafe {
+        dialog_filter(
+            std::slice::from_raw_parts(input, rows),
+            filter,
+            std::slice::from_raw_parts_mut(out, rows),
+        )
+        .map_or(-1, |count| count as i32)
     }
 }
 
@@ -1272,6 +1324,58 @@ mod tests {
         assert_eq!(conest_telegram_date_context_v1(11, 86411, 45, 33), 45);
         assert_eq!(conest_telegram_date_context_v1(11, 86411, 45, 10), 0);
         assert_eq!(conest_telegram_date_context_v1(11, 86411, 45, i64::MAX), -1);
+    }
+
+    #[test]
+    fn draft_resume_requires_the_full_pair_and_both_grants() {
+        let row = [1, 2, 1, 2, 1, 2, 1, 2, 10, 3];
+        // SAFETY: initialized aligned row or rejected before dereference.
+        unsafe {
+            assert_eq!(conest_telegram_draft_resume_v1(row.as_ptr(), 10), 1);
+            assert_eq!(conest_telegram_draft_resume_v1(row.as_ptr(), 9), 0);
+            assert_eq!(conest_telegram_draft_resume_v1(std::ptr::null(), 10), 0);
+            assert_eq!(
+                conest_telegram_draft_resume_v1(row.as_ptr().cast::<u8>().add(1).cast(), 10),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn dialog_filters_reject_bad_arrays_and_unknown_modes() {
+        let rows = [1, 2 | 8, 4, 1 | 128];
+        let mut output = [0u16; 4];
+        let input = rows.as_ptr();
+        let out = output.as_mut_ptr();
+        // SAFETY: nonempty disjoint arrays or rejected before dereferencing.
+        unsafe {
+            assert_eq!(conest_telegram_dialog_filter_v1(input, 4, 1, out), 1);
+            assert_eq!(conest_telegram_dialog_filter_v1(input, 4, 5, out), 1);
+            assert_eq!(conest_telegram_dialog_filter_v1(input, 4, 8, out), -1);
+            assert_eq!(conest_telegram_dialog_filter_v1(input, 3001, 1, out), -1);
+            assert_eq!(
+                conest_telegram_dialog_filter_v1(std::ptr::null(), 4, 1, out),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_dialog_filter_v1(input, 4, 1, std::ptr::null_mut()),
+                -1
+            );
+        }
+        assert_eq!(output[0], 3);
+    }
+
+    #[test]
+    fn history_documents_need_a_full_v3_request() {
+        let rows = [[-5, 10, 3, 1790000000, 0, 26, 7, 100]; 2];
+        let input = rows.as_flattened().as_ptr();
+        // SAFETY: valid arrays or length rejected before dereference.
+        unsafe {
+            assert_eq!(conest_telegram_history_media_v2(input, 16), 0);
+            assert_eq!(conest_telegram_history_media_v3(input, 16), 1);
+            assert_eq!(conest_telegram_history_media_v3(input, 17), 0);
+            assert_eq!(conest_telegram_history_media_v3(std::ptr::null(), 16), 0);
+        }
     }
 
     #[test]

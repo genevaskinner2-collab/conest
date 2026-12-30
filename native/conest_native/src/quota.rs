@@ -142,10 +142,25 @@ pub extern "C" fn conest_sync_quota_pull_v1(
     shared: i64,
     bytes: i64,
 ) -> i64 {
+    conest_sync_quota_pull_v2(flags, day, now_ms, shared, bytes, 0)
+}
+
+/// In-flight ranges count once per file index across all hedges. Bit 32
+/// requests a wake at retirement, alongside the normal UTC deadline.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_quota_pull_v2(
+    flags: i64,
+    day: i64,
+    now_ms: i64,
+    shared: i64,
+    bytes: i64,
+    outstanding: i64,
+) -> i64 {
     use conest_core::quota::{FilePull, PeerSlot};
     if !(0..12).contains(&flags)
         || !(-1..=MAX_DAY).contains(&day)
         || !(0..=MAX_DAY * 86_400_000).contains(&now_ms)
+        || outstanding < 0
         || shared < 0
         || bytes <= 0
     {
@@ -163,8 +178,24 @@ pub extern "C" fn conest_sync_quota_pull_v1(
         clock_ready: flags & 1 != 0,
         settling: flags & 2 != 0,
     }
-    .delay_ms(bytes as u64, now_ms as u64)
-    .map_or(-2, |wait| wait as i64)
+    .preview(bytes as u64, now_ms as u64, outstanding as u64)
+    .map_or(-2, |wake| {
+        wake.delay_ms as i64 | (i64::from(wake.on_release) << 32)
+    })
+}
+
+#[test]
+fn preview_counts_active_ranges_against_the_current_day() {
+    use conest_sync_quota_pull_v2 as pull;
+    let cap = 1 << 30;
+    assert_eq!(pull(1, 0, 0, cap - 8, 4, 4), 0);
+    assert_eq!(pull(1, 0, 0, cap - 8, 4, 5), (1 << 32) | 86_400_000);
+    assert_eq!(pull(1, 0, 0, cap - 8, 9, 5), 86_400_000);
+    assert_eq!(pull(1, 0, 86_400_000, cap, 1, cap - 1), 0);
+    assert_eq!(pull(1, 0, 86_400_000, cap, 1, cap), (1 << 32) | 86_400_000);
+    for invalid in [-1, cap + 1, i64::MAX] {
+        assert_eq!(pull(1, 0, 0, 0, 1, invalid), -2);
+    }
 }
 
 #[test]

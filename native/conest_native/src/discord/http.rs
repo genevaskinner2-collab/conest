@@ -2,6 +2,7 @@
 //! exactly one browser grant. Access tokens never enter the Dart response.
 //! Only the worker isolate waits for HTTP, retirement signals cancellation.
 use super::{automated, discord};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use matrix_sdk::reqwest::{self, Client, header, redirect};
 use serde_json::{Value, json};
 use std::{
@@ -24,6 +25,7 @@ const GUILDS: &str = "/api/v10/users/@me/guilds";
 const LINKS: &str = "/api/v10/users/@me/connections";
 const ACCESS: &str = "/api/v10/oauth2/@me";
 const INVITE: &str = "invite";
+const PICTURE: &str = "picture";
 const REDIRECT: &str = "http://127.0.0.1:53217/conest/discord";
 const MAX_INPUT: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
@@ -312,6 +314,7 @@ struct Transport {
     client: Option<Client>,
     grant: Option<Grant>,
     retry: Option<Instant>,
+    image_only: bool,
 }
 
 impl Transport {
@@ -332,7 +335,81 @@ impl Transport {
         Ok(client)
     }
 
+    /// A one-shot ticket has no grant or previous HTTP client. It cannot
+    /// be converted to or from a login, even after an unsuccessful read.
+    fn image_request(
+        &mut self,
+        input: &Value,
+    ) -> Result<(reqwest::RequestBuilder, discord::Rendition), Error> {
+        if self.grant.is_some()
+            || self.client.is_some()
+            || self.image_only
+            || !input.as_object().is_some_and(|obj| {
+                obj.keys()
+                    .all(|key| matches!(key.as_str(), "path" | "source" | "expected" | "guild"))
+            })
+        {
+            return Err(Error::Invalid);
+        }
+        let owner = input["expected"].as_str().ok_or(Error::Invalid)?;
+        let guild = match input.get("guild") {
+            None | Some(Value::Null) => None,
+            Some(id) => Some(id.as_str().ok_or(Error::Invalid)?),
+        };
+        let path = input["source"].as_str().ok_or(Error::Invalid)?;
+        let image = discord::Rendition::for_path(owner, guild, path).ok_or(Error::Invalid)?;
+        self.image_only = true;
+        let request = self
+            .client()?
+            .get(format!(
+                "https://cdn.discordapp.com{path}?size={}",
+                image.edge()
+            ))
+            .header(header::ACCEPT, "image/png")
+            .timeout(Duration::from_secs(12));
+        Ok((request, image))
+    }
+
+    async fn image(&mut self, input: &Value) -> Result<Value, Error> {
+        let (request, image) = self.image_request(input)?;
+        let mut response = request.send().await?;
+        if response.status().as_u16() == 429 {
+            let retry = response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()?.parse::<f64>().ok());
+            return Err(Error::Refused(discord::failure(429, false, retry, None)));
+        }
+        let mime = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|value| value.split(';').next());
+        if response.status().as_u16() != 200
+            || !mime.is_some_and(|v| v.trim().eq_ignore_ascii_case("image/png"))
+            || response
+                .content_length()
+                .is_some_and(|n| n > image.max_bytes() as u64)
+        {
+            return Err(Error::Unavailable);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > image.max_bytes() - bytes.len() {
+                return Err(Error::Unavailable);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        image_reply(image, &bytes)
+    }
+
     async fn execute(&mut self, input: &Value) -> Result<Value, Error> {
+        if self.image_only {
+            return Err(Error::Invalid);
+        }
+        if input["path"] == PICTURE {
+            return self.image(input).await;
+        }
         let started = Instant::now();
         if let Some(deadline) = self.retry
             && deadline > started
@@ -451,6 +528,16 @@ impl Transport {
             }
         }
     }
+}
+
+/// Keep the JSON HTTP contract. Both conversion steps run off the UI
+/// thread, and the isolate returns the bounded binary to its owning view.
+fn image_reply(image: discord::Rendition, bytes: &[u8]) -> Result<Value, Error> {
+    let header = bytes.first_chunk::<24>().ok_or(Error::Unavailable)?;
+    if !image.accepts(bytes.len() as u64, header) {
+        return Err(Error::Unavailable);
+    }
+    Ok(Value::String(STANDARD.encode(bytes)))
 }
 
 #[derive(Default)]
@@ -676,6 +763,46 @@ mod tests {
         assert!(grant.route(member).is_none());
         grant.accept(ME, &json!({"id":"1"})).unwrap();
         assert_eq!(grant.route(member).unwrap(), member);
+    }
+
+    #[test]
+    fn pictures_require_a_fresh_credential_free_ticket_and_a_fixed_rendition() {
+        let hash = "a_0123456789abcdef0123456789abcdef";
+        let lookup = json!({"expected":"1","guild":"2","source":format!("/guilds/2/users/1/banners/{hash}.png"),"path":"picture"});
+        let mut transport = Transport::default();
+        for (key, value) in [
+            ("form", "x"),
+            ("expected", "3"),
+            ("guild", "3"),
+            ("source", "/avatars/1/../../other"),
+        ] {
+            let mut raw = lookup.clone();
+            raw[key] = json!(value);
+            assert!(transport.image_request(&raw).is_err());
+        }
+        let (request, image) = transport.image_request(&lookup).ok().unwrap();
+        let request = request.build().unwrap();
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(
+            request.url().as_str(),
+            format!("https://cdn.discordapp.com/guilds/2/users/1/banners/{hash}.png?size=512")
+        );
+        assert_eq!(request.headers()[header::ACCEPT], "image/png");
+        assert!(!request.headers().contains_key(header::AUTHORIZATION));
+        assert!(!request.headers().contains_key(header::COOKIE));
+        assert!(transport.image_request(&lookup).is_err());
+        let login = consent();
+        let mut authenticated = Transport::default();
+        Exchange::parse(&login, None)
+            .unwrap()
+            .install(&mut authenticated.grant, Instant::now(), issued())
+            .unwrap();
+        assert!(authenticated.image_request(&lookup).is_err());
+        let mut png = *b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\0\0\x02\0\0\0\0\x80abcdefghi";
+        let response = image_reply(image, &png).ok().unwrap();
+        assert_eq!(STANDARD.decode(response.as_str().unwrap()).unwrap(), png);
+        png[19] = 1;
+        assert!(image_reply(image, &png).is_err());
     }
 
     #[test]

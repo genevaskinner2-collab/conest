@@ -93,6 +93,77 @@ ScrollPosition _scroll(WidgetTester tester) =>
     tester.widget<ListView>(find.byType(ListView)).controller!.position;
 
 void main() {
+  for (final retire in ['redaction', 'gap', 'latest']) {
+    testWidgets('Matrix search jumps directly into history until $retire', (
+      tester,
+    ) async {
+      final client = await _client();
+      client.history.appendAll([
+        for (var i = 1; i <= 4096; i++)
+          _event(i, text: i == 87 ? 'Find this' : 'Message'),
+      ]);
+      await _show(tester, client);
+      expect(client.reads, ['e4096']);
+      Finder key(String value) => find.byKey(ValueKey(value));
+      await tester.tap(key('matrix-room-search'));
+      await tester.pumpAndSettle();
+      await tester.enterText(key('matrix-history-query'), 'Find this');
+      await tester.pump(const Duration(milliseconds: 180));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey(('matrix-history-hit', 'e87'))),
+      );
+      await tester.pumpAndSettle();
+      final jump = key('matrix-history-jump');
+      await tester.ensureVisible(jump);
+      await tester.tap(jump);
+      client.history.appendAll([_event(4097)]);
+      client.changed();
+      await tester.pumpAndSettle();
+      final target = find.byKey(
+        const ValueKey(('matrix-history-target', 'e87')),
+      );
+      expect(target.hitTestable(), findsOneWidget);
+      expect(find.text('Find this 87'), findsOneWidget);
+      expect(find.text('Message 4097'), findsNothing);
+      final top = tester.getTopLeft(target);
+      client.history.prependPage([for (var i = 0; i > -50; i--) _event(i)]);
+      client.history.appendAll([_event(4098)]);
+      client.changed();
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(target), top);
+      expect(client.reads, ['e4096']);
+      expect(client.history.copies, 0);
+      if (retire == 'redaction') {
+        client.history.appendAll([
+          {
+            'event_id': 'delete',
+            'type': 'm.room.redaction',
+            'sender': '@bob:test',
+            'origin_server_ts': 4099,
+            'redacts': 'e87',
+            'content': <String, dynamic>{},
+          },
+        ]);
+      } else if (retire == 'gap') {
+        client.history = _History()..appendAll([_event(87), _event(4098)]);
+      }
+      client.changed();
+      await tester.pumpAndSettle();
+      if (retire != 'latest') {
+        expect(target, findsNothing);
+        expect(find.text('Find this 87'), findsNothing);
+      }
+      expect(client.reads, ['e4096']);
+      await tester.tap(key('matrix-history-latest'));
+      await tester.pumpAndSettle();
+      expect(key('matrix-history-latest'), findsNothing);
+      expect(find.text('Message 4098'), findsOneWidget);
+      expect(client.reads, ['e4096', 'e4098']);
+      expect(client.history.copies, 0);
+    });
+  }
+
   testWidgets(
     'Matrix room rows preserve a scrolled anchor without history copies',
     (tester) async {

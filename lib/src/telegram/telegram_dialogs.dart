@@ -10,6 +10,24 @@ typedef _Native =
 typedef _Order =
     int Function(Pointer<Int64>, Pointer<Uint8>, int, Pointer<Uint32>);
 
+typedef _NativeFilter =
+    Int32 Function(Pointer<Uint8>, Size, Uint8, Pointer<Uint16>);
+typedef _Filter = int Function(Pointer<Uint8>, int, int, Pointer<Uint16>);
+
+enum TelegramDialogFilter {
+  all(0),
+  unread(1),
+  direct(2),
+  groups(3),
+  channels(4),
+  drafts(5),
+  mentions(6),
+  reactions(7);
+
+  const TelegramDialogFilter(this._code);
+  final int _code;
+}
+
 abstract final class TelegramDialogs {
   static final _order = _load();
   static bool get native => _order != null;
@@ -19,6 +37,82 @@ abstract final class TelegramDialogs {
     final library = telegramNativeLibrary;
     if (library == null || !library.providesSymbol(symbol)) return null;
     return library.lookupFunction<_Native, _Order>(symbol, isLeaf: true);
+  }
+
+  static final _filter = _loadFilter();
+  static bool get nativeFilter => _filter != null;
+  static _Filter? _loadFilter() {
+    const symbol = 'conest_telegram_dialog_filter_v1';
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_NativeFilter, _Filter>(symbol, isLeaf: true);
+  }
+
+  /// Keep the TDLib order of the current list. Passing no filter has
+  /// no per-chat cost. Only the draft view consults composer presence.
+  static List<TgChat> filter(
+    List<TgChat> rows,
+    TelegramDialogFilter choice,
+    bool Function(TgChat) hasDraft,
+  ) {
+    if (rows.isEmpty || choice == TelegramDialogFilter.all) return rows;
+    final n = rows.length;
+    final select = _filter;
+    if (select != null && n <= maxTelegramChats) {
+      return using((arena) {
+        final input = arena<Uint8>(n);
+        for (var i = 0; i < n; i++) {
+          final row = rows[i];
+          final kind = switch (row.kind) {
+            TgChatKind.other => 0,
+            TgChatKind.private => 1,
+            TgChatKind.group => 2,
+            TgChatKind.channel => 3,
+            TgChatKind.secret => 4,
+            TgChatKind.saved => 5,
+          };
+          input[i] =
+              kind |
+              (row.unread > 0 ? 8 : 0) |
+              (row.markedUnread ? 16 : 0) |
+              (row.unreadMentions > 0 ? 32 : 0) |
+              (row.unreadReactions > 0 ? 64 : 0) |
+              (choice == TelegramDialogFilter.drafts && hasDraft(row)
+                  ? 128
+                  : 0);
+        }
+        final out = arena<Uint16>(n);
+        final length = select(input, n, choice._code, out);
+        if (length < 0 || length > n) return const <TgChat>[];
+        var previous = -1;
+        final result = <TgChat>[];
+        for (var i = 0; i < length; i++) {
+          final index = out[i];
+          if (index <= previous || index >= n) return const <TgChat>[];
+          result.add(rows[index]);
+          previous = index;
+        }
+        return result;
+      });
+    }
+    bool matches(TgChat row) => switch (choice) {
+      TelegramDialogFilter.all => true,
+      TelegramDialogFilter.unread =>
+        row.unread > 0 ||
+            row.markedUnread ||
+            row.unreadMentions > 0 ||
+            row.unreadReactions > 0,
+      TelegramDialogFilter.direct =>
+        row.kind == TgChatKind.private ||
+            row.kind == TgChatKind.secret ||
+            row.kind == TgChatKind.saved,
+      TelegramDialogFilter.groups => row.kind == TgChatKind.group,
+      TelegramDialogFilter.channels => row.kind == TgChatKind.channel,
+      TelegramDialogFilter.drafts => hasDraft(row),
+      TelegramDialogFilter.mentions => row.unreadMentions > 0,
+      TelegramDialogFilter.reactions => row.unreadReactions > 0,
+    };
+    return rows.where(matches).toList(growable: false);
   }
 
   /// Send numeric list positions once per changed permutation. Exact ties

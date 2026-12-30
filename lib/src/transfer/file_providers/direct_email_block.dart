@@ -140,9 +140,11 @@ final class _DirectProviderAccess implements ProviderAccess {
     this._binding,
     this._current, {
     this.renewing = false,
+    this.matrixPiece,
   });
 
   final bool renewing;
+  final int? matrixPiece;
   final ProviderAccess _access;
   final DirectProviderTransfer _binding;
   final DirectProviderTransfer? Function(ProviderDescriptor) _current;
@@ -164,11 +166,14 @@ final class _DirectProviderAccess implements ProviderAccess {
       return false;
     }
     final live = _current(descriptor);
-    final (:sender, :message, :transfer) = _binding;
+    final (:sender, :message, transfer: original) = _binding;
     if (live == null ||
         !identical(live.sender, sender) ||
         !identical(live.message, message) ||
-        !identical(live.transfer, transfer) ||
+        (!identical(live.transfer, original) &&
+            (matrixPiece == null ||
+                !identical(live.transfer.attachment, original.attachment) ||
+                live.transfer.relativePath != original.relativePath)) ||
         sender.isHiddenDevice ||
         !sender.canSendOutbound ||
         sender.accountKeysDiffer ||
@@ -182,7 +187,9 @@ final class _DirectProviderAccess implements ProviderAccess {
       return false;
     }
 
+    final transfer = live.transfer;
     final file = transfer.attachment;
+    final index = matrixPiece;
     return message.id.isNotEmpty &&
         message.id == transfer.messageId &&
         !message.deleted &&
@@ -216,14 +223,23 @@ final class _DirectProviderAccess implements ProviderAccess {
         !transfer.pausedByMe &&
         !transfer.pausedByPeer &&
         !transfer.storageReserveBlocked &&
-        transfer.completedChunks.isEmpty &&
-        transfer.bytesTransferred == 0 &&
         file.protocolVersion == 2 &&
         file.chunkSize == MessengerController._attachmentChunkSize &&
-        file.chunkCount == 1 &&
         file.chunkHashes.isEmpty &&
-        file.sizeBytes > 0 &&
-        file.sizeBytes <= file.chunkSize &&
-        descriptor.length == file.sizeBytes + 16;
+        (index == null
+            ? file.chunkCount == 1 &&
+                  transfer.completedChunks.isEmpty &&
+                  transfer.bytesTransferred == 0
+            : descriptor.providerId == 'matrix' &&
+                  !transfer.completedChunks.contains(index) &&
+                  transfer.bytesTransferred >= 0 &&
+                  transfer.bytesTransferred < file.sizeBytes) &&
+        descriptor.length ==
+            AttachmentPolicy.retainedPieceBytes(
+              file.sizeBytes,
+              file.chunkSize,
+              file.chunkCount,
+              index ?? 0,
+            );
   }
 }

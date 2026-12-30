@@ -339,6 +339,7 @@ final class DiscordAccount {
     DiscordDirectory current, {
     DiscordGuild? guild,
     DiscordMembership? membership,
+    bool banner = false,
   }) {
     if (_disposed ||
         _busy ||
@@ -350,9 +351,18 @@ final class DiscordAccount {
         (guild != null && !current.guilds.contains(guild))) {
       return null;
     }
+    final Duration? window;
+    if (_active case DiscordImageLifetime session) {
+      window = session.remainingAccess(current);
+      if (window == null || window <= Duration.zero) return null;
+    } else {
+      window = null;
+    }
     final String? path;
     if (membership == null) {
-      path = guild == null ? current.avatarPath : guild.iconPath;
+      path = guild == null
+          ? (banner ? current.bannerPath : current.avatarPath)
+          : (banner ? guild.bannerPath : guild.iconPath);
     } else {
       if (_active case DiscordMembershipHistory client
           when guild != null &&
@@ -362,14 +372,22 @@ final class DiscordAccount {
                 client.recentMembership(current, guild.id),
                 membership,
               )) {
-        path = membership.avatarPath;
+        path = banner ? membership.bannerPath : membership.avatarPath;
       } else {
         return null;
       }
     }
     return path == null
         ? null
-        : (_picture = DiscordPictureRequest._(this, owner, current, path));
+        : (_picture = DiscordPictureRequest._(
+            this,
+            owner,
+            current,
+            path,
+            guild?.id,
+            banner,
+            window,
+          ));
   }
 
   void setFavorite(

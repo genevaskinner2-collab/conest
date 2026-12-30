@@ -243,6 +243,51 @@ pub fn project(offset: u16, count: u64, mutations: bool) -> Option<Projection> {
     })
 }
 
+/// The mutation protocol admits up to twice the live directory limit.
+/// Spend the remaining positions only on eligible withdrawals. Empty or
+/// malformed private refusals must not occupy a position or force a retry.
+pub fn project_withdrawals(offset: u16, count: u64, eligible: u64) -> Option<Projection> {
+    let contacts = count.min(u64::from(CONTACTS)) as u16;
+    let available = eligible.min(u64::from(2 * CONTACTS - contacts)) as u16;
+    let live = project(offset, count, true)?.live;
+    let skip = offset.saturating_sub(contacts).min(available);
+    Some(Projection {
+        live,
+        skip,
+        take: (available - skip).min(PAGE - live),
+        terminal: Some(offset + PAGE >= contacts + available),
+    })
+}
+
+#[test]
+fn withdrawal_pages_consume_the_remaining_negotiated_positions() {
+    for count in [0, 1, 19, 20, 21, 4095, 4096, u64::MAX] {
+        let live = count.min(4096);
+        for eligible in [0, 1, 20, 4095, 4096, 4097, 8192, u64::MAX] {
+            let removed = eligible.min(8192 - live);
+            let mut seen = 0;
+            let mut offset = 0;
+            loop {
+                let page = project_withdrawals(offset, count, eligible).unwrap();
+                assert_eq!(seen, page.skip);
+                seen += page.take;
+                let rows = page.live + page.take;
+                let end = page.terminal.unwrap();
+                assert!(receipt(offset, rows, true, true, false, end, None));
+                if end {
+                    assert_eq!(u64::from(seen), removed);
+                    assert_eq!(u64::from(offset + rows), live + removed);
+                    break;
+                }
+                assert_eq!(rows, PAGE);
+                offset += PAGE;
+            }
+        }
+    }
+    assert_eq!(project_withdrawals(19, 1, 1), None);
+    assert_eq!(project_withdrawals(8200, 1, 1), None);
+}
+
 #[test]
 fn contact_projection_and_receipt_share_page_boundaries() {
     for mutations in [false, true] {

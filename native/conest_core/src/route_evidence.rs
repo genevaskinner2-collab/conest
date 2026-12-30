@@ -69,12 +69,63 @@ fn record<T>(rows: &mut Routes<T>, route: &[u16], value: T, cap: usize, replace:
 #[derive(Default)]
 pub struct RouteEvidence {
     sent: Recent<Routes<u32>, 4096>,
+    probes: HashMap<Key, Key>,
+    replies: Recent<Vec<i64>, 4096>,
+    capabilities: Recent<i64, 4096>,
     confirmed: Recent<u32, 2048>,
     stores: Recent<Routes<i64>, 2048>,
     unanswered: Recent<Routes<i64>, 4096>,
 }
 
 impl RouteEvidence {
+    /// Only the registered recipient can consume a pending probe. The
+    /// caller checks the profile and contact binding before applying a reply.
+    pub fn start_probe(&mut self, peer: &[u16], id: &[u16]) -> bool {
+        if self.probes.len() >= 64 || self.probes.contains_key(id) {
+            return false;
+        }
+        self.probes.insert(id.into(), peer.into());
+        true
+    }
+    pub fn matches_probe(&self, peer: &[u16], id: &[u16]) -> bool {
+        self.probes.get(id).is_some_and(|p| p.as_ref() == peer)
+    }
+    pub fn finish_probe(&mut self, peer: &[u16], id: &[u16]) -> bool {
+        if !self.matches_probe(peer, id) {
+            return false;
+        }
+        self.probes.remove(id);
+        true
+    }
+    /// The preflight avoids opening over-budget requests. Commit repeats
+    /// the check after async decryption so a concurrent batch cannot overrun.
+    pub fn admit_reply(&mut self, peer: &[u16], now: i64, commit: bool) -> bool {
+        let recent = |then: &i64| (0..60_000_000).contains(&now.saturating_sub(*then));
+        if self
+            .replies
+            .get(peer)
+            .is_some_and(|times| times.len() >= 30 && times.iter().all(recent))
+        {
+            return false;
+        }
+        if commit {
+            let times = self.replies.edit(peer);
+            times.retain(recent);
+            times.push(now);
+        }
+        true
+    }
+    /// 0 = wait window elapsed, 1 = an answer may still arrive, 2 = ask.
+    pub fn capabilities(&mut self, peer: &[u16], now: i64) -> i32 {
+        if let Some(last) = self.capabilities.get(peer) {
+            let dt = now.saturating_sub(*last);
+            if (0..60_000_000).contains(&dt) {
+                return i32::from(dt < 20_000_000);
+            }
+        }
+        *self.capabilities.edit(peer) = now;
+        2
+    }
     pub fn confirmed_count(&self) -> usize {
         self.confirmed.rows.len()
     }
@@ -183,6 +234,40 @@ mod tests {
     const ID: &[u16] = &[200];
     const A: &[u16] = &[300];
     const B: &[u16] = &[400];
+    #[test]
+    fn probe_slots_require_the_expected_peer_and_are_single_use() {
+        let mut table = RouteEvidence::default();
+        for n in 0..64 {
+            assert!(table.start_probe(PEER, &[n]));
+        }
+        assert!(!table.start_probe(A, ID));
+        assert!(!table.finish_probe(A, &[5]));
+        assert!(table.matches_probe(PEER, &[5]));
+        assert!(table.finish_probe(PEER, &[5]));
+        assert!(!table.finish_probe(PEER, &[5]));
+        assert!(!table.start_probe(A, &[17]));
+        assert!(table.start_probe(A, ID));
+    }
+    #[test]
+    fn probe_budgets_are_per_recipient_and_rechecked_after_decryption() {
+        let mut table = RouteEvidence::default();
+        for _ in 0..60 {
+            assert!(table.admit_reply(A, 0, false));
+        }
+        for i in 0..30 {
+            assert!(table.admit_reply(A, i, true));
+        }
+        assert!(!table.admit_reply(A, 59_999_999, true));
+        assert!(table.admit_reply(B, 59_999_999, true));
+        assert!(table.admit_reply(A, 60_000_000, true));
+        assert!(!table.admit_reply(A, 60_000_000, true));
+        assert!(table.admit_reply(A, -1, true));
+        assert_eq!(table.capabilities(A, 0), 2);
+        assert_eq!(table.capabilities(A, 19_999_999), 1);
+        assert_eq!(table.capabilities(A, 20_000_000), 0);
+        assert_eq!(table.capabilities(A, 60_000_000), 2);
+        assert_eq!(table.capabilities(A, 0), 2);
+    }
     #[test]
     fn confirmations_do_not_prove_an_unrelated_path() {
         let mut table = RouteEvidence::default();

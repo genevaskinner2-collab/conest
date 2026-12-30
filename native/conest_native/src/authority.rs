@@ -182,6 +182,26 @@ pub unsafe extern "C" fn conest_group_notice_v1(input: *const u64, len: usize) -
     notice_requires_pull(words).map_or(-1, i64::from)
 }
 
+/// Dispatch a parked sibling envelope only for matching live membership.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_group_sibling_replay_v1(facts: u32) -> i32 {
+    use conest_core::authority::{SiblingReplay, sibling_replay};
+    if facts > 15 {
+        return -1;
+    }
+    match sibling_replay(
+        facts & 1 != 0,
+        facts & 2 != 0,
+        facts & 4 != 0,
+        facts & 8 != 0,
+    ) {
+        SiblingReplay::Discard => 0,
+        SiblingReplay::Park => 1,
+        SiblingReplay::Wait => 2,
+        SiblingReplay::Dispatch => 3,
+    }
+}
+
 /// Replace the input prefix with retained envelope ordinals, oldest first.
 /// Returns a count, or -1 without mutation for an invalid frame.
 ///
@@ -346,6 +366,16 @@ mod tests {
         assert_eq!(select(1 | 2 | 4 | 64), 4 | (7 << 8));
         assert_eq!(select(1 | 8 | 32), 8 | (8 << 8));
         assert_eq!(select(32 | 64), 64);
+    }
+
+    #[test]
+    fn sibling_replay_reports_park_wait_and_dispatch_separately() {
+        let plan = super::conest_group_sibling_replay_v1;
+        assert_eq!(plan(4), 1);
+        assert_eq!(plan(13), 2);
+        assert_eq!(plan(5), 3);
+        assert_eq!(plan(7), 0);
+        assert_eq!(plan(21), -1);
     }
 
     #[test]

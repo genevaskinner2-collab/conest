@@ -9,6 +9,7 @@
 //! number of tunnels, each with a time limit.
 
 use std::{
+    future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
     time::Duration,
@@ -21,7 +22,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use tor_rtcompat::PreferredRuntime;
@@ -45,6 +46,19 @@ const MAX_HEAD: usize = 8 * 1024;
 pub struct WebProxy {
     pub port: u16,
     pub task: JoinHandle<()>,
+    credentials: (String, String),
+}
+
+impl WebProxy {
+    pub fn matches(&self, user: &str, password: &str) -> bool {
+        self.credentials.0 == user && self.credentials.1 == password
+    }
+}
+
+impl Drop for WebProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// Starts the proxy on 127.0.0.1 (a free port) for [client], answering
@@ -64,26 +78,51 @@ pub async fn start(
         base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
     );
     let expected = Arc::new(expected);
-    let slots = Arc::new(Semaphore::new(MAX_TUNNELS));
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
-            };
-            let Ok(slot) = slots.clone().try_acquire_owned() else {
-                // Busy: closed at once rather than queued.
-                drop(stream);
-                continue;
-            };
-            let client = client.clone();
-            let expected = expected.clone();
-            tokio::spawn(async move {
-                let _ = serve(stream, &client, &expected).await;
-                drop(slot);
-            });
+    let task = spawn_listener(listener, move |stream| {
+        let client = client.clone();
+        let expected = expected.clone();
+        async move {
+            let _ = serve(stream, &client, &expected).await;
         }
     });
-    Ok(WebProxy { port, task })
+    Ok(WebProxy {
+        port,
+        task,
+        credentials: (user, password),
+    })
+}
+
+/// All accepted tunnels belong to this listener. Aborting its owner drops
+/// the JoinSet and cancels its children, including pending request headers.
+fn spawn_listener<F, Work>(listener: TcpListener, serve: F) -> JoinHandle<()>
+where
+    F: Fn(TcpStream) -> Work + Send + 'static,
+    Work: Future<Output = ()> + Send + 'static,
+{
+    let slots = Arc::new(Semaphore::new(MAX_TUNNELS));
+    tokio::spawn(async move {
+        let mut children = JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let work = serve(stream);
+                    children.spawn(async move {
+                        work.await;
+                        drop(slot);
+                    });
+                }
+                _ = children.join_next(), if !children.is_empty() => {}
+            }
+        }
+    })
 }
 
 async fn serve(
@@ -280,6 +319,84 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_listener_and_its_tunnels_share_one_owner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+        struct Count {
+            opened: AtomicUsize,
+            closed: AtomicUsize,
+            changed: Notify,
+        }
+        struct Closed(Arc<Count>);
+        impl Drop for Closed {
+            fn drop(&mut self) {
+                self.0.closed.fetch_add(1, Ordering::SeqCst);
+                self.0.changed.notify_one();
+            }
+        }
+        let count = Arc::new(Count {
+            opened: AtomicUsize::new(0),
+            closed: AtomicUsize::new(0),
+            changed: Notify::new(),
+        });
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let events = count.clone();
+        let task = spawn_listener(listener, move |stream| {
+            let count = events.clone();
+            async move {
+                let _guard = Closed(count.clone());
+                count.opened.fetch_add(1, Ordering::SeqCst);
+                count.changed.notify_one();
+                std::future::pending::<()>().await;
+                drop(stream);
+            }
+        });
+        let owner = WebProxy {
+            port,
+            task,
+            credentials: ("useruseruseruser".into(), "passpasspasspass".into()),
+        };
+        assert!(owner.matches("useruseruseruser", "passpasspasspass"));
+        assert!(!owner.matches("useruseruseruser", "differentpassword"));
+        assert!(!owner.matches("differentusername", "passpasspasspass"));
+        let mut connections = Vec::new();
+        for _ in 0..2 {
+            connections.push(
+                TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                    .await
+                    .unwrap(),
+            );
+        }
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let changed = count.changed.notified();
+                if count.opened.load(Ordering::SeqCst) == 2 {
+                    break;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(owner);
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let changed = count.changed.notified();
+                if count.closed.load(Ordering::SeqCst) == 2 {
+                    break;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .unwrap();
+        for mut connection in connections {
+            assert_eq!(connection.read(&mut [0u8; 1]).await.unwrap(), 0);
+        }
+    }
 
     const AUTH: &str = "Basic dXNlcnVzZXJ1c2VydXNlcjpwYXNzcGFzc3Bhc3NwYXNz";
 

@@ -138,6 +138,39 @@ void main() {
     expect(() => plan(4097, 450), throwsStateError);
   });
 
+  test('M45 same-profile binding changes retire only the affected carrier', () {
+    final mode = Platform.environment['CONEST_MESH_BINDINGS_NATIVE'];
+    if (mode != null) expect(MeshOwner.isBindingsNative, mode == '1');
+    final extended = Platform.environment['CONEST_MESH_EXTENDED_NATIVE'];
+    if (extended != null) {
+      expect(MeshOwner.isExtendedBindingsNative, extended == '1');
+    }
+    ({int retire, int preferences}) select({
+      int presence = 0,
+      int principal = 0,
+      int endpoint = 0,
+      int network = 0,
+    }) => MeshOwner.localBindings(
+      presence: presence,
+      principal: principal,
+      endpoint: endpoint,
+      network: network,
+      preferences: 3,
+      cursor: 8,
+    );
+    expect(select(), (retire: 0, preferences: 3));
+    expect(select(endpoint: 1), (retire: 1, preferences: 2));
+    expect(select(network: 12), (retire: 12, preferences: 3));
+    expect(select(principal: 2, presence: 8), (retire: 10, preferences: 1));
+    expect(select(presence: 16, network: 32), (retire: 48, preferences: 3));
+    expect(select(principal: 18), (retire: 18, preferences: 1));
+    expect(select(principal: 32), (retire: 32, preferences: 3));
+    expect(() => select(presence: 64), throwsStateError);
+    expect(() => select(network: 16), throwsStateError);
+    expect(() => select(network: 1), throwsStateError);
+    expect(() => select(principal: 257), throwsStateError);
+  });
+
   test('M45 batch estimates honor fractional credit and named waits', () {
     final mode = Platform.environment['CONEST_MESH_BURST_NATIVE'];
     if (mode != null) expect(MeshOwner.isBurstNative, mode == '1');

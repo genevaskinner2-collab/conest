@@ -371,6 +371,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   final _viewportKey = GlobalKey();
   final _newestKey = GlobalKey();
   MatrixTimelineRows? _rows;
+  MatrixHistoryMatch? _historyAnchor;
   MatrixTimelineItem? _renderedNewest;
   int? _renderedRevision;
   bool _readScheduled = false;
@@ -450,6 +451,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _targetRoom = null;
     _lastRead = null;
     _rows = null;
+    _historyAnchor = null;
     _renderedNewest = null;
     _renderedRevision = null;
     _partnerState = null;
@@ -711,7 +713,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   void _markRead() {
     // A native chooser can cover the room without changing the Flutter
     // route or app lifecycle. Recheck after it closes, even on cancellation.
-    if (_pickingAttachment || !_currentView) return;
+    if (_pickingAttachment ||
+        !_currentView ||
+        _roomDialog is MaterialPageRoute<MatrixHistorySelection> ||
+        _historyAnchor != null) {
+      return;
+    }
     final generation = _viewGeneration;
     final timeline = _client.timeline(widget.roomId);
     final room = _client.room(widget.roomId);
@@ -1006,14 +1013,16 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       color: color,
       download: download,
       onPlay:
-          ExternalVideoScreen.supported && MatrixRoomMedia.canPreviewVideo(item)
-          ? () => _playVideo(generation, item, download)
+          ExternalVideoScreen.supported &&
+              (MatrixRoomMedia.canPreviewVideo(item) ||
+                  MatrixRoomMedia.canPreviewAudio(item))
+          ? () => _playMedia(generation, item, download)
           : null,
       onDownload: () => _saveFile(generation, item, download),
     );
   }
 
-  Future<void> _playVideo(
+  Future<void> _playMedia(
     Object generation,
     MatrixTimelineItem item,
     _MatrixDownload download,
@@ -1028,21 +1037,35 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       return;
     }
     final media = MatrixRoomMedia(_client, widget.roomId, item);
+    final audio = item.kind == MatrixItemKind.audio;
+    if (media.client.canPlayMedia?.call() == false) {
+      final labels = l10nOf(context);
+      _show(labels.uiPlaybackFailedValue1C0E1A(labels.uiUnavailable2C9C1F));
+      return;
+    }
+    final session = Listenable.merge([
+      media.client,
+      media.client.playbackChanges,
+    ]);
     bool current() =>
         mounted &&
         identical(generation, _viewGeneration) &&
         _currentView &&
-        media.current;
+        media.current &&
+        media.client.canPlayMedia?.call() != false;
     if (!current()) return;
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         allowSnapshotting: false,
         builder: (_) => ExternalVideoScreen(
-          session: media.client,
-          keyPrefix: 'matrix-video',
+          session: session,
+          keyPrefix: audio ? 'matrix-audio' : 'matrix-video',
+          audio: audio,
           current: current,
           prepare: (active) async {
-            final file = await media.video(active);
+            final file = audio
+                ? await media.audio(active)
+                : await media.video(active);
             if (!active()) return null;
             return VideoPlayerController.file(file);
           },
@@ -1348,7 +1371,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     }
     final client = _client;
     final roomId = widget.roomId;
-    final route = _roomDialog = MaterialPageRoute<MatrixHistoryMatch>(
+    final route = _roomDialog = MaterialPageRoute<MatrixHistorySelection>(
+      allowSnapshotting: false,
       builder: (_) => MatrixHistoryScreen(
         client: client,
         roomId: roomId,
@@ -1357,10 +1381,17 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       ),
     );
     try {
-      final match = await Navigator.of(context).push(route);
-      if (match == null) return;
+      final selection = await Navigator.of(context).push(route);
+      if (selection == null) return;
       await route.completed;
       if (!_canAct(generation)) return;
+      final match = selection.match;
+      if (!selection.reply) {
+        // Stay in history even if an edit or sync gap invalidated the
+        // destination while the search route was closing.
+        setState(() => _historyAnchor = match);
+        return;
+      }
       final timeline = client.loadedTimeline(roomId);
       if (timeline != null &&
           match.current(timeline) &&
@@ -1368,7 +1399,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         _startReply(match.item);
       }
     } finally {
-      if (identical(_roomDialog, route)) _roomDialog = null;
+      if (identical(_roomDialog, route)) {
+        _roomDialog = null;
+        if (_historyAnchor == null) _scheduleRead();
+      }
     }
   }
 
@@ -1543,6 +1577,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       reuse: _rows,
     );
     _rows = rows;
+    final anchor = _historyAnchor;
     _renderedNewest = rows.length == 0 ? null : rows[rows.length - 1];
     _renderedRevision = _renderedNewest?.contentRevision;
     final editor = _typing;
@@ -1638,14 +1673,18 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
           Expanded(
             child: SizedBox.expand(
               key: _viewportKey,
-              child: ListView.builder(
-                // Preserve the reverse-list anchor across history pages.
-                // A gap or a different login has no matching scroll offset.
+              child: _RoomHistory(
                 key: ValueKey((generation, timeline)),
                 controller: _scroll,
-                reverse: true,
-                padding: courierHistoryInsets,
-                itemCount: rows.length + 1,
+                timeline: timeline,
+                rows: rows,
+                anchor: anchor,
+                latest: () {
+                  if (_canAct(generation) &&
+                      identical(_historyAnchor, anchor)) {
+                    setState(() => _historyAnchor = null);
+                  }
+                },
                 itemBuilder: (context, index) {
                   if (index == rows.length) {
                     if (room?.invited == true ||
@@ -1979,6 +2018,100 @@ class _InviteBanner extends StatelessWidget {
       ],
     ),
   );
+}
+
+/// In the ordinary room keep the reverse list anchored to the newest event.
+/// For a search jump, lay out in both directions from the selected event.
+/// Neither direction has to measure the intervening bubbles first.
+class _RoomHistory extends StatelessWidget {
+  const _RoomHistory({
+    super.key,
+    required this.controller,
+    required this.timeline,
+    required this.rows,
+    required this.anchor,
+    required this.latest,
+    required this.itemBuilder,
+  });
+
+  final ScrollController controller;
+  final MatrixTimeline timeline;
+  final MatrixTimelineRows rows;
+  final MatrixHistoryMatch? anchor;
+  final VoidCallback latest;
+  final IndexedWidgetBuilder itemBuilder;
+
+  @override
+  Widget build(BuildContext context) {
+    final hit = anchor;
+    if (hit == null) {
+      return ListView.builder(
+        controller: controller,
+        reverse: true,
+        padding: courierHistoryInsets,
+        itemCount: rows.length + 1,
+        itemBuilder: itemBuilder,
+      );
+    }
+    final row = hit.current(timeline)
+        ? rows.rowForPosition(hit.position)
+        : null;
+    final target = row == null ? null : rows.length - 1 - row;
+    const center = ValueKey('matrix-history-center');
+    return Column(
+      children: [
+        Expanded(
+          child: target == null || !identical(rows[row!], hit.item)
+              ? Center(child: Text(l10nOf(context).uiUnavailable2C9C1F))
+              : CustomScrollView(
+                  key: ObjectKey(hit),
+                  primary: false,
+                  center: center,
+                  anchor: 0.22,
+                  slivers: [
+                    SliverPadding(
+                      padding: courierHistoryInsets.copyWith(bottom: 0),
+                      sliver: SliverList.builder(
+                        // Include the older-page button.
+                        itemCount: row + 1,
+                        itemBuilder: (context, index) =>
+                            itemBuilder(context, target + 1 + index),
+                      ),
+                    ),
+                    SliverPadding(
+                      key: center,
+                      padding: courierHistoryInsets.copyWith(top: 0),
+                      sliver: SliverList.builder(
+                        itemCount: target + 1,
+                        itemBuilder: (context, index) {
+                          final bubble = itemBuilder(context, target - index);
+                          return index == 0
+                              ? ColoredBox(
+                                  key: ValueKey((
+                                    'matrix-history-target',
+                                    hit.item.eventId,
+                                  )),
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.primary.withValues(alpha: 0.13),
+                                  child: bubble,
+                                )
+                              : bubble;
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+        TextButton.icon(
+          key: const ValueKey('matrix-history-latest'),
+          onPressed: latest,
+          icon: const Icon(Icons.arrow_downward),
+          label: const Text('Latest messages'),
+        ),
+      ],
+    );
+  }
 }
 
 class _MatrixBubble extends StatelessWidget {

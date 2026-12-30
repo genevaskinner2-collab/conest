@@ -1029,18 +1029,45 @@ extension _RelayProvider on MessengerController {
         fileSizeBytes: sizeBytes,
       ),
     );
+    var registered = 0;
+    var bulk = 0;
+    var permitted = 0;
     final registry = _transportRegistry;
     if (registry != null) {
       for (final adapter in registry.adapters) {
         final policy = policies[adapter.kind];
-        if (adapter.kind.carriesBulk &&
-            (policy == TransportPolicy.automatic ||
-                policy == TransportPolicy.preferred)) {
-          return true;
+        final allowed =
+            policy == TransportPolicy.automatic ||
+            policy == TransportPolicy.preferred;
+        if (adapter.kind.index >= 63) {
+          if (adapter.kind.carriesBulk && allowed) return true;
+          continue;
         }
+        final bit = 1 << adapter.kind.index;
+        registered |= bit;
+        if (adapter.kind.carriesBulk) bulk |= bit;
+        if (allowed) permitted |= bit;
       }
     }
     final effective = _effectiveTransports(contact);
+    // LAN-direct can work without a mailbox or a transport adapter.
+    // Re-evaluate the exact endpoint and file permission on each wake.
+    final running = _lanDirectChannel?.isRunning == true;
+    final lanAllowed =
+        running &&
+        effective.lan &&
+        contact.canSendOutbound &&
+        _fileBlocksAllowed(contact, TransportKind.lan, sizeBytes);
+    if (AttachmentPolicy.hasFileSource(
+      registered: registered,
+      bulk: bulk,
+      permitted: permitted,
+      running: running,
+      fresh: lanAllowed && _hasUsableLanDirectEndpoint(contact.deviceId),
+      lanAllowed: lanAllowed,
+    )) {
+      return true;
+    }
     return _candidateRoutesForContact(
       contact,
     ).any((route) => _legacyRouteAllowed(route, effective, policies));

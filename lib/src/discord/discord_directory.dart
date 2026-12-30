@@ -57,6 +57,9 @@ final class DiscordGuild {
       iconPath = DiscordDirectory.features.pictures
           ? row['iconPath'] as String?
           : null,
+      bannerPath = DiscordDirectory.features.nativePictures
+          ? row['bannerPath'] as String?
+          : null,
       created = _created(row['created']),
       role = DiscordRole.values.byName(row['role'] as String),
       _bits = row['bits'] as String?,
@@ -74,6 +77,7 @@ final class DiscordGuild {
   final String id;
   final String name;
   final String? iconPath;
+  final String? bannerPath;
   final DateTime? created;
   final DiscordRole role;
   final String? _bits;
@@ -93,6 +97,9 @@ final class DiscordDirectory {
       username = result['username'] as String,
       displayName = result['display'] as String,
       avatarPath = features.pictures ? result['avatarPath'] as String? : null,
+      bannerPath = features.nativePictures
+          ? result['bannerPath'] as String?
+          : null,
       accent = result['accent'] as int?,
       locale = result['locale'] as String?,
       created = _created(result['created']),
@@ -114,6 +121,7 @@ final class DiscordDirectory {
   final String username;
   final String displayName;
   final String? avatarPath;
+  final String? bannerPath;
   final int? accent;
   final String? locale;
   static final _badges = DiscordBadge.values.asNameMap();
@@ -228,11 +236,13 @@ final class DiscordDirectory {
     return hits;
   }
 
-  static bool acceptsPicture(List<int> bytes) =>
+  static bool acceptsPicture(List<int> bytes, {bool banner = false}) =>
       features.pictures &&
+      (!banner || features.nativePictures) &&
       bytes.length >= 24 &&
       _projection({
             'kind': 'picture_header',
+            if (banner) 'banner': true,
             'bytes': bytes.length,
             'header': bytes.take(24).toList(growable: false),
           }, capacity: 64)['ok'] ==
@@ -866,6 +876,9 @@ final class DiscordMembership {
       avatarPath = DiscordDirectory.features.memberAvatar
           ? result['avatarPath'] as String?
           : null,
+      bannerPath = DiscordDirectory.features.nativePictures
+          ? result['bannerPath'] as String?
+          : null,
       roleCount = result['roleCount'] as int,
       pending = result['pending'] as bool,
       status = List.unmodifiable(
@@ -883,6 +896,7 @@ final class DiscordMembership {
   final String guildId;
   final String? nickname;
   final String? avatarPath;
+  final String? bannerPath;
   final int roleCount;
   static final _status = DiscordMemberStatus.values.asNameMap();
   final List<DiscordMemberStatus> status;

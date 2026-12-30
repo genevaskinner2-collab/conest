@@ -41,6 +41,27 @@ List<_Row> _reference(List<_Row> rows) {
 }
 
 void main() {
+  test('M29 only a free, matching, admitted sibling may replay', () {
+    final native = Platform.environment['CONEST_GROUP_REPLAY_NATIVE'];
+    if (native != null) {
+      expect(GroupAdmissionQueue.isReplayNative, native == '1');
+    }
+    for (var facts = 0; facts < 16; facts++) {
+      final result = GroupAdmissionQueue.replay(
+        member: facts & 1 != 0,
+        removed: facts & 2 != 0,
+        aligned: facts & 4 != 0,
+        busy: facts & 8 != 0,
+      );
+      expect(result, switch (facts) {
+        5 => SiblingReplayAction.dispatch,
+        13 => SiblingReplayAction.wait,
+        4 || 12 => SiblingReplayAction.park,
+        _ => SiblingReplayAction.discard,
+      });
+    }
+  });
+
   test('M29 retain only the newest complete sibling envelopes', () {
     final native = Platform.environment['CONEST_GROUP_PENDING_NATIVE'];
     if (native != null) expect(GroupAdmissionQueue.isNative, native == '1');

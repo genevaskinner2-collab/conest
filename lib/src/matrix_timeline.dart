@@ -795,6 +795,27 @@ final class MatrixTimelineRows {
 
   MatrixTimelineItem operator [](int row) => _item(_end(row));
 
+  /// Resolve an exact, displayed event without scanning a room or treating
+  /// a hidden or collapsed membership as a neighbouring message.
+  int? rowForPosition(int position) {
+    if (position < -_older || position >= _newer) return null;
+    final ends = _ends;
+    if (ends == null) return position + _older;
+    var low = 0;
+    var high = ends.length;
+    while (low < high) {
+      final mid = (low + high) ~/ 2;
+      final end = ends.elementAt(mid);
+      if (end == position) return mid;
+      if (end < position) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return null;
+  }
+
   /// Lazy and fixed to the group as drawn. A collapsed summary only needs
   /// the first two names, even if a large room had thousands of changes.
   ({MatrixTimelineItem anchor, Iterable<MatrixTimelineItem> items})

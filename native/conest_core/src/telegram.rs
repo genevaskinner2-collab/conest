@@ -405,6 +405,83 @@ pub fn dialogs(keys: &[i64], targets: Option<&[u8]>, indices: &mut [u32]) -> Opt
     Some(DialogOrder { count, ties })
 }
 
+/// Retain and restore only a plain composer that has never been submitted.
+/// Each endpoint is actor, chat, destination kind and destination identity.
+/// The host attests to the same selected database and uninterrupted login;
+/// no text, authentication material or database identifier crosses the ABI.
+pub fn draft_resume(input: &[i64; 10]) -> bool {
+    let &[
+        actor,
+        chat,
+        kind,
+        peer,
+        next_actor,
+        next_chat,
+        next_kind,
+        next_peer,
+        units,
+        flags,
+    ] = input;
+    // A positive continuity proof and posting grant are necessary. Reply
+    // anchors and every pending, failed or ambiguous send invalidate the row.
+    const SCOPE: i64 = 1;
+    const WRITABLE: i64 = 2;
+    if flags != SCOPE | WRITABLE
+        || !(1..=20_000).contains(&units)
+        || !(1..=MAX_USER).contains(&actor)
+        || chat == 0
+        || !(-MAX_USER..=MAX_USER).contains(&chat)
+        || !(1..=MAX_USER).contains(&peer)
+        || (actor, chat, kind, peer) != (next_actor, next_chat, next_kind, next_peer)
+    {
+        return false;
+    }
+    match kind {
+        1 => peer != actor, // private
+        2 => peer == actor, // Saved Messages
+        3..=5 => true,      // basic group, supergroup or channel
+        _ => false,
+    }
+}
+
+/// Select from one already ordered inbox, archive or folder. Each byte
+/// encodes a chat kind and the presence of unread messages, a manual
+/// reminder, mentions, reactions and a local draft. No content is needed.
+pub fn dialog_filter(rows: &[u8], filter: u8, out: &mut [u16]) -> Option<usize> {
+    if rows.len() > MAX_CHATS || out.len() < rows.len() || filter > 7 {
+        return None;
+    }
+    const INBOX: u8 = 8;
+    const REMINDER: u8 = 16;
+    const MENTIONS: u8 = 32;
+    const REACTIONS: u8 = 64;
+    const DRAFT: u8 = 128;
+    let mut count = 0;
+    for (index, &flags) in rows.iter().enumerate() {
+        let kind = flags & 7;
+        if kind > 5 {
+            return None;
+        }
+        let keep = match filter {
+            0 => true,
+            1 => flags & (INBOX | REMINDER | MENTIONS | REACTIONS) != 0,
+            // Direct conversations include Saved Messages and secret chats.
+            2 => matches!(kind, 1 | 4 | 5),
+            3 => kind == 2,
+            4 => kind == 3,
+            5 => flags & DRAFT != 0,
+            6 => flags & MENTIONS != 0,
+            7 => flags & REACTIONS != 0,
+            _ => return None,
+        };
+        if keep {
+            out[count] = index as u16;
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
 /// The caller interns each distinct standard emoji once. Owned reactions
 /// remain removable. Otherwise TDLib must allow the reaction, with no
 /// contradictory Premium requirement in another section. Preserve the first
@@ -1066,15 +1143,21 @@ const MAX_PHOTO_BYTES: i64 = 20 * 1024 * 1024;
 /// kind with outgoing bit 2, TDLib file identifier and advertised bytes.
 /// Paths and message text remain in the login that received the rows.
 pub fn history_media(expected: &[i64; 8], fresh: &[i64; 8]) -> bool {
-    history_media_checked(expected, fresh, false)
+    history_media_checked(expected, fresh, 1)
 }
 
 /// Extend the same history slot validation to voice notes and audio files.
 pub fn history_media_v2(expected: &[i64; 8], fresh: &[i64; 8]) -> bool {
-    history_media_checked(expected, fresh, true)
+    history_media_checked(expected, fresh, 2)
 }
 
-fn history_media_checked(expected: &[i64; 8], fresh: &[i64; 8], audio: bool) -> bool {
+/// Include documents with a positive save grant (bit 4) on both rows.
+/// The caller separately verifies the current chat's external-open grant.
+pub fn history_media_v3(expected: &[i64; 8], fresh: &[i64; 8]) -> bool {
+    history_media_checked(expected, fresh, 3)
+}
+
+fn history_media_checked(expected: &[i64; 8], fresh: &[i64; 8], version: u8) -> bool {
     if expected != fresh {
         return false;
     }
@@ -1082,8 +1165,9 @@ fn history_media_checked(expected: &[i64; 8], fresh: &[i64; 8], audio: bool) -> 
     let limit = match kind {
         1 | 5 => MAX_PHOTO_BYTES,
         2 | 3 | 6 | 7 => 256 * 1024 * 1024,
-        8 | 12 if audio => 64 * 1024 * 1024,
-        9 | 13 if audio => 256 * 1024 * 1024,
+        8 | 12 if version >= 2 => 64 * 1024 * 1024,
+        9 | 13 if version >= 2 => 256 * 1024 * 1024,
+        26 | 30 if version >= 3 => DOCUMENT_BYTES,
         _ => return false,
     };
     chat != 0
@@ -1533,14 +1617,15 @@ pub fn waveform(input: &[u8], output: &mut [u8]) -> Option<usize> {
     Some(bytes)
 }
 
+const DOCUMENT_BYTES: i64 = 512 << 20;
+
 /// Admit one Android read-only viewing copy. Only a fixed suffix from the
 /// message name crosses this boundary. Cache usage includes prior grants.
 pub fn document(extension: &[u8], bytes: i64, occupied: i64, count: i64, free: i64) -> bool {
-    const CAP: i64 = 512 << 20;
     const RESERVE: i64 = 128 << 20;
     (0..8).contains(&count)
-        && (1..=CAP).contains(&bytes)
-        && (0..=CAP - bytes).contains(&occupied)
+        && (1..=DOCUMENT_BYTES).contains(&bytes)
+        && (0..=DOCUMENT_BYTES - bytes).contains(&occupied)
         && free >= bytes + RESERVE
         && view_suffix(extension)
 }
@@ -2366,6 +2451,88 @@ mod dialog_tests {
         rows[2][2] = 0;
         rows[4][2] = 1;
         assert_eq!(unread_context(-5, 42, &rows), None);
+    }
+
+    #[test]
+    fn paused_drafts_require_a_direct_uninterrupted_resume_in_both_slots() {
+        let row = [12, -400, 4, 91, 12, -400, 4, 91, 20_000, 3];
+        assert!(draft_resume(&row));
+        for i in 0..8 {
+            let mut changed = row;
+            changed[i] += 1;
+            assert!(!draft_resume(&changed));
+        }
+        for flags in 0..128 {
+            let mut changed = row;
+            changed[9] = flags;
+            assert_eq!(draft_resume(&changed), flags == 3);
+        }
+        for (kind, peer, valid) in [
+            (0, 2, false),
+            (1, 12, false),
+            (1, 13, true),
+            (2, 13, false),
+            (2, 12, true),
+            (3, 0, false),
+            (5, 9, true),
+            (6, 2, false),
+        ] {
+            assert_eq!(
+                draft_resume(&[12, 1, kind, peer, 12, 1, kind, peer, 1, 3]),
+                valid
+            );
+        }
+        for size in [-1, 0, 20_001, i64::MAX] {
+            let mut changed = row;
+            changed[8] = size;
+            assert!(!draft_resume(&changed));
+        }
+        assert!(!draft_resume(&[1, 0, 3, 2, 1, 0, 3, 2, 1, 3]));
+        assert!(!draft_resume(&[1, i64::MIN, 3, 2, 1, i64::MIN, 3, 2, 1, 3]));
+    }
+
+    #[test]
+    fn dialog_filters_keep_folder_order_and_distinguish_activity() {
+        let flags = [1 | 8, 2 | 32, 3 | 64, 4 | 16, 5 | 128, 0, 1 | 32 | 64 | 128];
+        let mut out = [0; MAX_CHATS];
+        for (code, expected) in [
+            (0, &[0, 1, 2, 3, 4, 5, 6][..]),
+            (1, &[0, 1, 2, 3, 6]),
+            (2, &[0, 3, 4, 6]),
+            (3, &[1]),
+            (4, &[2]),
+            (5, &[4, 6]),
+            (6, &[1, 6]),
+            (7, &[2, 6]),
+        ] {
+            let count = dialog_filter(&flags, code, &mut out).unwrap();
+            assert_eq!(&out[..count], expected);
+        }
+        assert_eq!(dialog_filter(&flags, 8, &mut out), None);
+        assert_eq!(dialog_filter(&flags, 1, &mut out[..6]), None);
+        assert_eq!(dialog_filter(&[7], 1, &mut out), None);
+        assert_eq!(dialog_filter(&[8; MAX_CHATS], 1, &mut out), Some(MAX_CHATS));
+        assert_eq!(out[MAX_CHATS - 1] as usize, MAX_CHATS - 1);
+        assert_eq!(
+            dialog_filter(&[8; MAX_CHATS + 1], 1, &mut [0; MAX_CHATS + 1]),
+            None
+        );
+    }
+
+    #[test]
+    fn history_documents_require_two_save_grants_and_a_bounded_slot() {
+        for kind in [10, 14] {
+            let denied = [-3, 10, 5, 1_790_000_000, 0, kind, 42, DOCUMENT_BYTES];
+            let mut row = denied;
+            row[5] |= 16;
+            assert!(history_media_v3(&row, &row));
+            assert!(!history_media_v2(&row, &row));
+            assert!(!history_media_v3(&denied, &denied));
+            assert!(!history_media_v3(&row, &denied));
+            assert!(!history_media_v3(&denied, &row));
+            row[7] += 1;
+            assert!(!history_media_v3(&row, &row));
+        }
     }
 
     #[test]

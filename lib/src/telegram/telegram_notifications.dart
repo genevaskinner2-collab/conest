@@ -63,6 +63,14 @@ final class _TelegramNotifications {
     if (id == null || id == 0 || chat == null) return;
     final prior = _shown[id];
     final removed = update['removed_notification_ids'];
+    // A truncated removal group cannot preserve a previously actionable
+    // notice. Keep its ordering watermark for any additions in this batch.
+    if (prior != null &&
+        prior.group == group &&
+        removed is List &&
+        removed.length > TelegramNotices.capacity) {
+      _remove(prior);
+    }
     final total = tdDecimalInt(update['total_count']);
     final added = update['added_notifications'];
     final sameGroup = prior != null && prior.group == group;

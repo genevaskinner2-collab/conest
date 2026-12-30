@@ -1,5 +1,5 @@
 import 'group_account_member.dart';
-import 'dart:collection' show UnmodifiableListView;
+import 'dart:collection' show UnmodifiableListView, UnmodifiableMapView;
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
@@ -32,6 +32,7 @@ export 'group_call/group_call_models.dart' show GroupCallSummary;
 export 'transport_models.dart';
 
 part 'own_mesh/holder_settings.dart';
+part 'group_admission_pull.dart';
 
 enum ConversationKind { direct, group, lanLobby }
 
@@ -5925,6 +5926,12 @@ enum UserMode {
   bool get showsNetworkDetail => this == advanced;
 }
 
+// Shared across unrelated vault edits. Own the underlying map so an
+// outstanding contact projection cannot change through a caller alias.
+final class _FrozenRemovals extends UnmodifiableMapView<String, ContactRemovalTombstone> {
+  _FrozenRemovals(Map<String, ContactRemovalTombstone> source) : super(Map.of(source));
+}
+
 class VaultSnapshot {
   VaultSnapshot({
     required this.identity,
@@ -5941,6 +5948,7 @@ class VaultSnapshot {
     this.relayTokens = const <String, String>{},
     this.pendingAckDeliveries = const <PendingAckDelivery>[],
     this.pinnedDeviceLists = const <Map<String, dynamic>>[],
+    this.pendingGroupPulls = const <Map<String, dynamic>>[],
     this.groupDeviceFirstSeen = const <String, String>{},
     this.pendingForwards = const <PendingForward>[],
     this.forwardUsage,
@@ -5962,7 +5970,8 @@ class VaultSnapshot {
     this.parkedUnreadable = const <HeldEnvelope>[],
     this.parkedSiblingEnvelopes = const <HeldEnvelope>[],
     this.pendingContactRequests = const <PendingContactRequest>[],
-    this.contactRemovalTombstones = const <String, ContactRemovalTombstone>{},
+    Map<String, ContactRemovalTombstone> contactRemovalTombstones =
+        const <String, ContactRemovalTombstone>{},
     this.transferSessions = const <TransferSession>[],
     this.attachmentCacheReferences = const <AttachmentCacheReference>[],
     this.groupFilePreferences = const <GroupFilePreference>[],
@@ -5990,7 +5999,11 @@ class VaultSnapshot {
     this.userMode,
     this.userModeChosen = true,
     this.localeCode,
-  });
+  }) : contactRemovalTombstones = contactRemovalTombstones.isEmpty
+           ? const <String, ContactRemovalTombstone>{}
+           : contactRemovalTombstones is _FrozenRemovals
+           ? contactRemovalTombstones
+           : _FrozenRemovals(contactRemovalTombstones);
 
   final IdentityRecord? identity;
   final List<ContactRecord> contacts;
@@ -6033,6 +6046,9 @@ class VaultSnapshot {
   /// Account device lists by digest (M29), as the group membership records
   /// pin them. Kept while a record references them.
   final List<Map<String, dynamic>> pinnedDeviceLists;
+
+  /// Unfinished invitation pulls, never projected as joined groups.
+  final List<Map<String, dynamic>> pendingGroupPulls;
 
   /// When the owner's app first saw a device of an account in a group
   /// ("groupId|deviceId" -> time): admin powers follow 24 hours later.
@@ -6248,6 +6264,7 @@ class VaultSnapshot {
     Map<String, String>? relayTokens,
     List<PendingAckDelivery>? pendingAckDeliveries,
     List<Map<String, dynamic>>? pinnedDeviceLists,
+    List<Map<String, dynamic>>? pendingGroupPulls,
     Map<String, String>? groupDeviceFirstSeen,
     List<PendingForward>? pendingForwards,
     ForwardUsage? forwardUsage,
@@ -6324,6 +6341,11 @@ class VaultSnapshot {
       relayTokens: relayTokens ?? this.relayTokens,
       pendingAckDeliveries: pendingAckDeliveries ?? this.pendingAckDeliveries,
       pinnedDeviceLists: pinnedDeviceLists ?? this.pinnedDeviceLists,
+      pendingGroupPulls: newOwner
+          ? const []
+          : pendingGroupPulls == null
+          ? this.pendingGroupPulls
+          : GroupPullDescriptor.decode(pendingGroupPulls),
       groupDeviceFirstSeen: groupDeviceFirstSeen ?? this.groupDeviceFirstSeen,
       pendingForwards: pendingForwards ?? this.pendingForwards,
       forwardUsage: forwardUsage ?? this.forwardUsage,
@@ -6453,6 +6475,7 @@ class VaultSnapshot {
           .map((entry) => entry.toJson())
           .toList(),
       if (pinnedDeviceLists.isNotEmpty) 'pinnedDeviceLists': pinnedDeviceLists,
+      if (pendingGroupPulls.isNotEmpty) 'pendingGroupPulls': pendingGroupPulls,
       if (groupDeviceFirstSeen.isNotEmpty)
         'groupDeviceFirstSeen': groupDeviceFirstSeen,
       'forwardUsageV1': ?forwardUsage?.toJson(),
@@ -6703,6 +6726,7 @@ class VaultSnapshot {
         for (final entry in json['pinnedDeviceLists'] as List<dynamic>? ?? const [])
           if (entry is Map<String, dynamic>) entry,
       ],
+      pendingGroupPulls: GroupPullDescriptor.decode(json['pendingGroupPulls']),
       groupDeviceFirstSeen: {
         if (json['groupDeviceFirstSeen'] is Map)
           for (final entry in (json['groupDeviceFirstSeen'] as Map).entries)

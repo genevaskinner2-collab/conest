@@ -44,14 +44,24 @@ extension _OwnFileScope on MessengerController {
     return cap == null || measured <= cap ? measured : cap.toDouble();
   }
 
+  // A hedge sweep can select several blocks before the first send. Recheck
+  // capacity while binding each turn, without consuming a second pace slot.
+  bool _trackOwnPull(
+    _InboundAttachmentState state,
+    BlockSource source,
+    int index,
+    Object turn,
+  ) => _paceOwnPull(state, source, index, turn: turn);
+
   /// Pay once per emitted block request. A delayed request does not yet
   /// own a source lease, quota, timeout or hedge slot. The daily charge
   /// still occurs at verified receipt, independent of the selected path.
   bool _paceOwnPull(
     _InboundAttachmentState state,
     BlockSource source,
-    int index,
-  ) {
+    int index, {
+    Object? turn,
+  }) {
     if (source.route != SourceRoute.peer) return true;
     final peer = _indexedContactByDeviceId(source.id);
     if (peer == null) return false;
@@ -70,34 +80,12 @@ extension _OwnFileScope on MessengerController {
         !state.sources.allowsPath(source, _ownPullPaths(state)) ||
         !_ownFileRequestCurrent(peer, state) ||
         !state.sources.contains(source) ||
-        state.sources.requestTurn(index, source) != null ||
+        !identical(state.sources.requestTurn(index, source), turn) ||
         !identical(owner, _contactApprovalOwner) ||
         !identical(network, _blockNetwork)) {
       return false;
     }
     final bytes = min(file.chunkSize, file.sizeBytes - index * file.chunkSize);
-    final budget = _filePullDelay(peer, bytes, now);
-    final wait = budget == Duration.zero
-        ? _ownPullPacer.tryNow(bytes, permission.bytesPerSecond)
-        : budget;
-    state.awaitingOwnPull = wait != Duration.zero;
-    if (wait == Duration.zero) {
-      if (state.fromOwnDevice && state.retryTimer == null) {
-        _scheduleAttachmentRetry(file.id);
-      }
-      return true;
-    }
-
-    // A file that is waiting only on local capacity has no slow source.
-    if (state.fromOwnDevice && !state.sources.hasRequests) {
-      state.retryTimer?.cancel();
-      state.retryTimer = null;
-      state.nextRetryAt = null;
-    }
-    // A locked ledger cannot recover by polling. Opening a verified vault
-    // replaces the entire state. Ordinary senders can still fill the range.
-    if (wait == null) return false;
-
     void refill() {
       if (_historyInactive ||
           !conestActive ||
@@ -117,6 +105,38 @@ extension _OwnFileScope on MessengerController {
       final sender = _indexedContactByDeviceId(state.peerDeviceId);
       if (sender != null) _startInboundRequestWindow(state, sender);
     }
+
+    final range = (state.sources, index);
+    final budget = _filePullDelay(peer, bytes, now, range, refill);
+    final wait = budget == Duration.zero && turn == null
+        ? _ownPullPacer.tryNow(bytes, permission.bytesPerSecond)
+        : budget;
+    state.awaitingOwnPull = wait != Duration.zero;
+    if (wait == Duration.zero) {
+      if (turn != null) {
+        final retire = _syncQuota?.trackFilePull(range, bytes);
+        if (retire == null) return false;
+        if (state.sources.bindPeerRetirement(index, source, turn, retire)) {
+          return true;
+        }
+        retire();
+        return false;
+      }
+      if (state.fromOwnDevice && state.retryTimer == null) {
+        _scheduleAttachmentRetry(file.id);
+      }
+      return true;
+    }
+
+    // A file that is waiting only on local capacity has no slow source.
+    if (state.fromOwnDevice && !state.sources.hasRequests) {
+      state.retryTimer?.cancel();
+      state.retryTimer = null;
+      state.nextRetryAt = null;
+    }
+    // A locked ledger cannot recover by polling. Opening a verified vault
+    // replaces the entire state. Ordinary senders can still fill the range.
+    if (wait == null) return false;
 
     final simulate = ownPullTimerForTesting;
     if (simulate == null) {

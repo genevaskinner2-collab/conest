@@ -2028,5 +2028,14 @@
   "telegramEmptyDate": "لا توجد رسائل متاحة في هذا التاريخ.",
   "telegramPhotoAlbum": "ألبوم صور",
   "telegramAlbumSelection": "اختر من صورتين إلى 10 صور مختلفة بحجم لا يتجاوز 10 ميغابايت لكل صورة. ستبقى المسودة في حقل الكتابة.",
-  "telegramAlbumUnconfirmed": "ربما أُرسلت بعض الصور. تحقّق من المحادثة قبل إعادة الإرسال."
+  "telegramAlbumUnconfirmed": "ربما أُرسلت بعض الصور. تحقّق من المحادثة قبل إعادة الإرسال.",
+  "telegramOpenExternal": "هل تريد فتح هذا الملف في تطبيق آخر؟",
+  "telegramFilterUnread": "غير مقروءة",
+  "telegramFilterChannels": "القنوات",
+  "telegramFilterDrafts": "المسودات",
+  "matrixCopyAction": "استخدام نسخة من Matrix",
+  "matrixCopyInfo": "اختر ملفًا سبق تنزيله في Matrix. يتحقق منه Conest على هذا الجهاز وقد ينزّل الأجزاء الناقصة من مصادر أخرى مسموح بها.",
+  "matrixCopyEmpty": "لم يُعثر على ملف مطابق في محادثات Matrix المحمّلة على هذا الجهاز.",
+  "matrixCopyUnavailable": "تعذّر التحقق من هذه النسخة. اختر ملفًا آخر أو استخدم التنزيل العادي.",
+  "matrixCopyConfirm": "التحقق والتنزيل"
 }

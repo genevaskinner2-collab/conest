@@ -6,6 +6,7 @@ import 'package:conest/src/build_info.dart';
 import 'package:conest/src/telegram/td_engine.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
+import 'package:conest/src/telegram/telegram_dialogs.dart';
 import 'package:conest/src/telegram/telegram_eviction.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
 import 'package:conest/src/ui/telegram_chats_screen.dart';
@@ -257,6 +258,117 @@ void main() {
       client.refresh();
       await tester.pumpAndSettle();
       expect(marker, findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  test(
+    'M30 dialog filters preserve TDLib order and keep mentions independent of messages',
+    () {
+      final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+      if (mode != null) expect(TelegramDialogs.nativeFilter, mode == '1');
+      TgChat row(int id, TgChatKind kind) =>
+          TgChat(id: id, title: 'Test', kind: kind);
+      final rows = [
+        row(1, TgChatKind.private)..unread = 1,
+        row(2, TgChatKind.group)
+          ..applyActivity({'unread_mention_count': 2}, snapshot: true),
+        row(3, TgChatKind.channel)
+          ..applyActivity({'unread_reaction_count': 1}, snapshot: true),
+        row(4, TgChatKind.secret)
+          ..applyActivity({'is_marked_as_unread': true}, snapshot: true),
+        row(5, TgChatKind.saved),
+        row(6, TgChatKind.other),
+      ];
+      for (final (choice, ids) in [
+        (TelegramDialogFilter.all, [1, 2, 3, 4, 5, 6]),
+        (TelegramDialogFilter.unread, [1, 2, 3, 4]),
+        (TelegramDialogFilter.direct, [1, 4, 5]),
+        (TelegramDialogFilter.groups, [2]),
+        (TelegramDialogFilter.channels, [3]),
+        (TelegramDialogFilter.drafts, [2, 5]),
+        (TelegramDialogFilter.mentions, [2]),
+        (TelegramDialogFilter.reactions, [3]),
+      ]) {
+        final result = TelegramDialogs.filter(rows, choice, (chat) {
+          expect(choice, TelegramDialogFilter.drafts);
+          return chat.id == 2 || chat.id == 5;
+        });
+        expect(result.map((c) => c.id), ids);
+        if (choice == TelegramDialogFilter.all) expect(result, same(rows));
+      }
+    },
+  );
+
+  Future<void> filter(WidgetTester tester, String name) async {
+    await tester.tap(find.byKey(const ValueKey('telegram-chat-filter')));
+    await tester.pumpAndSettle();
+    final option = find.byKey(ValueKey('telegram-chat-filter-$name'));
+    await tester.ensureVisible(option);
+    await tester.pumpAndSettle();
+    await tester.tap(option);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    'M30 local inbox filters respect the query, stale taps and account-local draft presence',
+    (tester) async {
+      engine.addChat(30, 'Second thread', unread: 0);
+      await show(tester);
+      final previous = engine.requests.length;
+      final old = tester.widget<TextButton>(next('main')).onPressed!;
+      await filter(tester, 'unread');
+      old();
+      expect(engine.pages, isEmpty);
+      expect(find.text('Current'), findsOneWidget);
+      expect(find.text('Second thread'), findsNothing);
+      final stale = tester
+          .widget<ListTile>(find.byKey(const ValueKey('telegram-chat-10')))
+          .onTap!;
+      client.chats[10]!.unread = 0;
+      stale();
+      client.saveDraft(client.bridgeLogin!, 30, 'local draft only');
+      client.refresh();
+      await tester.pumpAndSettle();
+      expect(find.text('Current'), findsNothing);
+      expect(next('main'), findsOneWidget);
+      await filter(tester, 'drafts');
+      expect(find.text('Second thread'), findsOneWidget);
+      expect(find.textContaining('local draft'), findsNothing);
+      final search = find.byKey(const ValueKey('telegram-search'));
+      await tester.enterText(search, 'current');
+      await tester.pumpAndSettle();
+      expect(find.text('Current'), findsNothing);
+      expect(find.text('Second thread'), findsNothing);
+      await filter(tester, 'all');
+      expect(find.text('Current'), findsOneWidget);
+      expect(find.text('Second thread'), findsNothing);
+      expect(tester.widget<TextField>(search).controller!.text, 'current');
+      expect(engine.requests, hasLength(previous));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'M30 filtered offsets stay out of an archive or folder and the main position returns',
+    (tester) async {
+      engine.seedFolders(500);
+      await show(tester);
+      position(tester).jumpTo(8000);
+      await tester.pumpAndSettle();
+      await filter(tester, 'unread');
+      expect(position(tester).pixels, 0);
+      await filter(tester, 'all');
+      expect(position(tester).pixels, 8000);
+      await filter(tester, 'channels');
+      expect(next('main'), findsOneWidget);
+      await tester.tap(tab('archive'));
+      await tester.pumpAndSettle();
+      expect(find.text('Archived'), findsOneWidget);
+      await tester.tap(tab('folder:7'));
+      await tester.pumpAndSettle();
+      expect(find.text('Thread 500'), findsOneWidget);
+      expect(position(tester).pixels, 0);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

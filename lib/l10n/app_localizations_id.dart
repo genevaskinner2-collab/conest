@@ -7517,4 +7517,34 @@ class AppLocalizationsId extends AppLocalizations {
   @override
   String get telegramAlbumUnconfirmed =>
       'Sebagian foto mungkin sudah terkirim. Periksa obrolan sebelum mengirim lagi.';
+
+  @override
+  String get telegramOpenExternal => 'Buka berkas ini di aplikasi lain?';
+
+  @override
+  String get telegramFilterUnread => 'Belum dibaca';
+
+  @override
+  String get telegramFilterChannels => 'Kanal';
+
+  @override
+  String get telegramFilterDrafts => 'Draf';
+
+  @override
+  String get matrixCopyAction => 'Gunakan salinan Matrix';
+
+  @override
+  String get matrixCopyInfo =>
+      'Pilih berkas yang sudah diunduh di Matrix. Conest memeriksanya di perangkat ini dan dapat mengunduh bagian yang kurang dari sumber lain yang diizinkan.';
+
+  @override
+  String get matrixCopyEmpty =>
+      'Tidak ada berkas yang cocok di obrolan Matrix yang dimuat di perangkat ini.';
+
+  @override
+  String get matrixCopyUnavailable =>
+      'Salinan ini tidak dapat diverifikasi. Pilih berkas lain atau unduh seperti biasa.';
+
+  @override
+  String get matrixCopyConfirm => 'Periksa dan unduh';
 }

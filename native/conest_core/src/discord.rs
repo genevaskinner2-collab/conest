@@ -455,7 +455,9 @@ const PRIVILEGES: &[(u32, &str)] = &[
 pub enum Picture<'a> {
     Avatar,
     GuildIcon,
+    Banner,
     MemberAvatar { guild: &'a str },
+    MemberBanner { guild: &'a str },
 }
 
 /// Use a fixed static rendition. Unknown hash formats leave a placeholder,
@@ -474,6 +476,11 @@ pub fn picture_path(kind: Picture<'_>, id: &str, hash: Option<&str>) -> Option<S
     let folder = match kind {
         Picture::Avatar => "avatars",
         Picture::GuildIcon => "icons",
+        Picture::Banner => "banners",
+        Picture::MemberBanner { guild } => {
+            snowflake(guild)?;
+            return Some(format!("/guilds/{guild}/users/{id}/banners/{hash}.png"));
+        }
         Picture::MemberAvatar { guild } => {
             snowflake(guild)?;
             return Some(format!("/guilds/{guild}/users/{id}/avatars/{hash}.png"));
@@ -482,21 +489,66 @@ pub fn picture_path(kind: Picture<'_>, id: &str, hash: Option<&str>) -> Option<S
     Some(format!("/{folder}/{id}/{hash}.png"))
 }
 
-/// Bound both transferred bytes and declared image dimensions before
-/// handing the data to a platform decoder. Never send the full image here.
-pub fn picture_header(bytes: u64, header: &[u8; 24]) -> bool {
-    if !(33..=131072).contains(&bytes) || &header[..16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
-    {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rendition {
+    Icon,
+    Banner,
+}
+
+impl Rendition {
+    pub fn edge(self) -> u32 {
+        match self {
+            Self::Icon => 128,
+            Self::Banner => 512,
+        }
     }
-    header[16..]
-        .chunks_exact(4)
-        .all(|d| (1..=128).contains(&u32::from_be_bytes([d[0], d[1], d[2], d[3]])))
+
+    pub fn max_bytes(self) -> usize {
+        match self {
+            Self::Icon => 128 * 1024,
+            Self::Banner => 512 * 1024,
+        }
+    }
+
+    /// Reconstruct and compare the entire projected path. A caller never
+    /// supplies a host, query, extension, size or arbitrary path segment.
+    pub fn for_path(owner: &str, guild: Option<&str>, path: &str) -> Option<Self> {
+        snowflake(owner)?;
+        if path.len() > 160 {
+            return None;
+        }
+        let hash = path.rsplit_once('/')?.1.strip_suffix(".png")?;
+        let (kind, id, rendition) = match guild {
+            None if path.starts_with("/avatars/") => (Picture::Avatar, owner, Self::Icon),
+            None => (Picture::Banner, owner, Self::Banner),
+            Some(guild) if path.starts_with("/icons/") => (Picture::GuildIcon, guild, Self::Icon),
+            Some(guild) if path.starts_with("/banners/") => (Picture::Banner, guild, Self::Banner),
+            Some(guild) if path.contains("/avatars/") => {
+                (Picture::MemberAvatar { guild }, owner, Self::Icon)
+            }
+            Some(guild) => (Picture::MemberBanner { guild }, owner, Self::Banner),
+        };
+        (picture_path(kind, id, Some(hash))? == path).then_some(rendition)
+    }
+
+    /// Bound both transferred bytes and declared dimensions before decode.
+    pub fn accepts(self, bytes: u64, header: &[u8; 24]) -> bool {
+        (33..=self.max_bytes() as u64).contains(&bytes)
+            && &header[..16] == b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
+            && header[16..]
+                .chunks_exact(4)
+                .all(|d| (1..=self.edge()).contains(&u32::from_be_bytes([d[0], d[1], d[2], d[3]])))
+    }
+}
+
+pub fn picture_header(bytes: u64, header: &[u8; 24]) -> bool {
+    Rendition::Icon.accepts(bytes, header)
 }
 
 pub struct Guild<'a> {
     pub id: &'a str,
     pub icon: Option<&'a str>,
+    pub banner: Option<&'a str>,
     pub name: &'a str,
     pub owner: bool,
     pub permissions: u64,
@@ -1181,6 +1233,7 @@ mod tests {
             id,
             name,
             icon: None,
+            banner: None,
             owner: false,
             permissions: 0,
             members: None,
@@ -1687,6 +1740,42 @@ mod tests {
         for malformed in ["", "+8", "-1", "1.5", " 4", "0x4", &"8".repeat(81)] {
             assert!(permission_bits(malformed).is_none());
         }
+    }
+
+    #[test]
+    fn image_paths_bind_the_owner_and_guild_to_bounded_static_renditions() {
+        let hash = "a_0123456789abcdef0123456789abcdef";
+        for (prefix, guild, kind) in [
+            ("/avatars/1", None, Rendition::Icon),
+            ("/banners/1", None, Rendition::Banner),
+            ("/icons/2", Some("2"), Rendition::Icon),
+            ("/banners/2", Some("2"), Rendition::Banner),
+            ("/guilds/2/users/1/avatars", Some("2"), Rendition::Icon),
+            ("/guilds/2/users/1/banners", Some("2"), Rendition::Banner),
+        ] {
+            let path = format!("{prefix}/{hash}.png");
+            assert_eq!(Rendition::for_path("1", guild, &path), Some(kind));
+            for raw in [
+                format!("{path}?size=4096"),
+                format!("{prefix}/../{hash}.png"),
+                format!("https://example.org{path}"),
+                format!("{prefix}/{hash}.gif"),
+            ] {
+                assert!(Rendition::for_path("1", guild, &raw).is_none());
+            }
+            if guild.is_some() {
+                assert!(Rendition::for_path("1", Some("3"), &path).is_none());
+            }
+            if guild.is_none() || prefix.starts_with("/guilds/") {
+                assert!(Rendition::for_path("3", guild, &path).is_none());
+            }
+        }
+        let mut header = *b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\0\0\x02\0\0\0\0\x80";
+        assert!(Rendition::Banner.accepts(512 * 1024, &header));
+        assert!(!Rendition::Icon.accepts(1000, &header));
+        assert!(!Rendition::Banner.accepts(512 * 1024 + 1, &header));
+        header[19] = 1;
+        assert!(!Rendition::Banner.accepts(1000, &header));
     }
 
     #[test]

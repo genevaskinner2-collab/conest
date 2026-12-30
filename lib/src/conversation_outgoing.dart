@@ -210,6 +210,10 @@ extension _ConversationOutgoing on MessengerController {
         final editCurrent = payload == null
             ? null
             : switch (entry.kind) {
+                PendingAckKind.voiceCallSignal => _queuedCallCurrent(
+                  contact,
+                  payload,
+                ),
                 PendingAckKind.messageEdit => _outgoingEditCurrent(
                   contact,
                   payload,

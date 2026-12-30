@@ -820,12 +820,43 @@ extension OwnContactRepair on MessengerController {
     }
   }
 
+  // The vault owns an immutable removal map. Its replacement invalidates
+  // this index even if the new map has exactly the same number of records.
+  // Never cache private refusal contents or a reference to a prior vault.
+  static final _withdrawalIds = Expando<List<String>>();
+
+  static List<String> _visibleWithdrawals(Map<String, ContactRemovalTombstone> source) {
+    if (source.isEmpty) return const [];
+    final prior = _withdrawalIds[source];
+    if (prior != null) return prior;
+    final visible = <String>[];
+    for (final entry in source.entries) {
+      final marker = entry.value;
+      final proof = marker.repairFingerprint;
+      if (proof == null ||
+          entry.key != marker.deviceId ||
+          !_id.hasMatch(entry.key) ||
+          !_hash.hasMatch(proof)) {
+        continue;
+      }
+      visible.add(entry.key);
+      if (visible.length == 2 * _slots) break;
+    }
+    return _withdrawalIds[source] = visible;
+  }
+
   ({List<Map<String, Object?>> items, bool end}) _projectContacts(
     int offset,
     bool mutations,
   ) {
     final contacts = _snapshot.contacts;
-    final page = ContactCore.project(offset, contacts.length, mutations);
+    final removals = _snapshot.contactRemovalTombstones;
+    final withdrawals = mutations && offset + _count >= min(contacts.length, _slots)
+        ? _visibleWithdrawals(removals)
+        : null;
+    final page = ContactCore.project(
+      offset, contacts.length, mutations, withdrawals: withdrawals?.length,
+    );
     final rows = <Map<String, Object?>>[];
     for (var i = offset; i < offset + page.live; i++) {
       final c = contacts[i];
@@ -849,27 +880,14 @@ extension OwnContactRepair on MessengerController {
         'signing': c.signingPublicKeyBase64,
       });
     }
-    // Keep contact positions stable. In the withdrawal section only
-    // shareable records occupy slots. Look ahead one eligible record so
-    // local-only removals cannot force another five-hour turn.
-    if (page.take != 0 || page.terminal == null) {
-      var index = 0;
-      final removals = _snapshot.contactRemovalTombstones;
-      for (final entry in removals.entries.take(_slots)) {
-        final mark = entry.value.repairFingerprint;
-        if (mark == null ||
-            entry.key != entry.value.deviceId ||
-            !_hash.hasMatch(mark) ||
-            !_id.hasMatch(entry.key)) {
-          continue;
-        }
-        if (index >= page.skip + page.take) return (items: rows, end: false);
-        if (index++ >= page.skip) {
-          rows.add({'id': entry.key, 'withdraw': mark});
-        }
-      }
+    // Keep live positions stable. Only eligible withdrawals use the
+    // negotiated suffix, including spare positions beyond the first 4096.
+    for (var i = page.skip; i < page.skip + page.take; i++) {
+      final id = withdrawals![i];
+      final mark = removals[id]!.repairFingerprint!;
+      rows.add({'id': id, 'withdraw': mark});
     }
-    return (items: rows, end: page.terminal ?? true);
+    return (items: rows, end: page.terminal!);
   }
 
   static bool _validTicket(Object? ticket) =>

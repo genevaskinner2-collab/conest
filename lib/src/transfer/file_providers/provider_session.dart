@@ -34,6 +34,23 @@ final class _ReadAttempt {
   }
 }
 
+/// One position in an authenticated, locally selected direct transfer.
+/// A position and plaintext digest require independent owner approval in
+/// addition to the descriptor's binding of the sealed bytes.
+final class RetainedPiece {
+  const RetainedPiece({
+    required this.index,
+    required this.plainHashBase64,
+    required this.descriptor,
+    required this.source,
+  });
+
+  final int index;
+  final String plainHashBase64;
+  final ProviderDescriptor descriptor;
+  final RetainedProviderSource source;
+}
+
 /// Bind exactly one selected source. Handles never grant retention,
 /// authenticate an offer, or replace a missing account on reconnect.
 final class RetainedProviderSource {

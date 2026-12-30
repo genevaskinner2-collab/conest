@@ -7511,4 +7511,34 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get telegramAlbumUnconfirmed =>
       'Some photos may have been sent. Check the chat before sending again.';
+
+  @override
+  String get telegramOpenExternal => 'Open this file in another app?';
+
+  @override
+  String get telegramFilterUnread => 'Unread';
+
+  @override
+  String get telegramFilterChannels => 'Channels';
+
+  @override
+  String get telegramFilterDrafts => 'Drafts';
+
+  @override
+  String get matrixCopyAction => 'Use a Matrix copy';
+
+  @override
+  String get matrixCopyInfo =>
+      'Choose a file already downloaded in Matrix. Conest checks it on this device and may download missing parts from other allowed sources.';
+
+  @override
+  String get matrixCopyEmpty =>
+      'No matching file was found in the Matrix chats loaded on this device.';
+
+  @override
+  String get matrixCopyUnavailable =>
+      'This copy could not be verified. Choose another file or use the regular download.';
+
+  @override
+  String get matrixCopyConfirm => 'Check and download';
 }

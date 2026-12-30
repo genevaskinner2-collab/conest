@@ -196,6 +196,8 @@ abstract final class TelegramPolicy {
 
   static final _media = _loadMedia('conest_telegram_history_media_v1');
   static final _mediaAudio = _loadMedia('conest_telegram_history_media_v2');
+  static final _mediaDocument = _loadMedia('conest_telegram_history_media_v3');
+  static bool get nativeHistoryDocument => _mediaDocument != null;
   static bool get nativeHistoryMedia => _media != null;
   static bool get nativeHistoryAudio => _mediaAudio != null;
   static _MediaCheck? _loadMedia(String symbol) {
@@ -231,6 +233,7 @@ abstract final class TelegramPolicy {
             TgContentKind.videoNote => 3,
             TgContentKind.voice => 8,
             TgContentKind.audio => 9,
+            TgContentKind.document => row.saveGranted ? 26 : 10,
             _ => 0,
           },
       media.id,
@@ -240,6 +243,7 @@ abstract final class TelegramPolicy {
     final actual = fields(fresh, file);
     final check = switch (fresh.content.kind) {
       TgContentKind.voice || TgContentKind.audio => _mediaAudio,
+      TgContentKind.document => _mediaDocument,
       _ => _media,
     };
     if (check != null) {
@@ -259,6 +263,7 @@ abstract final class TelegramPolicy {
       1 || 5 => TelegramPhoto.bytes,
       2 || 3 || 6 || 7 || 9 || 13 => 256 * 1024 * 1024,
       8 || 12 => 64 * 1024 * 1024,
+      26 || 30 => 512 * 1024 * 1024,
       _ => 0,
     };
     return chat != 0 &&

@@ -4,6 +4,49 @@ import 'package:conest/src/route_evidence.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('only the correct peer can consume an open probe, once', () {
+    final native = Platform.environment['CONEST_PROBES_NATIVE'];
+    if (native != null) expect(RouteEvidence.probesNative, native == '1');
+    final table = RouteEvidence();
+    expect(table.startProbe('', 'id'), isFalse);
+    for (var i = 0; i < 64; i++) {
+      expect(table.startProbe('alice', 'id$i'), isTrue);
+    }
+    expect(table.startProbe('bob', 'other'), isFalse);
+    expect(table.matchesProbe('bob', 'id1'), isFalse);
+    expect(table.finishProbe('bob', 'id1'), isFalse);
+    expect(table.matchesProbe('alice', 'id1'), isTrue);
+    expect(table.finishProbe('alice', 'id1'), isTrue);
+    expect(table.finishProbe('alice', 'id1'), isFalse);
+    expect(table.startProbe('bob', 'id0'), isFalse);
+    expect(table.startProbe('bob', 'other'), isTrue);
+    table.reset();
+    expect(table.matchesProbe('bob', 'other'), isFalse);
+    expect(table.startProbe('bob', 'id0'), isTrue);
+  });
+
+  test('capability refresh and incoming probe budgets are isolated', () {
+    final table = RouteEvidence();
+    for (var i = 0; i < 45; i++) {
+      expect(table.allowReply('a', i, commit: false), isTrue);
+    }
+    for (var i = 0; i < 30; i++) {
+      expect(table.allowReply('a', i, commit: true), isTrue);
+    }
+    expect(table.allowReply('a', 59999999, commit: true), isFalse);
+    expect(table.allowReply('b', 59999999, commit: true), isTrue);
+    expect(table.allowReply('a', 60000000, commit: true), isTrue);
+    expect(table.allowReply('a', 60000000, commit: false), isFalse);
+    expect(table.capabilities('a', 0), CapabilityRequest.send);
+    expect(table.capabilities('a', 19999999), CapabilityRequest.pending);
+    expect(table.capabilities('a', 20000000), CapabilityRequest.wait);
+    expect(table.capabilities('a', 60000000), CapabilityRequest.send);
+    expect(table.capabilities('a', 0), CapabilityRequest.send);
+    table.reset();
+    expect(table.capabilities('a', 1), CapabilityRequest.send);
+    expect(table.allowReply('a', 60000000, commit: true), isTrue);
+  });
+
   test('delivery evidence owns confirmations within one profile', () {
     final native = Platform.environment['CONEST_EVIDENCE_NATIVE'];
     if (native != null) expect(RouteEvidence.native, native == '1');

@@ -2028,5 +2028,14 @@
   "telegramEmptyDate": "此日期没有可查看的消息。",
   "telegramPhotoAlbum": "相册",
   "telegramAlbumSelection": "请选择 2 至 10 张不同的照片，每张不超过 10 MB。草稿将保留在输入框中。",
-  "telegramAlbumUnconfirmed": "部分照片可能已发送。请先查看聊天，再决定是否重新发送。"
+  "telegramAlbumUnconfirmed": "部分照片可能已发送。请先查看聊天，再决定是否重新发送。",
+  "telegramOpenExternal": "用其他应用打开此文件？",
+  "telegramFilterUnread": "未读",
+  "telegramFilterChannels": "频道",
+  "telegramFilterDrafts": "草稿",
+  "matrixCopyAction": "使用 Matrix 副本",
+  "matrixCopyInfo": "选择已在 Matrix 中下载的文件。Conest 会在此设备上验证文件，并可能从其他获准的来源下载缺失的部分。",
+  "matrixCopyEmpty": "在此设备已加载的 Matrix 聊天中未找到匹配的文件。",
+  "matrixCopyUnavailable": "无法验证此副本。请选择其他文件或使用常规下载。",
+  "matrixCopyConfirm": "验证并下载"
 }

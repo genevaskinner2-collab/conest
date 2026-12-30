@@ -8,16 +8,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:video_player/video_player.dart';
 
 class _LocalVideo extends VideoPlayerController {
-  _LocalVideo() : super.file(File('synthetic'));
+  _LocalVideo({this.audio = false}) : super.file(File('synthetic'));
+  final bool audio;
   int plays = 0;
   int releases = 0;
 
   @override
   Future<void> initialize() async {
-    value = const VideoPlayerValue(
+    value = VideoPlayerValue(
       isInitialized: true,
-      size: Size(128, 72),
-      duration: Duration(seconds: 10),
+      size: audio ? Size.zero : const Size(128, 72),
+      duration: const Duration(seconds: 10),
     );
   }
 
@@ -81,6 +82,48 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('audio-only playback closes for a call and never auto-resumes', (
+    tester,
+  ) async {
+    final owner = ValueNotifier(true);
+    final idle = ValueNotifier(true);
+    addTearDown(owner.dispose);
+    addTearDown(idle.dispose);
+    final player = _LocalVideo(audio: true);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: ExternalVideoScreen(
+          session: Listenable.merge([owner, idle]),
+          current: () => owner.value && idle.value,
+          keyPrefix: 'matrix-audio',
+          audio: true,
+          prepare: (_) async => player,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(player.plays, 1);
+    expect(find.byType(VideoPlayer), findsNothing);
+    player.value = player.value.copyWith(position: const Duration(seconds: 3));
+    await tester.pump();
+    expect(find.text('0:03 / 0:10'), findsOneWidget);
+    final control = find.byKey(const ValueKey('matrix-audio-toggle'));
+    final stale = tester.widget<IconButton>(control).onPressed!;
+    idle.value = false;
+    await tester.pump();
+    expect(control, findsNothing);
+    expect(player.releases, 1);
+    idle.value = true;
+    stale();
+    await tester.pump();
+    expect(player.plays, 1);
+    expect(player.releases, 1);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets(
     'replacing the Matrix login retires playback before controls can act',

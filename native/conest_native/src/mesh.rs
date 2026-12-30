@@ -325,6 +325,63 @@ pub unsafe extern "C" fn conest_mesh_window_v1(
     .unwrap_or(-1)
 }
 
+/// The low nibble selects the sessions to retire. The high nibble selects
+/// surviving radios whose local chat preference should change.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_bindings_v1(
+    presence: i64,
+    principal: i64,
+    endpoint: i64,
+    network: i64,
+    preferences: i64,
+    cursor: i64,
+) -> i64 {
+    binding_mask(
+        [presence, principal, endpoint, network, preferences, cursor],
+        false,
+    )
+}
+
+/// Six local sessions in the low bits and two in-place settings in the high bits.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_bindings_v2(
+    presence: i64,
+    principal: i64,
+    endpoint: i64,
+    network: i64,
+    preferences: i64,
+    cursor: i64,
+) -> i64 {
+    binding_mask(
+        [presence, principal, endpoint, network, preferences, cursor],
+        true,
+    )
+}
+
+fn binding_mask(inputs: [i64; 6], extended: bool) -> i64 {
+    let [
+        Ok(presence),
+        Ok(principal),
+        Ok(endpoint),
+        Ok(network),
+        Ok(preferences),
+        Ok(cursor),
+    ] = inputs.map(u8::try_from)
+    else {
+        return -1;
+    };
+    let plan = if extended {
+        conest_core::mesh::local_sessions
+    } else {
+        conest_core::mesh::local_bindings
+    };
+    let shift = if extended { 6 } else { 4 };
+    plan(presence, principal, endpoint, network, preferences, cursor)
+        .map_or(-1, |(retire, prefs)| {
+            i64::from(retire) | (i64::from(prefs) << shift)
+        })
+}
+
 /// The number of frames occupies the high bits. The two low bits are the
 /// number of full-size chunks at the start of each group of three.
 #[unsafe(no_mangle)]
@@ -450,6 +507,27 @@ mod tests {
             unsafe { conest_mesh_gateway_v1(std::ptr::null_mut(), 1, -1) },
             -1
         );
+    }
+
+    #[test]
+    fn extended_binding_masks_remain_distinct_from_legacy_slots() {
+        let plan = conest_mesh_bindings_v2;
+        assert_eq!(plan(16, 0, 0, 32, 3, 8), 240);
+        assert_eq!(plan(0, 18, 0, 0, 3, 8), 82);
+        assert_eq!(plan(0, 0, 0, 16, 0, 0), -1);
+        assert_eq!(plan(0, 0, 0, 288, 0, 0), -1);
+        assert_eq!(plan(-1, 0, 0, 0, 0, 0), -1);
+        assert_eq!(conest_mesh_bindings_v1(16, 0, 0, 32, 3, 8), -1);
+    }
+
+    #[test]
+    fn binding_masks_reject_unknown_facts_without_truncating() {
+        let plan = conest_mesh_bindings_v1;
+        assert_eq!(plan(0, 0, 0, 0, 3, 8), 48);
+        assert_eq!(plan(0, 1, 0, 8, 3, 8), 41);
+        assert_eq!(plan(0, 257, 0, 8, 3, 8), -1);
+        assert_eq!(plan(0, 0, 0, 0, 0, -1), -1);
+        assert_eq!(plan(0, 0, 0, 2, 0, 0), -1);
     }
 
     #[test]

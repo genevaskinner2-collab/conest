@@ -157,6 +157,10 @@ abstract interface class DiscordLoginContinuation implements DiscordConnection {
   Future<DiscordDirectory> complete(DiscordPendingLogin pending);
 }
 
+abstract interface class DiscordImageLifetime {
+  Duration? remainingAccess(DiscordDirectory current);
+}
+
 abstract interface class DiscordInviteReader {
   Duration? inviteWindow(DiscordDirectory current);
   Future<DiscordServerInvite?> readInvite(
@@ -176,6 +180,7 @@ final class _OAuthConnection
         DiscordPersistentConnection,
         DiscordAccessReader,
         DiscordInviteReader,
+        DiscordImageLifetime,
         DiscordRetryInfo,
         DiscordLoginContinuation,
         DiscordMembershipHistory {
@@ -232,7 +237,8 @@ final class _OAuthConnection
   @override
   void clearMemberships() => _recent = null;
 
-  Duration? _historyTime(DiscordDirectory current) {
+  @override
+  Duration? remainingAccess(DiscordDirectory current) {
     final renewal = _renewAt;
     if (_closed ||
         _allowed?.call() == false ||
@@ -245,7 +251,7 @@ final class _OAuthConnection
   }
 
   @override
-  Duration? inviteWindow(DiscordDirectory current) => _historyTime(current);
+  Duration? inviteWindow(DiscordDirectory current) => remainingAccess(current);
 
   @override
   Future<DiscordServerInvite?> readInvite(
@@ -276,7 +282,7 @@ final class _OAuthConnection
 
   @override
   DiscordMemberChecks? checkedMemberships(DiscordDirectory current) {
-    final remaining = _historyTime(current);
+    final remaining = remainingAccess(current);
     return remaining == null ? null : _recent?.checked(current, remaining);
   }
 
@@ -284,7 +290,9 @@ final class _OAuthConnection
   DiscordMembership? recentMembership(
     DiscordDirectory current,
     String guildId,
-  ) => _historyTime(current) == null ? null : _recent?.lookup(current, guildId);
+  ) => remainingAccess(current) == null
+      ? null
+      : _recent?.lookup(current, guildId);
 
   void _check() {
     if (_closed) throw DiscordSignInError.cancelled;

@@ -11,6 +11,7 @@ import 'package:cryptography/cryptography.dart'
 import 'package:ffi/ffi.dart';
 
 part 'native_attachment_output.dart';
+part 'native_attachment_verified.dart';
 
 typedef _EncryptNative =
     Bool Function(
@@ -136,6 +137,7 @@ class _NativeAttachmentCryptoBindings {
   final _SourceBindings? source;
   final DynamicLibrary _library;
   late final _OutputBindings? outputs = _OutputBindings.lookup(_library);
+  late final _VerifiedSourceBindings? verified = _VerifiedSourceBindings.lookup(_library);
 
   static _BlockDart? _lookupBlock(DynamicLibrary library) {
     try {

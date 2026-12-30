@@ -2028,5 +2028,14 @@
   "telegramEmptyDate": "Tidak ada pesan yang tersedia pada tanggal ini.",
   "telegramPhotoAlbum": "Album foto",
   "telegramAlbumSelection": "Pilih 2–10 foto berbeda, masing-masing hingga 10 MB. Draf tetap tersimpan di kolom pesan.",
-  "telegramAlbumUnconfirmed": "Sebagian foto mungkin sudah terkirim. Periksa obrolan sebelum mengirim lagi."
+  "telegramAlbumUnconfirmed": "Sebagian foto mungkin sudah terkirim. Periksa obrolan sebelum mengirim lagi.",
+  "telegramOpenExternal": "Buka berkas ini di aplikasi lain?",
+  "telegramFilterUnread": "Belum dibaca",
+  "telegramFilterChannels": "Kanal",
+  "telegramFilterDrafts": "Draf",
+  "matrixCopyAction": "Gunakan salinan Matrix",
+  "matrixCopyInfo": "Pilih berkas yang sudah diunduh di Matrix. Conest memeriksanya di perangkat ini dan dapat mengunduh bagian yang kurang dari sumber lain yang diizinkan.",
+  "matrixCopyEmpty": "Tidak ada berkas yang cocok di obrolan Matrix yang dimuat di perangkat ini.",
+  "matrixCopyUnavailable": "Salinan ini tidak dapat diverifikasi. Pilih berkas lain atau unduh seperti biasa.",
+  "matrixCopyConfirm": "Periksa dan unduh"
 }

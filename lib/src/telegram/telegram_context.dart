@@ -195,6 +195,12 @@ final class TelegramMessageContext {
               ? unreadMarker(chat) == _marker
               : client.hasCurrentTarget(_source!)));
 
+  void _retireDocumentAccess() {
+    if (_rows.any((row) => row.content.kind == TgContentKind.document)) {
+      close();
+    }
+  }
+
   void _checkSource() {
     if (!current) close();
   }

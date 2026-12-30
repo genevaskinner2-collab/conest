@@ -290,6 +290,7 @@ class _ForwardFixture {
 }
 
 void registerForwardBrokerCases() {
+  registerM45LocalSessionCases();
   group('forward broker', () {
     test(
       'link grants cannot import private holder choices or own peers',
@@ -1385,6 +1386,116 @@ void registerForwardBrokerCases() {
         },
       );
     }
+
+    test(
+      'M45 restore switches a saved radio without resetting its airtime',
+      () async {
+        const kind = TransportKind.meshCore;
+        final mesh = FakeMeshCoreMesh();
+        final vault = _MemoryVaultStore();
+        final local = await _createController(
+          relayClient: _FakeRelayClient(),
+          vaultStore: vault,
+          displayName: 'Local',
+          meshCoreConnector: (config) async =>
+              mesh.radio(config.host.endsWith('0') ? 1 : 2),
+        );
+        addTearDown(local.dispose);
+        await local.enableMeshCoreCarrier(
+          link: MeshCoreLink.serial,
+          host: '/dev/ttyACM0',
+        );
+        await _waitForIroh(
+          () => local.meshCoreChannel?.state == MeshCoreCarrierState.connected,
+        );
+        final old = local.meshCoreChannel!;
+        final adapter = local.carrierTransport(kind)!;
+        final firstKey = local.meshCoreCarrierConfig!.publicKeyHex;
+        expect(firstKey, isNotNull);
+        final turns = local.limiterForTesting(kind)!;
+        await turns.acquire(cost: 120);
+        Future<void> change(Map<String, Object?>? patch) async {
+          await local.flushPendingChanges();
+          final accounts = {...vault._snapshot.carrierAccounts};
+          if (patch == null) {
+            accounts.remove(kind.name);
+          } else {
+            accounts[kind.name] = {...accounts[kind.name]!, ...patch};
+          }
+          vault._snapshot = vault._snapshot.copyWith(carrierAccounts: accounts);
+          await local.initialize();
+        }
+
+        await change({'appMessages': true});
+        expect(local.meshCoreChannel, same(old));
+        expect(old.appMessages, isTrue);
+        await change({'host': '/dev/ttyACM1'});
+        await _waitForIroh(
+          () => local.meshCoreChannel?.state == MeshCoreCarrierState.connected,
+        );
+        expect(old.state, MeshCoreCarrierState.stopped);
+        expect(adapter.channel, isNull);
+        final current = local.meshCoreChannel!;
+        expect(current.config.host, '/dev/ttyACM1');
+        expect(current.appMessages, isTrue);
+        expect(local.limiterForTesting(kind), same(turns));
+        expect(turns.usedShare, greaterThan(0));
+        final newKey = local.meshCoreCarrierConfig!.publicKeyHex;
+        expect(newKey, isNot(equals(firstKey)));
+        old.onPublicKey!(firstKey!);
+        expect(local.meshCoreCarrierConfig!.publicKeyHex, newKey);
+        await change(null);
+        expect(current.state, MeshCoreCarrierState.stopped);
+        expect(local.meshCoreChannel, isNull);
+        expect(local.carrierTransport(kind), isNull);
+      },
+    );
+
+    test(
+      'M45 restore preserves a Nostr cursor update and replaces changed relays',
+      () async {
+        const kind = TransportKind.nostr;
+        final relays = FakeNostrRelays()
+          ..relay('wss://first.test')
+          ..relay('wss://second.test');
+        final vault = _MemoryVaultStore();
+        final local = await _createController(
+          relayClient: _FakeRelayClient(),
+          vaultStore: vault,
+          displayName: 'Local',
+          nostrConnector: relays.connect,
+        );
+        addTearDown(local.dispose);
+        await local.enableNostrCarrier(relays: ['wss://first.test']);
+        final original = local.nostrChannel!;
+        final adapter = local.carrierTransport(kind)!;
+        final cursor = local.nostrCarrierConfig!.since! + 1;
+        Future<void> reload(List<String> urls) async {
+          await local.flushPendingChanges();
+          vault._snapshot = vault._snapshot.copyWith(
+            carrierAccounts: {
+              ...vault._snapshot.carrierAccounts,
+              kind.name: {
+                ...vault._snapshot.carrierAccounts[kind.name]!,
+                'relays': urls,
+                'since': cursor,
+              },
+            },
+          );
+          await local.initialize();
+        }
+
+        await reload(['wss://first.test']);
+        expect(local.nostrChannel, same(original));
+        expect(local.carrierTransport(kind), same(adapter));
+        await reload(['wss://second.test']);
+        expect(adapter.channel, isNull);
+        expect(local.nostrChannel, isNot(same(original)));
+        expect(local.nostrChannel!.relays.single.host, 'second.test');
+        original.onCursor!(cursor + 10);
+        expect(local.nostrCarrierConfig!.since, cursor);
+      },
+    );
 
     test(
       'reload keeps the XMPP owner and drops a replaced account on restore',

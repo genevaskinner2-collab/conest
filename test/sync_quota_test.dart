@@ -16,6 +16,242 @@ void main() {
   final now = DateTime.utc(2026, 12, 27, 23, 59);
   late SyncQuota quota;
   setUp(() => quota = SyncQuota('owner', null));
+
+  group('outstanding file range budget', () {
+    const cap = 1024 * mib;
+    const block = 4 * mib;
+    final date = DateTime.utc(2026, 12, 29, 12);
+    const received = QuotaFlow.receivedFile;
+    final midnight = DateTime.utc(2026, 12, 30);
+
+    Future<void> spend(int bytes) async {
+      final paid = quota.reserve(
+        a,
+        received,
+        QuotaRate.file,
+        bytes,
+        date,
+        batch: false,
+      )!;
+      expect(await paid.ensure(() async {}), isTrue);
+      paid.commit();
+    }
+
+    test('a hedge counts once and cancellation wakes held requests', () async {
+      final window = Platform.environment['CONEST_QUOTA_WINDOW_NATIVE'];
+      if (window != null) expect(SyncQuota.nativePullWindow, window == '1');
+      await spend(cap - block);
+      final file = Object();
+      final first = (file, 0);
+      final second = (file, 1);
+      expect(
+        quota.filePullDelay(block, date, peer: a, range: first),
+        Duration.zero,
+      );
+      final retire = quota.trackFilePull(first, block)!;
+      expect(
+        quota.filePullDelay(block, date, peer: a, range: first),
+        Duration.zero,
+      );
+      final hedge = quota.trackFilePull(first, block)!;
+      var wakes = 0;
+      expect(
+        quota.filePullDelay(
+          block,
+          date,
+          peer: a,
+          range: second,
+          onRelease: () => wakes++,
+        ),
+        midnight.difference(date),
+      );
+      retire();
+      await Future<void>.delayed(Duration.zero);
+      expect(wakes, 0, reason: 'The other copy still owns the same range.');
+      hedge();
+      hedge();
+      await Future<void>.delayed(Duration.zero);
+      expect(wakes, 1);
+      expect(
+        quota.filePullDelay(block, date, peer: a, range: second),
+        Duration.zero,
+      );
+    });
+
+    test('a distinct file shares the same outstanding allowance', () async {
+      await spend(cap - 2 * block);
+      final one = (Object(), 0);
+      final two = (Object(), 0);
+      final three = (Object(), 0);
+      final finishOne = quota.trackFilePull(one, block)!;
+      expect(
+        quota.filePullDelay(block, date, peer: b, range: two),
+        Duration.zero,
+      );
+      final finishTwo = quota.trackFilePull(two, block)!;
+      expect(
+        quota.filePullDelay(block, date, peer: b, range: three),
+        midnight.difference(date),
+      );
+      finishOne();
+      expect(
+        quota.filePullDelay(block, date, peer: b, range: three),
+        Duration.zero,
+      );
+      finishTwo();
+    });
+
+    test(
+      'a funded receipt replaces its in-flight occupancy until refund',
+      () async {
+        await spend(cap - 2 * block);
+        final one = (Object(), 0);
+        final two = (Object(), 0);
+        final three = (Object(), 0);
+        final finishOne = quota.trackFilePull(one, block)!;
+        final finishTwo = quota.trackFilePull(two, block)!;
+        final paid = quota.reserve(
+          a,
+          received,
+          QuotaRate.file,
+          block,
+          date,
+          batch: false,
+          range: one,
+        )!;
+        expect(quota.receivingFileRange(one), isTrue);
+        expect(
+          quota.reserve(
+            b,
+            received,
+            QuotaRate.file,
+            block,
+            date,
+            batch: false,
+            range: one,
+          ),
+          isNull,
+        );
+        expect(
+          quota.filePullDelay(block, date, peer: a, range: three),
+          midnight.difference(date),
+        );
+        expect(await paid.ensure(() async {}), isTrue);
+        paid.refund();
+        expect(quota.receivingFileRange(one), isFalse);
+        expect(
+          quota.filePullDelay(block, date, peer: a, range: three),
+          midnight.difference(date),
+        );
+        finishOne();
+        expect(
+          quota.filePullDelay(block, date, peer: a, range: three),
+          Duration.zero,
+        );
+        finishTwo();
+      },
+    );
+
+    test(
+      'committed bytes cannot be counted again through the live lease',
+      () async {
+        await spend(cap - 2 * block);
+        final one = (Object(), 0);
+        final two = (Object(), 0);
+        final finishOne = quota.trackFilePull(one, block)!;
+        final paid = quota.reserve(
+          a,
+          received,
+          QuotaRate.file,
+          block,
+          date,
+          batch: false,
+          range: one,
+        )!;
+        expect(await paid.ensure(() async {}), isTrue);
+        paid.commit();
+        expect(
+          quota.filePullDelay(block, date, peer: a, range: two),
+          Duration.zero,
+        );
+        final finishTwo = quota.trackFilePull(two, block)!;
+        expect(
+          quota.filePullDelay(block, date, peer: a, range: (Object(), 0)),
+          midnight.difference(date),
+        );
+        finishOne();
+        expect(
+          quota.filePullDelay(block, date, peer: a, range: (Object(), 0)),
+          midnight.difference(date),
+        );
+        finishTwo();
+      },
+    );
+
+    test(
+      'a live request crosses midnight and a restored ledger forgets its lease',
+      () async {
+        await spend(cap - block);
+        final old = (Object(), 0);
+        final next = (Object(), 0);
+        final retire = quota.trackFilePull(old, block)!;
+        expect(
+          quota.filePullDelay(cap, midnight, peer: b, range: next),
+          const Duration(days: 1),
+        );
+        expect(
+          quota.filePullDelay(cap - block, midnight, peer: b, range: next),
+          Duration.zero,
+        );
+        final reopened = SyncQuota(
+          'owner',
+          jsonDecode(jsonEncode(quota.snapshot)),
+        );
+        expect(
+          reopened.filePullDelay(cap, midnight, peer: b, range: next),
+          Duration.zero,
+        );
+        retire();
+        expect(
+          quota.filePullDelay(cap, midnight, peer: b, range: next),
+          Duration.zero,
+        );
+      },
+    );
+
+    test(
+      'closing the account retires callbacks and pending receipts',
+      () async {
+        await spend(cap - block);
+        final first = (Object(), 0);
+        final release = quota.trackFilePull(first, block)!;
+        var woke = false;
+        quota.filePullDelay(
+          block,
+          date,
+          peer: a,
+          range: (Object(), 0),
+          onRelease: () => woke = true,
+        );
+        final paid = quota.reserve(
+          a,
+          received,
+          QuotaRate.file,
+          block,
+          date,
+          batch: false,
+          range: first,
+        )!;
+        quota.close();
+        release();
+        paid.refund();
+        await Future<void>.delayed(Duration.zero);
+        expect(woke, isFalse);
+        expect(quota.filePullDelay(block, date, peer: a), isNull);
+      },
+    );
+  });
+
   int used(QuotaFlow flow) =>
       ((quota.snapshot![3] as List).first as List)[flow.index + 1];
 

@@ -272,6 +272,10 @@ class TorCarrierChannel implements ManagedCarrierChannel {
   bool _started = false;
   int _generation = 0;
   StreamSubscription<Map<String, dynamic>>? _events;
+  Future<void> _closing = Future<void>.value();
+  Completer<TorWebProxy?>? _openingWebProxy;
+  ({String user, String password})? _proxyCredentials;
+  ({Timer timer, Completer<void> done})? _retryWait;
 
   TorCarrierState get state => _state;
   String? get lastError => _lastError;
@@ -293,7 +297,11 @@ class TorCarrierChannel implements ManagedCarrierChannel {
   void start() {
     if (_started) return;
     _started = true;
-    unawaited(_run(++_generation));
+    final generation = ++_generation;
+    _progress = 0;
+    _detail = null;
+    _setState(TorCarrierState.connecting);
+    if (_started && generation == _generation) unawaited(_run(generation));
   }
 
   TorWebProxy? _webProxy;
@@ -304,28 +312,82 @@ class TorCarrierChannel implements ManagedCarrierChannel {
     if (!_started || _state != TorCarrierState.connected) return null;
     final known = _webProxy;
     if (known != null) return known;
-    final random = Random.secure();
-    String secret() => List.generate(
-      24,
-      (_) => 'abcdefghijklmnopqrstuvwxyz0123456789'[random.nextInt(36)],
-    ).join();
-    final user = secret();
-    final password = secret();
-    final port = await _api.openWebProxy(user, password);
-    return _webProxy = (port: port, user: user, password: password);
+    final pending = _openingWebProxy;
+    if (pending != null) return pending.future;
+    final opening = _openingWebProxy = Completer<TorWebProxy?>();
+    unawaited(_openWebProxy(opening, _generation));
+    return opening.future;
+  }
+
+  Future<void> _openWebProxy(
+    Completer<TorWebProxy?> opening,
+    int generation,
+  ) async {
+    bool current() =>
+        _started &&
+        _state == TorCarrierState.connected &&
+        generation == _generation;
+    try {
+      final random = Random.secure();
+      String secret() => List.generate(
+        24,
+        (_) => 'abcdefghijklmnopqrstuvwxyz0123456789'[random.nextInt(36)],
+      ).join();
+      // A timed-out native command may still have installed its listener.
+      // Retry the same session binding rather than inventing new credentials.
+      final credentials = _proxyCredentials ??= (
+        user: secret(),
+        password: secret(),
+      );
+      final user = credentials.user;
+      final password = credentials.password;
+      final port = await _api.openWebProxy(user, password);
+      if (!current()) {
+        opening.complete(null);
+        return;
+      }
+      if (port < 1 || port > 65535) throw StateError('Tor proxy unavailable.');
+      final proxy = _webProxy = (port: port, user: user, password: password);
+      opening.complete(proxy);
+    } catch (error, stack) {
+      if (current()) {
+        opening.completeError(error, stack);
+      } else {
+        opening.complete(null);
+      }
+    } finally {
+      if (identical(_openingWebProxy, opening)) _openingWebProxy = null;
+    }
   }
 
   @override
-  Future<void> stop() async {
+  Future<void> stop() {
     _started = false;
-    _generation++;
+    final generation = ++_generation;
     _webProxy = null;
-    await _events?.cancel();
+    _openingWebProxy = null;
+    _proxyCredentials = null;
+    final retry = _retryWait;
+    _retryWait = null;
+    retry?.timer.cancel();
+    if (retry != null && !retry.done.isCompleted) retry.done.complete();
+    final events = _events;
     _events = null;
-    try {
-      await _api.stop();
-    } catch (_) {}
-    _setState(TorCarrierState.stopped);
+    // Dispatch stop immediately so Rust can cancel a pending bootstrap.
+    // A replacement start waits for all prior shutdowns to release resources.
+    final stopped = Future<void>.sync(_api.stop).catchError((Object _) {});
+    final closing =
+        Future.wait<void>([
+          _closing,
+          stopped,
+          if (events != null) events.cancel().catchError((Object _) {}),
+        ]).then<void>((_) {
+          if (!_started && generation == _generation) {
+            _setState(TorCarrierState.stopped);
+          }
+        });
+    _closing = closing;
+    return closing;
   }
 
   @override
@@ -337,19 +399,30 @@ class TorCarrierChannel implements ManagedCarrierChannel {
     if (!isValidTorAddress(address)) {
       throw ArgumentError('Not an onion address.');
     }
+    final generation = _generation;
     await _api.send(
       address,
       Uint8List.fromList([_frameVersion, ...ascii.encode(me), ...frame]),
     );
+    if (!_started ||
+        generation != _generation ||
+        _state != TorCarrierState.connected) {
+      throw StateError('Tor session changed.');
+    }
   }
 
   Future<void> _run(int generation) async {
     bool current() => _started && generation == _generation;
     var backoff = const Duration(seconds: 5);
-    _events ??= _api.events.listen(_event);
+    await _closing;
+    if (!current()) return;
+    _events ??= _api.events.listen((event) {
+      if (current()) _event(event);
+    });
     while (current()) {
       try {
         _setState(TorCarrierState.connecting);
+        if (!current()) return;
         final address = await _api.start(
           stateDirectory: stateDirectory,
           cacheDirectory: cacheDirectory,
@@ -361,6 +434,7 @@ class TorCarrierChannel implements ManagedCarrierChannel {
           _address = address;
           onAddress?.call(address);
         }
+        if (!current()) return;
         _lastError = null;
         _setState(TorCarrierState.connected);
         return;
@@ -368,7 +442,12 @@ class TorCarrierChannel implements ManagedCarrierChannel {
         if (!current()) return;
         _lastError = '$error';
         _setState(TorCarrierState.failed);
-        await Future<void>.delayed(backoff);
+        if (!current()) return;
+        final done = Completer<void>();
+        final timer = Timer(backoff, done.complete);
+        _retryWait = (timer: timer, done: done);
+        await done.future;
+        if (identical(_retryWait?.done, done)) _retryWait = null;
         backoff = backoff * 2 > const Duration(minutes: 5)
             ? const Duration(minutes: 5)
             : backoff * 2;

@@ -19,13 +19,14 @@ typedef _ActionNative =
     );
 
 final class _Api implements Finalizable {
-  _Api(this.create, this.drop, this.call) {
+  _Api(this.create, this.drop, this.call, this.probes) {
     _release.attach(this, data.cast());
   }
 
   final Pointer<Void> Function() create;
   final NativeFinalizer drop;
   final _Action call;
+  final bool probes;
   // Synchronous scratch shared by the isolate. A single query returns at
   // most 64 public route keys. A caller never observes native-backed data.
   static const capacity = 64 * 1025;
@@ -49,12 +50,18 @@ final class _Api implements Finalizable {
           !lib.providesSymbol(free)) {
         return null;
       }
+      const next = 'conest_route_evidence_v2';
+      final probes = lib.providesSymbol(next);
       return _Api(
         lib.lookupFunction<Pointer<Void> Function(), Pointer<Void> Function()>(
           open,
         ),
         NativeFinalizer(lib.lookup(free)),
-        lib.lookupFunction<_ActionNative, _Action>(action, isLeaf: true),
+        lib.lookupFunction<_ActionNative, _Action>(
+          probes ? next : action,
+          isLeaf: true,
+        ),
+        probes,
       );
     }
     return null;
@@ -66,12 +73,18 @@ final class _Api implements Finalizable {
 abstract interface class RouteEvidence {
   static final _api = _Api.load();
   static bool get native => _api != null;
+  static bool get probesNative => _api?.probes ?? false;
   factory RouteEvidence() {
     final api = _api;
     return api == null ? _Local() : _Rust(api);
   }
 
   void reset();
+  bool startProbe(String peer, String id);
+  bool matchesProbe(String peer, String id);
+  bool finishProbe(String peer, String id);
+  bool allowReply(String peer, int now, {required bool commit});
+  CapabilityRequest capabilities(String peer, int now);
   int get confirmedCount;
   bool confirmed(String key);
   bool handedOff(String key);
@@ -96,6 +109,7 @@ final class _Rust implements RouteEvidence, Finalizable {
   }
 
   final _Api api;
+  late final _Local? _legacy = api.probes ? null : _Local();
   final Pointer<Void> handle;
 
   int _run(
@@ -107,7 +121,21 @@ final class _Rust implements RouteEvidence, Finalizable {
     int families = 0,
   }) {
     // Limit only the advisory delivery cache, never a message or receipt.
-    if (peer.length > 1024 || key.length > 4096 || route.length > 1024) {
+    if (peer.length > 1024 ||
+        key.length > 4096 ||
+        route.length > 1024 ||
+        (peer.isEmpty &&
+            (operation >= 11 || (operation >= 5 && operation <= 8))) ||
+        (key.isEmpty &&
+            (operation >= 2 && operation <= 6 ||
+                operation == 9 ||
+                operation == 10 ||
+                operation >= 12 && operation <= 14)) ||
+        (route.isEmpty &&
+            (operation == 4 ||
+                operation == 5 ||
+                operation == 7 ||
+                operation == 8))) {
       return 0;
     }
     final words = api.words;
@@ -151,7 +179,28 @@ final class _Rust implements RouteEvidence, Finalizable {
   }
 
   @override
-  void reset() => _run(0);
+  void reset() {
+    _run(0);
+    _legacy?.reset();
+  }
+
+  @override
+  bool startProbe(String peer, String id) =>
+      _legacy?.startProbe(peer, id) ?? (_run(12, peer: peer, key: id) == 1);
+  @override
+  bool matchesProbe(String peer, String id) =>
+      _legacy?.matchesProbe(peer, id) ?? (_run(13, peer: peer, key: id) == 1);
+  @override
+  bool finishProbe(String peer, String id) =>
+      _legacy?.finishProbe(peer, id) ?? (_run(14, peer: peer, key: id) == 1);
+  @override
+  bool allowReply(String peer, int now, {required bool commit}) =>
+      _legacy?.allowReply(peer, now, commit: commit) ??
+      (_run(commit ? 16 : 15, peer: peer, now: now) == 1);
+  @override
+  CapabilityRequest capabilities(String peer, int now) =>
+      _legacy?.capabilities(peer, now) ??
+      CapabilityRequest.values[_run(17, peer: peer, now: now)];
   @override
   int get confirmedCount => _run(1);
   @override
@@ -193,7 +242,63 @@ final class _Rust implements RouteEvidence, Finalizable {
       _routes(_run(11, peer: peer, now: now));
 }
 
+enum CapabilityRequest { wait, pending, send }
+
 final class _Local implements RouteEvidence {
+  final _probes = <String, String>{};
+  final _lastAsk = <String, int>{};
+  final _replies = <String, List<int>>{};
+  bool _validPeer(String id) => id.isNotEmpty && id.length <= 1024;
+
+  @override
+  bool startProbe(String peer, String id) {
+    if (!_validPeer(peer) ||
+        id.isEmpty ||
+        id.length > 4096 ||
+        _probes.length >= 64 ||
+        _probes.containsKey(id)) {
+      return false;
+    }
+    _probes[id] = peer;
+    return true;
+  }
+
+  @override
+  bool matchesProbe(String peer, String id) => _probes[id] == peer;
+  @override
+  bool finishProbe(String peer, String id) =>
+      matchesProbe(peer, id) && _probes.remove(id) != null;
+  @override
+  bool allowReply(String peer, int now, {required bool commit}) {
+    if (!_validPeer(peer)) return false;
+    final times = _replies[peer];
+    bool recent(int then) => then <= now && now - then < 60000000;
+    if (times != null && times.length >= 30 && times.every(recent)) {
+      return false;
+    }
+    if (commit) {
+      final rows = _recent(_replies, peer, 4096, () => <int>[]);
+      rows.removeWhere((then) => !recent(then));
+      rows.add(now);
+    }
+    return true;
+  }
+
+  @override
+  CapabilityRequest capabilities(String peer, int now) {
+    if (!_validPeer(peer)) return CapabilityRequest.wait;
+    final last = _lastAsk[peer];
+    if (last != null && last <= now && now - last < 60000000) {
+      return now - last < 20000000
+          ? CapabilityRequest.pending
+          : CapabilityRequest.wait;
+    }
+    _lastAsk.remove(peer);
+    if (_lastAsk.length >= 4096) _lastAsk.remove(_lastAsk.keys.first);
+    _lastAsk[peer] = now;
+    return CapabilityRequest.send;
+  }
+
   final _sent = <String, Map<String, MessageRoute?>>{};
   final _confirmed = <String, Set<MessageRoute>>{};
   final _stores = <String, Map<String, int>>{};
@@ -208,6 +313,9 @@ final class _Local implements RouteEvidence {
     _confirmed.clear();
     _stores.clear();
     _missing.clear();
+    _probes.clear();
+    _lastAsk.clear();
+    _replies.clear();
   }
 
   @override

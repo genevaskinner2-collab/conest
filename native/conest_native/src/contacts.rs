@@ -13,11 +13,41 @@ pub extern "C" fn conest_contact_projection_v1(offset: i64, contacts: i64, mutat
     let Some(page) = conest_core::contacts::project(offset, contacts, mutations == 1) else {
         return -1;
     };
+    pack_projection(page)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_withdrawals_v1(offset: i64, contacts: i64, eligible: i64) -> i64 {
+    let (Ok(offset), Ok(contacts), Ok(eligible)) =
+        (offset.try_into(), contacts.try_into(), eligible.try_into())
+    else {
+        return -1;
+    };
+    conest_core::contacts::project_withdrawals(offset, contacts, eligible)
+        .map_or(-1, pack_projection)
+}
+
+fn pack_projection(page: conest_core::contacts::Projection) -> i64 {
     let boundary = page.terminal.map_or(2, i64::from);
     i64::from(page.live)
         | (i64::from(page.skip) << 5)
         | (i64::from(page.take) << 18)
         | (boundary << 23)
+}
+
+#[test]
+fn visible_withdrawal_counts_include_the_first_record_after_4096() {
+    let plan = conest_contact_withdrawals_v1;
+    assert_eq!(plan(0, 19, 2), 19 | (1 << 18));
+    assert_eq!(plan(0, 19, 1), 19 | (1 << 18) | (1 << 23));
+    assert_eq!(plan(4100, 4, 4097), (4096 << 5) | (1 << 18) | (1 << 23));
+    assert_eq!(
+        plan(8180, 0, i64::MAX),
+        (8180 << 5) | (12 << 18) | (1 << 23)
+    );
+    for args in [(0, 1, -1), (-1, 1, 0), (0, -1, 0), (19, 1, 1), (8200, 0, 1)] {
+        assert_eq!(plan(args.0, args.1, args.2), -1);
+    }
 }
 
 #[test]

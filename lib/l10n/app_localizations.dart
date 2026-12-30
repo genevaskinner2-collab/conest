@@ -12223,6 +12223,60 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Some photos may have been sent. Check the chat before sending again.'**
   String get telegramAlbumUnconfirmed;
+
+  /// Confirm opening one Telegram document in another app.
+  ///
+  /// In en, this message translates to:
+  /// **'Open this file in another app?'**
+  String get telegramOpenExternal;
+
+  /// Telegram chat list filter. Unread
+  ///
+  /// In en, this message translates to:
+  /// **'Unread'**
+  String get telegramFilterUnread;
+
+  /// Telegram chat list filter. Channels
+  ///
+  /// In en, this message translates to:
+  /// **'Channels'**
+  String get telegramFilterChannels;
+
+  /// Telegram chat list filter. Drafts
+  ///
+  /// In en, this message translates to:
+  /// **'Drafts'**
+  String get telegramFilterDrafts;
+
+  /// Reuse a local Matrix download. Use a Matrix copy
+  ///
+  /// In en, this message translates to:
+  /// **'Use a Matrix copy'**
+  String get matrixCopyAction;
+
+  /// Reuse a local Matrix download. Choose a file already downloaded in Matrix. Conest checks it on this device and may download missing parts from other allowed sources.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose a file already downloaded in Matrix. Conest checks it on this device and may download missing parts from other allowed sources.'**
+  String get matrixCopyInfo;
+
+  /// Reuse a local Matrix download. No matching file was found in the Matrix chats loaded on this device.
+  ///
+  /// In en, this message translates to:
+  /// **'No matching file was found in the Matrix chats loaded on this device.'**
+  String get matrixCopyEmpty;
+
+  /// Reuse a local Matrix download. This copy could not be verified. Choose another file or use the regular download.
+  ///
+  /// In en, this message translates to:
+  /// **'This copy could not be verified. Choose another file or use the regular download.'**
+  String get matrixCopyUnavailable;
+
+  /// Reuse a local Matrix download. Check and download
+  ///
+  /// In en, this message translates to:
+  /// **'Check and download'**
+  String get matrixCopyConfirm;
 }
 
 class _AppLocalizationsDelegate

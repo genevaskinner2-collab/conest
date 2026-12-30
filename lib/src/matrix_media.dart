@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'attachment_safety.dart';
+import 'external_audio.dart';
 import 'external_photo.dart';
 import 'external_video.dart';
 import 'matrix_service.dart';
@@ -100,15 +101,47 @@ class MatrixRoomMedia {
                 mime.split(';').first.trim().toLowerCase() == 'video/mp4');
   }
 
-  /// Only a user-selected, size-declared video may enter the player.
+  static const audioLimit = 32 * 1024 * 1024;
+
+  static ExternalAudioFormat? _format(String mime) {
+    if (mime.length > 128) return null;
+    return switch (mime.split(';').first.trim().toLowerCase()) {
+      'audio/ogg' ||
+      'audio/opus' ||
+      'application/ogg' => ExternalAudioFormat.ogg,
+      'audio/wave' || 'audio/wav' || 'audio/x-wav' => ExternalAudioFormat.wave,
+      'audio/flac' || 'audio/x-flac' => ExternalAudioFormat.flac,
+      'audio/mpeg' || 'audio/mp3' => ExternalAudioFormat.mp3,
+      _ => null,
+    };
+  }
+
+  static bool canPreviewAudio(MatrixTimelineItem item) {
+    final bytes = item.sizeBytes;
+    final mime = item.mimeType;
+    return item.kind == MatrixItemKind.audio &&
+        item.media != null &&
+        bytes != null &&
+        bytes > 0 &&
+        bytes <= audioLimit &&
+        (mime == null || _format(mime) != null);
+  }
+
+  Future<File> video(bool Function() active) => _playback(active, audio: false);
+  Future<File> audio(bool Function() active) => _playback(active, audio: true);
+
+  /// Only user-selected, size-declared media may enter the player.
   /// The same private file can also back a separate explicit save.
-  Future<File> video(bool Function() active) async {
+  Future<File> _playback(bool Function() visible, {required bool audio}) async {
     _check();
-    if (!active() || !canPreviewVideo(item)) throw const FormatException();
+    bool active() => visible() && client.canPlayMedia?.call() != false;
+    if (!active() || !(audio ? canPreviewAudio(item) : canPreviewVideo(item))) {
+      throw const FormatException();
+    }
     final expected = item.sizeBytes!;
     final file = await _cached(
       false,
-      videoPreviewBytes: expected,
+      playback: (audio: audio, bytes: expected),
       active: active,
     );
     if (!active() ||
@@ -119,7 +152,15 @@ class MatrixRoomMedia {
     }
     _check();
     if (!active()) throw const FormatException();
-    await ExternalVideo.inspect(file.path);
+    if (audio) {
+      final format = await ExternalAudio.formatOf(file.path);
+      final mime = item.mimeType;
+      if (format == null || mime != null && format != _format(mime)) {
+        throw const FormatException();
+      }
+    } else {
+      await ExternalVideo.inspect(file.path);
+    }
     if (!active() ||
         (await cachedOnly())?.path != file.path ||
         await file.length() != expected) {
@@ -135,7 +176,7 @@ class MatrixRoomMedia {
   Future<File> _cached(
     bool thumbnail, {
     bool photoPreview = false,
-    int? videoPreviewBytes,
+    ({bool audio, int bytes})? playback,
     bool Function()? active,
   }) async {
     _check();
@@ -146,7 +187,7 @@ class MatrixRoomMedia {
       key,
       thumbnail,
       photoPreview,
-      videoPreviewBytes,
+      playback,
       active,
     );
     try {
@@ -162,7 +203,7 @@ class MatrixRoomMedia {
     String key,
     bool thumbnail,
     bool photoPreview,
-    int? videoPreviewBytes,
+    ({bool audio, int bytes})? playback,
     bool Function()? active,
   ) async {
     final directory = await client.mediaCacheDirectory();
@@ -187,11 +228,11 @@ class MatrixRoomMedia {
         width: thumbnail ? 640 : null,
         height: thumbnail ? 640 : null,
         photoPreview: photoPreview,
-        videoPreviewBytes: videoPreviewBytes,
+        videoPreviewBytes: playback?.audio == false ? playback?.bytes : null,
+        audioPreviewBytes: playback?.audio == true ? playback?.bytes : null,
       );
       _check();
-      if (videoPreviewBytes != null &&
-          await file.length() != videoPreviewBytes) {
+      if (playback != null && await file.length() != playback.bytes) {
         throw const FormatException();
       }
       if (photoPreview) {

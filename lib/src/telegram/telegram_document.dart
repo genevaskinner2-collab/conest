@@ -44,25 +44,19 @@ abstract final class TelegramDocument {
   static Future<Uri?> desktopUri(
     String root,
     String path,
-    int expectedSize,
-  ) async {
+    int expectedSize, {
+    String? expectedName,
+  }) async {
     if (expectedSize < 0) return null;
     final local = await TelegramDownload.localPath(root, path);
     if (local == null || p.basename(local).contains(':')) return null;
-    final ext = p.extension(local);
-    if (ext.length < 3 || ext.length > 5 || ext.codeUnits.any((c) => c > 127)) {
+    if (!supportedName(local) ||
+        expectedName != null &&
+            (!supportedName(expectedName) ||
+                p.extension(local).toLowerCase() !=
+                    p.extension(expectedName).toLowerCase())) {
       return null;
     }
-    final suffix = ext.substring(1).toLowerCase();
-    final decide = _suffix;
-    final eligible = decide == null
-        ? _legacyViewSuffix(suffix)
-        : using((arena) {
-            final input = arena<Uint8>(suffix.length);
-            input.asTypedList(suffix.length).setAll(0, suffix.codeUnits);
-            return decide(input, suffix.length) == 1;
-          });
-    if (!eligible) return null;
     try {
       if (expectedSize != 0 && await File(local).length() != expectedSize) {
         return null;
@@ -71,6 +65,35 @@ abstract final class TelegramDocument {
       return null;
     }
     return Uri.file(local);
+  }
+
+  static final _unsafeName = RegExp(
+    r'[\/:\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]',
+  );
+
+  /// A sender's name is displayed in a handoff confirmation. Never show
+  /// path separators or directional overrides as part of a trusted label.
+  static bool historyName(String name) =>
+      !name.contains('\\') &&
+      !_unsafeName.hasMatch(name) &&
+      name == name.trim() &&
+      supportedName(name);
+
+  /// The name and the desktop's actual path must each identify a supported type.
+  static bool supportedName(String name) {
+    final ext = p.extension(name);
+    if (ext.length < 3 || ext.length > 5 || ext.codeUnits.any((c) => c > 127)) {
+      return false;
+    }
+    final suffix = ext.substring(1).toLowerCase();
+    final decide = _suffix;
+    return decide == null
+        ? _legacyViewSuffix(suffix)
+        : using((arena) {
+            final input = arena<Uint8>(suffix.length);
+            input.asTypedList(suffix.length).setAll(0, suffix.codeUnits);
+            return decide(input, suffix.length) == 1;
+          });
   }
 
   static bool allow(

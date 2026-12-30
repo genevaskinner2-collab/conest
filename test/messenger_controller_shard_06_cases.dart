@@ -2819,19 +2819,32 @@ void registerMessengerControllerShard06() {
     await live.app.confirmContactReplacement(sender);
     await live.app.flushPendingChanges();
     var nested = -1;
+    var depthAfterReplacement = -1;
+    var depthAfterNested = -1;
+    var notifications = 0;
+    void onChange() => notifications++;
     app.beforeDirectPublicationForTesting = () async {
       app.beforeDirectPublicationForTesting = null;
       await vault.save(await replacement.load());
       await app.initialize(requireUnlock: true);
+      depthAfterReplacement = app.notificationsDeferredDepth;
+      app.addListener(onChange);
+      app.setStatus('Active replacement');
+      app.removeListener(onChange);
       nested = await app.processEnvelopesForTesting(
         [live.envelope],
         route: MessageRoute.lanDirect,
         ingressKind: PeerRouteKind.lan,
         settleReceipts: false,
       );
+      depthAfterNested = app.notificationsDeferredDepth;
     };
     final old = await app.processEnvelopesForTesting([stale.envelope]);
     expect(nested, 1);
+    expect(depthAfterReplacement, 0);
+    expect(depthAfterNested, 0);
+    expect(notifications, 1);
+    expect(app.notificationsDeferredDepth, 0);
     expect(old, 0);
     expect(app.identity!.deviceId, live.envelope.recipientDeviceId);
     expect(app.messagesFor(sender).single.body, 'held for review');

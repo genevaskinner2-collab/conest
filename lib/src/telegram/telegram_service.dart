@@ -113,8 +113,12 @@ class TelegramService extends ChangeNotifier {
 
   /// Whether this engine still belongs to the selected account. This can be
   /// checked before getMe confirms a login and during a profile replacement.
-  bool ownsClient(TelegramClient client) {
-    if (!identical(client, _client) || !_canStart(_ownerAtStart)) return false;
+  bool ownsClient(TelegramClient client) =>
+      identical(client, _client) &&
+      _canStart(_ownerAtStart) &&
+      _selectedDatabase();
+
+  bool _selectedDatabase() {
     final account = readAccount();
     if (account?['enabled'] != true) return false;
     final active = _Sessions.read(account)?.active;
@@ -154,6 +158,7 @@ class TelegramService extends ChangeNotifier {
   String? _databaseAtStart;
   String? _sessionAtStart;
   TelegramBridgeLogin? _pausedLogin;
+  TelegramPausedDrafts? _pausedDrafts;
   int _disabling = 0;
   int _stopping = 0;
   bool _switching = false;
@@ -376,6 +381,7 @@ class TelegramService extends ChangeNotifier {
     _databaseAtStart = null;
     _sessionAtStart = null;
     _pausedLogin = null;
+    _pausedDrafts = null;
     _mods = null;
     _bridge = null;
     retireBridgeBatches();
@@ -499,9 +505,13 @@ class TelegramService extends ChangeNotifier {
     if (!_canStart(profile)) return;
     final account = readAccount();
     final keys = this.keys;
-    if (keys == null || account?['enabled'] != true) return;
+    if (keys == null || account?['enabled'] != true) {
+      _pausedDrafts = null;
+      return;
+    }
     final saved = _Sessions.read(account);
     if (saved == null) {
+      _pausedDrafts = null;
       await _stop();
       if (_Sessions.extended(account)) {
         throw StateError('Telegram accounts could not be restored.');
@@ -548,6 +558,7 @@ class TelegramService extends ChangeNotifier {
       canAutoRecover: () =>
           (canAutoRecover?.call() ?? true) && ownsClient(client),
       pausedBridgeLogin: sameSession() ? _pausedLogin : null,
+      pausedDrafts: sameSession() ? _pausedDrafts : null,
       engine: engine,
       keys: keys,
       databaseDirectory: p.join(folder.path, 'db'),
@@ -576,6 +587,7 @@ class TelegramService extends ChangeNotifier {
     _databaseAtStart = key;
     _sessionAtStart = slot.id;
     _pausedLogin = null;
+    _pausedDrafts = null;
     _client = client;
     try {
       await client.start();
@@ -587,6 +599,20 @@ class TelegramService extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  TelegramPausedDrafts? _pauseDrafts(TelegramClient? client) {
+    // Going offline already disables canConnect. Require every other
+    // ownership check while the old engine still proves its login.
+    if (client == null || changingAccount || !_currentProfile(_ownerAtStart)) {
+      return null;
+    }
+    try {
+      return _selectedDatabase() ? client.pauseDrafts(ownsClient) : null;
+    } catch (_) {
+      // Unavailable storage cannot establish continuity or prevent stop.
+      return null;
+    }
+  }
+
   /// Stops the client but keeps the session (it signs in again at once on
   /// the next start).
   Future<void> stop() {
@@ -595,23 +621,31 @@ class TelegramService extends ChangeNotifier {
     _stopping++;
     final client = _client;
     final paused = client?.bridgeLogin;
+    final drafts = paused == null ? null : _pauseDrafts(client);
     client?.retireSession();
     return _locked(() async {
       try {
-        await _stop(paused: identical(client, _client) ? paused : null);
+        final same = identical(client, _client);
+        await _stop(paused: same ? paused : null, drafts: same ? drafts : null);
       } finally {
         _stopping--;
       }
     });
   }
 
-  Future<void> _stop({TelegramBridgeLogin? paused}) async {
+  Future<void> _stop({
+    TelegramBridgeLogin? paused,
+    TelegramPausedDrafts? drafts,
+  }) async {
     final client = _client ?? _retiring;
     if (client == null) return;
     retireNotifications();
     _notices = null;
     _pausedLogin = _disabling == 0 && !_switching
         ? paused ?? client.bridgeLogin
+        : null;
+    _pausedDrafts = _pausedLogin != null && _currentProfile(_ownerAtStart)
+        ? drafts
         : null;
     _client = null;
     _retiring = client;
@@ -622,6 +656,7 @@ class TelegramService extends ChangeNotifier {
       _retiring = null;
     } catch (error) {
       _pausedLogin = null;
+      _pausedDrafts = null;
       log?.call('Telegram: close failed (${error.runtimeType}).');
     }
     if (!_disposed) notifyListeners();
@@ -644,6 +679,7 @@ class TelegramService extends ChangeNotifier {
     _client?.retireSession();
     retireNotifications();
     _pausedLogin = null;
+    _pausedDrafts = null;
     retireBridgeBatches();
     if (!_disposed) notifyListeners();
     _Sessions? next;
@@ -727,6 +763,7 @@ class TelegramService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _pausedDrafts = null;
     retireNotifications();
     _notices = null;
     final probe = _probe;

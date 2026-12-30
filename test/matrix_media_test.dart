@@ -96,12 +96,13 @@ void main() {
   late MatrixClientService client;
   late MatrixRoomMedia media;
   ExternalAttachmentPolicy? uploads;
-  Future<void> start() async {
+  Future<void> start({bool Function()? canPlay}) async {
     root = await Directory.systemTemp.createTemp('conest-matrix-media-');
     api = _MediaApi();
     client = MatrixClientService(
       api: api,
       uploadPolicy: uploads,
+      canPlayMedia: canPlay,
       store: () async => (path: root.path, passphrase: 'fake'),
       onSession: (_) async {},
     );
@@ -315,6 +316,82 @@ void main() {
       api.release.complete();
       await expectLater(result, throwsFormatException);
       expect(api.downloads, hasLength(1));
+    },
+  );
+
+  MatrixRoomMedia audio(int size, {String mime = 'audio/ogg; codecs=opus'}) {
+    final timeline = client.timeline(room);
+    final id = 'audio-$size-$mime';
+    timeline.appendAll([
+      {
+        'type': 'm.room.message',
+        'event_id': id,
+        'sender': '@bob:x',
+        'origin_server_ts': 4,
+        'content': {
+          'msgtype': 'm.audio',
+          'body': '../track.ogg',
+          'file': {'url': 'mxc://x/audio'},
+          'info': {'size': size, 'mimetype': mime},
+        },
+      },
+    ]);
+    return MatrixRoomMedia(client, room, timeline[id]!);
+  }
+
+  test(
+    'Matrix audio checks actual stream, current account and metadata before playback',
+    () async {
+      await start();
+      api.payload = Uint8List(47)
+        ..setRange(0, 4, 'OggS'.codeUnits)
+        ..[5] = 2
+        ..[26] = 1
+        ..[27] = 19
+        ..setRange(28, 36, 'OpusHead'.codeUnits)
+        ..[36] = 1
+        ..[37] = 1;
+      final selected = audio(47);
+      await expectLater(
+        audio(MatrixRoomMedia.audioLimit + 1).audio(() => true),
+        throwsFormatException,
+      );
+      await expectLater(
+        audio(47, mime: 'audio/x-mpegurl').audio(() => true),
+        throwsFormatException,
+      );
+      await expectLater(selected.video(() => true), throwsFormatException);
+      expect(api.requests, isEmpty);
+      api.release.complete();
+      final local = await selected.audio(() => true);
+      expect(api.requests.single['audioPreviewBytes'], 47);
+      expect(api.requests.single['videoPreviewBytes'], isNull);
+      expect(p.isWithin(root.path, local.path), isTrue);
+      await expectLater(
+        audio(47, mime: 'audio/mpeg').audio(() => true),
+        throwsFormatException,
+      );
+      await local.writeAsBytes(List.filled(47, 0));
+      await expectLater(selected.audio(() => true), throwsFormatException);
+      expect(api.requests, hasLength(1));
+    },
+  );
+
+  test(
+    'an incoming call interrupts pending Matrix audio and blocks video as well',
+    () async {
+      var allowed = true;
+      await start(canPlay: () => allowed);
+      final pending = audio(8).audio(() => true);
+      await api.entered.future;
+      allowed = false;
+      api.release.complete();
+      await expectLater(pending, throwsFormatException);
+      await expectLater(
+        video(size: 8).video(() => true),
+        throwsFormatException,
+      );
+      expect(api.requests, hasLength(1));
     },
   );
 

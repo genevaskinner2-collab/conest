@@ -42,6 +42,75 @@ Iterable<String> _ids(MatrixHistorySearch scan) =>
 
 void main() {
   test(
+    'signed search targets resolve exactly with collapsed membership',
+    () async {
+      Map<String, dynamic> joined(String id) => {
+        'event_id': id,
+        'sender': '@author:x',
+        'state_key': '@author:x',
+        'origin_server_ts': 10,
+        'type': 'm.room.member',
+        'content': {'membership': 'join', 'displayname': id},
+      };
+      final room = MatrixTimeline()..appendAll([_message('m', 'found')]);
+      room.prependPage([_message('b', 'found'), _message('a', 'older')]);
+      final hit = (await _scan(room, 'found')).hits.last;
+      expect(hit.position, -1);
+      var rows = room.displayRows(showMembership: true);
+      expect(rows.rowForPosition(-3), isNull);
+      expect(rows.rowForPosition(1), isNull);
+      expect(rows.rowForPosition(hit.position), 1);
+      room.prependPage([
+        joined('near'),
+        joined('far'),
+        _message('z', 'oldest'),
+      ]);
+      room.appendAll([
+        joined('newer'),
+        joined('last'),
+        _message('end', 'latest'),
+      ]);
+      rows = room.displayRows(showMembership: true, reuse: rows);
+      expect(rows.rowForPosition(-4), isNull);
+      expect(rows.rowForPosition(-3), 1);
+      expect(rows.rowForPosition(hit.position), 3);
+      expect(rows[rows.rowForPosition(hit.position)!], same(hit.item));
+      expect(rows.rowForPosition(1), isNull);
+      expect(rows.rowForPosition(2), 5);
+      expect(rows.rowForPosition(3), 6);
+      rows = room.displayRows(showMembership: false, reuse: rows);
+      expect(rows.rowForPosition(-3), isNull);
+      expect(rows.rowForPosition(hit.position), 2);
+      expect(rows.rowForPosition(2), isNull);
+      expect(rows.rowForPosition(3), 4);
+      room.prependPage([_message('previous', 'earlier')]);
+      rows = room.displayRows(showMembership: false, reuse: rows);
+      expect(rows.rowForPosition(hit.position), 3);
+      expect(rows[rows.rowForPosition(hit.position)!], same(hit.item));
+    },
+  );
+
+  test(
+    'expanding a full result window resumes after the retained lookahead',
+    () async {
+      final room = MatrixTimeline()
+        ..appendAll([
+          for (var i = 0; i < 300; i++) _message('$i', 'match', file: 'match'),
+        ]);
+      final before = await _scan(room, 'match', limit: 80);
+      room.prependPage([_message('older', 'match')]);
+      room.appendAll([_message('new', 'match')]);
+      final after = await _scan(room, 'match', limit: 160, previous: before);
+      expect(after.hits.elementAt(1), same(before.hits.first));
+      expect(_ids(after), ['new', for (var i = 299; i >= 141; i--) '$i']);
+      expect(after.more, isTrue);
+      final all = await _scan(room, 'match', limit: 302, previous: after);
+      expect(_ids(all), ['new', for (var i = 299; i >= 0; i--) '$i', 'older']);
+      expect(all.more, isFalse);
+    },
+  );
+
+  test(
     'matches terms within one field, once per item across native batches',
     () async {
       final room = MatrixTimeline()

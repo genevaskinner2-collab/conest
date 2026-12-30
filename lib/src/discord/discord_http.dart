@@ -50,6 +50,31 @@ final class _DiscordHttp implements Finalizable {
   }
 }
 
+/// One cancellable image read, separate from the login ticket. The
+/// native side accepts only a previously projected image path shape.
+final class DiscordImageRead {
+  final _ticket = _DiscordHttp();
+  void close() => _ticket.close();
+
+  Future<({Uint8List? bytes, Duration? retry})> load({
+    required String owner,
+    required String source,
+    String? guild,
+  }) async {
+    final result = await _ticket.send({
+      'path': 'picture',
+      'expected': owner,
+      'guild': ?guild,
+      'source': source,
+    });
+    final retry = result['seconds'];
+    if (result['error'] == 'rateLimited' && retry is int && retry > 0) {
+      return (bytes: null, retry: Duration(seconds: retry));
+    }
+    return (bytes: result['ok'] as Uint8List?, retry: null);
+  }
+}
+
 final class _HttpBindings {
   _HttpBindings._(DynamicLibrary library)
     : callAddress = library.lookup<NativeFunction<_Call>>(_callName).address,
@@ -127,7 +152,11 @@ Map<String, dynamic> _invoke(
     if (size <= 0 || size > _outputLimit) return {'error': 'invalid'};
     final response = output.asTypedList(size);
     try {
-      return jsonDecode(utf8.decode(response)) as Map<String, dynamic>;
+      final result = jsonDecode(utf8.decode(response)) as Map<String, dynamic>;
+      if (request['path'] == 'picture' && result['ok'] is String) {
+        result['ok'] = base64Decode(result['ok'] as String);
+      }
+      return result;
     } finally {
       response.fillRange(0, size, 0);
     }

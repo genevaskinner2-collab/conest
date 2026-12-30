@@ -59,6 +59,7 @@ extension _ConversationFlightDispatch on MessengerController {
     if (!identical(flights, _inFlightEnvelopeIds)) return;
     final id = envelope.messageId;
     unawaited(flights.entries.finish(id, refused ? null : _replayOverlap));
+    _resumeSiblingAfterFlight(id);
     if (_waitingContactInbox.isNotEmpty && _waitingContactInbox.remove(id)) {
       _resumeContactInbox();
     }

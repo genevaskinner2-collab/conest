@@ -164,6 +164,44 @@ impl BindingDelta {
     }
 }
 
+/// The original four-slot interface continues to reject unknown bits.
+pub fn local_bindings(
+    presence: u8,
+    principal: u8,
+    endpoint: u8,
+    network: u8,
+    preferences: u8,
+    cursor: u8,
+) -> Option<(u8, u8)> {
+    if (presence | principal | network) > 15 {
+        return None;
+    }
+    local_sessions(presence, principal, endpoint, network, preferences, cursor)
+}
+
+/// Bits identify MeshCore, Meshtastic, Reticulum, Nostr, Bluetooth and Tor.
+/// A changed identity or route requires a fresh session. Only the two radio
+/// chat preferences can change in place. A Nostr cursor is progress only.
+pub fn local_sessions(
+    presence: u8,
+    principal: u8,
+    endpoint: u8,
+    network: u8,
+    preferences: u8,
+    cursor: u8,
+) -> Option<(u8, u8)> {
+    if presence | principal > 63
+        || endpoint & !0b000111 != 0
+        || network & !0b101100 != 0
+        || preferences & !0b000011 != 0
+        || cursor & !0b001000 != 0
+    {
+        return None;
+    }
+    let retire = presence | principal | endpoint | network;
+    Some((retire, preferences & !retire))
+}
+
 /// An attached carrier is checked on every authorized handoff, including
 /// the interval between a vault edit and the old adapter being detached.
 /// The Matrix client can rotate its own login while the SDK device stays
@@ -566,6 +604,30 @@ impl FrameWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_sessions_separate_bluetooth_and_tor_from_radios() {
+        let sessions = local_sessions;
+        assert_eq!(sessions(16, 0, 0, 32, 3, 8), Some((48, 3)));
+        assert_eq!(sessions(2, 16, 0, 0, 3, 8), Some((18, 1)));
+        assert_eq!(sessions(0, 32, 0, 0, 3, 8), Some((32, 3)));
+        assert_eq!(sessions(64, 0, 0, 0, 0, 0), None);
+        assert_eq!(sessions(0, 0, 0, 16, 0, 0), None);
+        assert_eq!(local_bindings(0, 0, 0, 32, 0, 0), None);
+    }
+
+    #[test]
+    fn local_settings_apply_only_on_retained_radios() {
+        let bindings = local_bindings;
+        assert_eq!(bindings(0, 0, 0, 0, 3, 8), Some((0, 3)));
+        assert_eq!(bindings(0, 1, 0, 8, 3, 8), Some((9, 2)));
+        assert_eq!(bindings(4, 0, 2, 12, 3, 8), Some((14, 1)));
+        assert_eq!(bindings(0, 0, 8, 0, 0, 0), None);
+        assert_eq!(bindings(0, 0, 0, 1, 0, 0), None);
+        assert_eq!(bindings(0, 16, 0, 0, 0, 0), None);
+        assert_eq!(bindings(0, 0, 0, 0, 4, 0), None);
+        assert_eq!(bindings(0, 0, 0, 0, 0, 2), None);
+    }
 
     #[test]
     fn radio_layout_preserves_small_frames_and_legacy_receiver_limits() {

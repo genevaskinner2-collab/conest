@@ -4,10 +4,13 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../feature_models.dart' show VoiceRecordingResult;
+import '../storage_capacity.dart';
 import 'td_engine.dart';
 import 'telegram_api_keys.dart';
 import 'telegram_delivery.dart';
 import 'telegram_dialogs.dart';
+import 'telegram_document.dart';
+import 'telegram_draft_resume.dart';
 import 'telegram_eviction.dart';
 import 'telegram_file_index.dart';
 import 'telegram_invites.dart';
@@ -66,6 +69,22 @@ enum _ListResult { loaded, complete, failed, transient }
 
 typedef _FileLocation = ({int chat, int index, int message});
 
+/// File progress does not change message identity or the paging cursor.
+/// Keep only progress observed during this exact read. Content edits, deletes
+/// and login changes still retire the read through _historyTurns.
+final class _TelegramHistoryPage {
+  final files = <int, TgFile>{};
+  bool record(TgFile file) {
+    if (identical(files[file.id], file)) return true;
+    if (files.length >= maxTelegramMessagesPerChat &&
+        !files.containsKey(file.id)) {
+      return false;
+    }
+    files[file.id] = file;
+    return true;
+  }
+}
+
 // Paging a healthy list and retrying an initial load share one turn. Either
 // consumes both controls without forgetting which lists still need a retry.
 final class _ListTurn {
@@ -115,8 +134,40 @@ final class TelegramDraft {
   int? _pendingId;
   int? _failedId;
   bool _submitting = false;
+  // A timeout or malformed acknowledgement can still mean the message
+  // was sent. Never offer this same revision as an unsent draft on resume.
+  bool _attempted = false;
   bool get submitting => _submitting;
   Map<int, bool>? _earlyResults;
+}
+
+/// A single in-process handoff for a temporary service pause. No files,
+/// reply targets, message identifiers or submission state are carried.
+final class TelegramPausedDrafts {
+  TelegramPausedDrafts._(this._login, this._directory, this._owns, this._rows);
+  final TelegramBridgeLogin _login;
+  final String _directory;
+  final bool Function(TelegramClient) _owns;
+  final Map<int, (TelegramDraftScope, String)> _rows;
+  bool _claimed = false;
+
+  bool _current(TelegramClient client) {
+    try {
+      return _owns(client);
+    } catch (_) {
+      // An unavailable vault cannot prove the selected session.
+      return false;
+    }
+  }
+
+  bool _claim(TelegramBridgeLogin? previous, TelegramClient client) {
+    if (_claimed) return false;
+    _claimed = true;
+    return identical(_login, previous) &&
+        _directory == client.databaseDirectory &&
+        client.bridgeLogin?.sharesPendingBatch(previous) == true &&
+        _current(client);
+  }
 }
 
 /// A Telegram client over TDLib, the way other third-party clients are
@@ -138,7 +189,9 @@ class TelegramClient extends ChangeNotifier {
     this.log,
     bool Function()? canAutoRecover,
     TelegramBridgeLogin? pausedBridgeLogin,
+    TelegramPausedDrafts? pausedDrafts,
   }) : _resumingLogin = pausedBridgeLogin,
+       _pausedDrafts = pausedDrafts,
        _canAutoRecover = canAutoRecover,
        mods = mods ?? TelegramMods();
 
@@ -209,7 +262,10 @@ class TelegramClient extends ChangeNotifier {
   int _selfUserId = 0;
   int get selfUserId => _selfUserId;
   set selfUserId(int value) {
-    if (value != _selfUserId) _drafts.clear();
+    if (value != _selfUserId) {
+      _drafts.clear();
+      if (_pausedDrafts?._claimed == true) _pausedDrafts = null;
+    }
     _selfUserId = value;
   }
 
@@ -243,6 +299,74 @@ class TelegramClient extends ChangeNotifier {
 
   static const maxDrafts = 64;
   final _drafts = <int, TelegramDraft>{};
+  TelegramPausedDrafts? _pausedDrafts;
+
+  /// Call immediately before retiring this client. Only the matching
+  /// local service can claim the result after authenticating the new one.
+  TelegramPausedDrafts? pauseDrafts(bool Function(TelegramClient) owns) {
+    final login = bridgeLogin;
+    if (login == null || _drafts.isEmpty) return null;
+    final rows = <int, (TelegramDraftScope, String)>{};
+    for (final entry in _drafts.entries) {
+      final chat = chats[entry.key];
+      if (chat == null || chat.id != entry.key) continue;
+      final scope = TelegramDraftResume.scope(login._actor, chat);
+      final draft = entry.value;
+      if (TelegramDraftResume.accept(
+        scope,
+        scope,
+        draft.text.length,
+        sameSession: identical(login, bridgeLogin),
+        writable: chat.canPost,
+        reply: draft._reply != null,
+        attempted:
+            draft._attempted ||
+            draft._submitting ||
+            draft._pendingId != null ||
+            draft._failedId != null,
+      )) {
+        rows[entry.key] = (scope, draft.text);
+      }
+    }
+    return rows.isEmpty
+        ? null
+        : TelegramPausedDrafts._(login, databaseDirectory, owns, rows);
+  }
+
+  void _resumeDraft(TgChat chat, {bool roleKnown = false}) {
+    final paused = _pausedDrafts;
+    if (paused == null || bridgeLogin == null || !paused._claimed) return;
+    final saved = paused._rows[chat.id];
+    if (saved == null) return;
+    final scope = TelegramDraftResume.scope(selfUserId, chat);
+    // A channel starts read-only. Only wait until the first role result.
+    if (!roleKnown &&
+        chat.kind == TgChatKind.channel &&
+        !chat.canPost &&
+        saved.$1 == scope) {
+      return;
+    }
+    paused._rows.remove(chat.id);
+    if (paused._rows.isEmpty) _pausedDrafts = null;
+    if (_drafts.length >= maxDrafts || _drafts.containsKey(chat.id)) return;
+    if (!TelegramDraftResume.accept(
+      saved.$1,
+      scope,
+      saved.$2.length,
+      sameSession:
+          bridgeLogin?.sharesPendingBatch(paused._login) == true &&
+          paused._current(this),
+      writable: chat.canPost,
+      reply: false,
+      attempted: false,
+    )) {
+      return;
+    }
+    _draftRevision++;
+    _drafts[chat.id] = TelegramDraft._(saved.$2, null);
+    _draftChanges.add(chat.id);
+  }
+
   int _draftRevision = 0;
 
   /// Account changes end this login. Confirm only the edits present when
@@ -306,6 +430,7 @@ class TelegramClient extends ChangeNotifier {
       reply = null;
     }
     _draftRevision++;
+    _pausedDrafts?._rows.remove(chatId);
     _drafts.remove(chatId);
     // Keep an oversized paste in its live field only. Never restore a
     // truncated message or an older version that the user replaced.
@@ -1109,6 +1234,11 @@ class TelegramClient extends ChangeNotifier {
     if (type != 'authorizationStateWaitTdlibParameters' &&
         type != 'authorizationStateWaitEncryptionKey') {
       _resumingLogin = null;
+      if (type != 'authorizationStateReady' || previous == null) {
+        _pausedDrafts = null;
+      }
+    } else if (previous == null) {
+      _pausedDrafts = null;
     }
     _fileLocations.clear();
     _ownName = null;
@@ -1162,6 +1292,7 @@ class TelegramClient extends ChangeNotifier {
   }
 
   void _clear() {
+    _pausedDrafts = null;
     _uploads.retire();
     _drafts.clear();
     _resetListPages();
@@ -1251,17 +1382,31 @@ class TelegramClient extends ChangeNotifier {
           me['@type'] == 'user' && actor > 0 && tdDecimalInt(me['id']) == actor;
       if (_cachedActor != 0 && (!confirmed || _cachedActor != actor)) _clear();
       if (!confirmed) {
+        _pausedDrafts = null;
         _offerChatRetry(generation, resume);
         return;
       }
       selfUserId = actor;
       _cachedActor = actor;
       _login = TelegramBridgeLogin._(selfUserId, previous);
+      final paused = _pausedDrafts;
+      if (paused != null) {
+        if (!paused._claim(previous, this)) {
+          _pausedDrafts = null;
+        } else {
+          // A cached chat may precede the reply to getMe.
+          for (final id in paused._rows.keys.toList(growable: false)) {
+            final chat = chats[id];
+            if (chat != null) _resumeDraft(chat);
+          }
+        }
+      }
       selfName = '';
       _putUser(me, own: true);
       if (!current()) return;
     } catch (error) {
       if (!current()) return;
+      _pausedDrafts = null;
       log?.call('Telegram: loading chats failed (${error.runtimeType}).');
       _offerChatRetry(
         generation,
@@ -1524,6 +1669,7 @@ class TelegramClient extends ChangeNotifier {
     }
     if (!valid) {
       chat.retireRole();
+      if (channel) _pausedDrafts?._rows.remove(chat.id);
       _uploads.checkCurrent();
       notifyListeners();
       return;
@@ -1544,6 +1690,7 @@ class TelegramClient extends ChangeNotifier {
       status is Map ? status['permissions'] : null,
       publisher: publisher,
     );
+    if (channel) _resumeDraft(chat, roleKnown: true);
     if (!changed &&
         chat.channelMember == member &&
         chat.channelAdministrator == administrator) {
@@ -1573,7 +1720,10 @@ class TelegramClient extends ChangeNotifier {
     }
     if (chat.supergroupId > 0) _supergroups[chat.supergroupId] = chat;
     if (chat.basicGroupId > 0) _basicGroups[chat.basicGroupId] = chat;
-    if (previous?.kind != chat.kind || previous?.userId != chat.userId) {
+    if (previous?.kind != chat.kind ||
+        previous?.userId != chat.userId ||
+        previous?.basicGroupId != chat.basicGroupId ||
+        previous?.supergroupId != chat.supergroupId) {
       _drafts.remove(chat.id);
     }
     if (chats.length >= maxTelegramChats && !chats.containsKey(chat.id)) {
@@ -1609,6 +1759,7 @@ class TelegramClient extends ChangeNotifier {
       }
     }
     chats[chat.id] = chat;
+    _resumeDraft(chat);
     if (!chat.supportsExport) onWithdrawChat?.call(chat.id);
     final preview = chat.lastMessage;
     if (preview != null && preview.chatId == chat.id) {
@@ -1886,22 +2037,32 @@ class TelegramClient extends ChangeNotifier {
     return true;
   }
 
+  TgMessage _withFileProgress(TgMessage message, TgFile next) {
+    final prior = message.content.file;
+    if (prior == null || prior.id != next.id) return message;
+    return message.copyWith(
+      content: message.content.withFile(
+        TgFile(
+          id: next.id,
+          name: prior.name,
+          size: next.size,
+          path: next.path,
+          downloading: next.downloading,
+          downloadedBytes: next.downloadedBytes,
+        ),
+      ),
+    );
+  }
+
   void _refreshFileRows(int id, TgFile next) {
     void refresh(List<TgMessage> rows, int index) {
       final message = rows[index];
-      _historyTurns.remove(message.chatId);
-      rows[index] = message.copyWith(
-        content: message.content.withFile(
-          TgFile(
-            id: id,
-            name: message.content.file!.name,
-            size: next.size,
-            path: next.path,
-            downloading: next.downloading,
-            downloadedBytes: next.downloadedBytes,
-          ),
-        ),
-      );
+      final pending = _historyTurns[message.chatId];
+      if (pending != null &&
+          (pending is! _TelegramHistoryPage || !pending.record(next))) {
+        _historyTurns.remove(message.chatId);
+      }
+      rows[index] = _withFileProgress(message, next);
     }
 
     _fileRowsScanned = 0;
@@ -2230,7 +2391,7 @@ class TelegramClient extends ChangeNotifier {
     if (!latest && _fullyLoaded.contains(chatId)) return !_needsLatest(chatId);
     final oldest = latest ? 0 : _messages[chatId]?.firstOrNull?.id ?? 0;
     final requested = limit.clamp(1, 100);
-    final turn = Object();
+    final turn = _TelegramHistoryPage();
     _historyTurns[chatId] = turn;
     try {
       final answer = await engine.send({
@@ -2257,11 +2418,13 @@ class TelegramClient extends ChangeNotifier {
       var valid = true;
       var repeatedCursor = false;
       for (var index = 0; index < page.length; index++) {
-        final message = _historyRow(page[index], chatId);
+        var message = _historyRow(page[index], chatId);
         if (message == null) {
           valid = false;
           continue;
         }
+        final progress = turn.files[message.content.file?.id];
+        if (progress != null) message = _withFileProgress(message, progress);
         // TDLib can repeat the cursor first. An overlapping answer can
         // also carry unseen rows. Display those once, without replacing
         // newer cached content or treating the page as a read boundary.
@@ -2385,6 +2548,7 @@ class TelegramClient extends ChangeNotifier {
   ) async {
     if (draft != null) {
       if (!identical(draft, draftOf(chatId)) || draft._submitting) return false;
+      draft._attempted = true;
       draft._submitting = true;
     }
     try {
@@ -3077,6 +3241,7 @@ class TelegramClient extends ChangeNotifier {
 
   @override
   void dispose() {
+    _pausedDrafts = null;
     _memberDirectory?.close();
     _uploads.retire();
     _drafts.clear();
@@ -3289,6 +3454,12 @@ class TelegramEarlierHistory {
     switch (update['@type']) {
       case 'updateAuthorizationState':
         close();
+      case 'updateChatHasProtectedContent':
+        // Never allow an outstanding export to survive a protection
+        // change, even if a second update immediately restores access.
+        if (tdDecimalInt(update['chat_id']) == chat.id) {
+          _context?._retireDocumentAccess();
+        }
       case 'updateMessageIsPinned':
       case 'updateMessageMentionRead':
       case 'updateChatUnreadMentionCount':

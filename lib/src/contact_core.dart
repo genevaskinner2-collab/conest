@@ -76,6 +76,23 @@ _ThreeInts? _loadProjection() {
   return plan;
 }
 
+_ThreeInts? _loadWithdrawals() {
+  const name = 'conest_contact_withdrawals_v1';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final plan = library.lookupFunction<_ThreeIntsNative, _ThreeInts>(
+    name,
+    isLeaf: true,
+  );
+  if (plan(0, 19, 2) != (19 | (1 << 18)) ||
+      plan(0, 19, 1) != (19 | (1 << 18) | (1 << 23)) ||
+      plan(4100, 4, 4097) != ((4096 << 5) | (1 << 18) | (1 << 23)) ||
+      plan(0, 1, -1) != -1) {
+    throw StateError('Contact withdrawal ABI mismatch');
+  }
+  return plan;
+}
+
 _ThreeInts? _loadReceipt() {
   const name = 'conest_contact_receipt_v1';
   final library = _contacts;
@@ -737,16 +754,25 @@ class ContactCore {
   static final _projection = _loadProjection();
   static bool get nativeProjection => _projection != null;
 
-  static ContactProjection project(int offset, int contacts, bool mutations) {
-    if (offset < 0 ||
+  static final _withdrawals = _loadWithdrawals();
+  static bool get nativeWithdrawals => _withdrawals != null;
+
+  static ContactProjection project(
+    int offset,
+    int contacts,
+    bool mutations, {
+    int? withdrawals,
+  }) {
+    if ((withdrawals != null && (!mutations || withdrawals < 0)) ||
+        offset < 0 ||
         offset >= (mutations ? 8192 : 4096) ||
         offset % 20 != 0 ||
         contacts < 0) {
       throw ArgumentError('Invalid contact page');
     }
-    final plan = _projection;
+    final plan = withdrawals == null ? _projection : _withdrawals;
     if (plan != null) {
-      final result = plan(offset, contacts, mutations ? 1 : 0);
+      final result = plan(offset, contacts, withdrawals ?? (mutations ? 1 : 0));
       final live = result & 31;
       final skip = (result >> 5) & 8191;
       final take = (result >> 18) & 31;
@@ -755,7 +781,8 @@ class ContactCore {
           boundary > 2 ||
           live + take > 20 ||
           (live > 0 && (offset + live > contacts || offset + live > 4096)) ||
-          skip + take > 4096 ||
+          skip + take > (withdrawals ?? 4096) ||
+          (withdrawals != null && (boundary == 2 || offset + live + take > 8192)) ||
           (!mutations && (take != 0 || boundary == 2))) {
         throw StateError('Invalid contact projection');
       }
@@ -768,6 +795,16 @@ class ContactCore {
     }
     final count = contacts.clamp(0, 4096);
     final live = (count - offset).clamp(0, 20);
+    if (withdrawals != null) {
+      final available = withdrawals.clamp(0, 8192 - count);
+      final skip = (offset - count).clamp(0, available);
+      return (
+        live: live,
+        skip: skip,
+        take: (available - skip).clamp(0, 20 - live),
+        terminal: offset + 20 >= count + available,
+      );
+    }
     final atEnd = offset + 20 >= count;
     if (!mutations || !atEnd) {
       return (live: live, skip: 0, take: 0, terminal: atEnd);

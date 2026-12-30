@@ -6,6 +6,10 @@ import 'native_library.dart' show conestNativeLibraryCandidates;
 
 typedef _Native = Int32 Function(Pointer<Uint32>, UintPtr);
 typedef _Select = int Function(Pointer<Uint32>, int);
+typedef _ReplayNative = Int32 Function(Uint32);
+typedef _Replay = int Function(int);
+
+enum SiblingReplayAction { discard, park, wait, dispatch }
 
 /// Bound envelopes waiting for a signed sibling introduction. Only local
 /// group ordinals and UTF-8 byte lengths cross the native boundary.
@@ -15,6 +19,56 @@ abstract final class GroupAdmissionQueue {
   static final _select = _load();
 
   static bool get isNative => _select != null;
+
+  static final _plan = _loadReplay();
+  static bool get isReplayNative => _plan != null;
+
+  static _Replay? _loadReplay() {
+    const symbol = 'conest_group_sibling_replay_v1';
+    for (final path in conestNativeLibraryCandidates()) {
+      final DynamicLibrary library;
+      try {
+        library = DynamicLibrary.open(path);
+      } on ArgumentError {
+        continue;
+      }
+      if (!library.providesSymbol(symbol)) return null;
+      final call = library.lookupFunction<_ReplayNative, _Replay>(
+        symbol,
+        isLeaf: true,
+      );
+      if (call(4) != 1 ||
+          call(13) != 2 ||
+          call(5) != 3 ||
+          call(7) != 0 ||
+          call(21) != -1) {
+        throw StateError('Sibling replay ABI mismatch.');
+      }
+      return call;
+    }
+    return null;
+  }
+
+  static SiblingReplayAction replay({
+    required bool member,
+    required bool removed,
+    required bool aligned,
+    required bool busy,
+  }) {
+    final plan = _plan;
+    if (plan != null) {
+      final action = plan(
+        (member ? 1 : 0) |
+            (removed ? 2 : 0) |
+            (aligned ? 4 : 0) |
+            (busy ? 8 : 0),
+      );
+      return SiblingReplayAction.values[action];
+    }
+    if (removed || !aligned) return SiblingReplayAction.discard;
+    if (!member) return SiblingReplayAction.park;
+    return busy ? SiblingReplayAction.wait : SiblingReplayAction.dispatch;
+  }
 
   static _Select? _load() {
     const symbol = 'conest_group_pending_envelopes_v1';

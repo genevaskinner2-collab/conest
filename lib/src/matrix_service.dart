@@ -262,6 +262,8 @@ class MatrixClientService extends ChangeNotifier {
     this.writeAccounts,
     this.canSwitchAccounts,
     this.notificationsAllowed,
+    this.playbackChanges,
+    this.canPlayMedia,
     this.showNotification,
     this.dismissNotification,
     void Function(Map<String, dynamic> event)? onToDevice,
@@ -469,6 +471,10 @@ class MatrixClientService extends ChangeNotifier {
   int _roomRequestSequence = 0;
   bool _messageCommands = false;
   final bool Function()? notificationsAllowed;
+  /// The media route alone observes call and profile changes. A call
+  /// interrupting playback never causes an automatic restart on hangup.
+  final Listenable? playbackChanges;
+  final bool Function()? canPlayMedia;
   final Future<void> Function(String id, bool silent, bool group)?
   showNotification;
   final Future<void> Function(String id)? dismissNotification;
@@ -1445,6 +1451,7 @@ class MatrixClientService extends ChangeNotifier {
     int? height,
     bool photoPreview = false,
     int? videoPreviewBytes,
+    int? audioPreviewBytes,
   }) => _api.request('download', {
     'source': media,
     'path': path,
@@ -1452,6 +1459,7 @@ class MatrixClientService extends ChangeNotifier {
     'height': ?height,
     if (photoPreview) 'photoPreview': true,
     'videoPreviewBytes': ?videoPreviewBytes,
+    'audioPreviewBytes': ?audioPreviewBytes,
   }, const Duration(minutes: 10));
 
   Future<void> markRead(String roomId, String eventId) {

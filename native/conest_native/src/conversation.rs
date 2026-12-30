@@ -442,3 +442,60 @@ pub extern "C" fn conest_conversation_overlap_cost_v1(
 pub extern "C" fn conest_conversation_ingress_v1(tags: u64, len: u8) -> i64 {
     conest_core::conversation::ingress_run(tags, len).unwrap_or(-1)
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_inbound_v1(protocol: i64, age_micros: i64, flags: u32) -> u8 {
+    use conest_core::conversation::Inbound::*;
+    match conest_core::conversation::inbound(protocol, age_micros, flags) {
+        Drop => 0,
+        Lobby => 1,
+        Link => 2,
+        Exchange => 3,
+        Pair => 4,
+        Session => 5,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_call_v1(action: u8, flags: u16, age_micros: i64) -> u8 {
+    use conest_core::conversation::CallPlan::*;
+    match conest_core::conversation::call_plan(action, flags, age_micros) {
+        Ignore => 0,
+        Send => 1,
+        Disabled => 2,
+        NoMedia => 3,
+        Refresh => 4,
+        Busy => 5,
+        Receive => 6,
+        Answer => 7,
+        Finish => 8,
+        Acknowledge => 9,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_batch_v1(flags: u16) -> i32 {
+    conest_core::conversation::batch_actions(flags).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_save_v1(
+    event: u8,
+    flags: u8,
+    ticket: u64,
+    published: u64,
+    failed: u64,
+) -> i32 {
+    use conest_core::conversation::SaveAction::*;
+    match conest_core::conversation::save_action(event, flags, ticket, published, failed) {
+        Some(Retired) => 0,
+        Some(Join) => 1,
+        Some(Schedule) => 2,
+        Some(Write) => 3,
+        Some(Drain) => 4,
+        Some(Wait) => 5,
+        Some(Publish) => 6,
+        Some(Retry) => 7,
+        None => -1,
+    }
+}

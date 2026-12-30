@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:conest/l10n/app_localizations.dart';
 import 'package:conest/src/messenger_controller.dart';
+import 'package:conest/src/storage_capacity.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
@@ -31,6 +32,7 @@ Map<String, dynamic> _file({String? path, int size = 512, int id = 8}) => {
 Map<String, dynamic> _media({
   String? path,
   String kind = 'Photo',
+  String name = 'report.pdf',
   int bytes = 512,
   int file = 8,
   String caption = 'Old photo',
@@ -47,6 +49,7 @@ Map<String, dynamic> _media({
       'caption': {'@type': 'formattedText', 'text': caption},
       'is_secret': secret,
       'has_spoiler': spoiler,
+      if (kind == 'Document') 'document': {'document': data, 'file_name': name},
       if (kind == 'Photo')
         'photo': {
           'sizes': [
@@ -66,6 +69,14 @@ Map<String, dynamic> _media({
     },
   );
 }
+
+Map<String, dynamic> _document({
+  String name = 'report.pdf',
+  String? path,
+  int bytes = 512,
+}) =>
+    _media(kind: 'Document', path: path, bytes: bytes, name: name)
+      ..['can_be_saved'] = true;
 
 class _Engine extends FakeTdEngine {
   _Engine() : super(loggedIn: true) {
@@ -87,6 +98,11 @@ class _Engine extends FakeTdEngine {
     );
   }
   Map<String, dynamic> row = _media();
+  Map<String, dynamic> chat = {
+    '@type': 'chat',
+    'id': 10,
+    'has_protected_content': false,
+  };
   Completer<void>? release;
   final lookup = Completer<void>();
   int count(String type) => requests.where((r) => r['@type'] == type).length;
@@ -102,6 +118,12 @@ class _Engine extends FakeTdEngine {
           '@type': 'messages',
           'messages': [row],
         };
+      case 'getChat':
+        requests.add(request);
+        return chat;
+      case 'cancelDownloadFile':
+        requests.add(request);
+        return {'@type': 'ok'};
       case 'getMessage':
         requests.add(request);
         if (!lookup.isCompleted) lookup.complete();
@@ -109,6 +131,9 @@ class _Engine extends FakeTdEngine {
         return row;
       case 'downloadFile':
         requests.add(request);
+        if (row['content']['@type'] == 'messageDocument') {
+          return _file()..['local'] = {'is_downloading_active': true};
+        }
         row = _media(path: _path);
         final data = _file(path: _path);
         emit({'@type': 'updateFile', 'file': data});
@@ -145,6 +170,7 @@ void main() {
       if (mode != null) {
         expect(TelegramPolicy.nativeHistoryMedia, mode == '1');
         expect(TelegramPolicy.nativeHistoryAudio, mode == '1');
+        expect(TelegramPolicy.nativeHistoryDocument, mode == '1');
       }
       TgMessage row(Map<String, dynamic> json) => TgMessage.parse(json)!;
       final expected = row(_media());
@@ -165,6 +191,19 @@ void main() {
       ]) {
         expect(TelegramPolicy.historyMedia(expected, row(changed)), isFalse);
       }
+      for (final size in [0, 512 << 20, (512 << 20) + 1]) {
+        final doc = row(_document(bytes: size));
+        expect(
+          TelegramPolicy.historyMedia(doc, doc.copyWith()),
+          size == 512 << 20,
+        );
+      }
+      final doc = row(_document());
+      final implicit = row(_document()..remove('can_be_saved'));
+      expect(implicit.canBeSaved, isTrue);
+      expect(implicit.copyWith().saveGranted, isFalse);
+      expect(TelegramPolicy.historyMedia(doc, implicit), isFalse);
+      expect(TelegramPolicy.historyMedia(implicit, implicit), isFalse);
       for (final (kind, mib) in [('VoiceNote', 64), ('Audio', 256)]) {
         final limit = mib * 1024 * 1024;
         for (final size in [0, limit, limit + 1]) {
@@ -214,6 +253,7 @@ void main() {
     Future<TgMessage?> select(
       TelegramMessageContext view, {
       bool Function()? visible,
+      StorageCapacityProvider? capacity,
     }) {
       final row = view.rows.single;
       final file = view.media.fileFor(row, video: true, audio: true)!;
@@ -222,6 +262,7 @@ void main() {
         file,
         video: true,
         audio: true,
+        capacity: capacity ?? defaultStorageCapacityProvider,
         stillCurrent: visible ?? active,
       );
     }
@@ -302,6 +343,210 @@ void main() {
         },
       );
     }
+
+    test(
+      'only an explicit bounded document can be stopped from this page',
+      () async {
+        engine.row = _document();
+        final view = await open();
+        final row = view.rows.single;
+        final original = view.media.fileFor(row, video: false)!;
+        expect(
+          await select(
+            view,
+            capacity: (root) async {
+              expect(root, client.filesDirectory);
+              return const StorageCapacity(
+                freeBytes: 512 << 20,
+                totalBytes: 1024 << 20,
+              );
+            },
+          ),
+          isNotNull,
+        );
+        final activeFile = view.media.fileFor(row, video: false)!;
+        expect(activeFile.downloading, isTrue);
+        expect(engine.count('downloadFile'), 1);
+        expect(
+          await view.media.stop(row, original, stillCurrent: active),
+          isFalse,
+        );
+        expect(
+          await view.media.stop(row, activeFile, stillCurrent: () => false),
+          isFalse,
+        );
+        expect(
+          await view.media.stop(row, activeFile, stillCurrent: active),
+          isTrue,
+        );
+        final stop = engine.requests.singleWhere(
+          (r) => r['@type'] == 'cancelDownloadFile',
+        );
+        expect(stop['file_id'], 8);
+        expect(stop['only_if_pending'], isFalse);
+        client.retireSession();
+        expect(
+          await view.media.stop(row, activeFile, stillCurrent: active),
+          isFalse,
+        );
+        expect(engine.count('cancelDownloadFile'), 1);
+      },
+    );
+
+    test(
+      'unknown, reserved and already committed space cannot fund a download',
+      () async {
+        engine.row = _document();
+        final view = await open();
+        for (final sample in [
+          null,
+          const StorageCapacity(freeBytes: 128 << 20, totalBytes: 256 << 20),
+          const StorageCapacity(freeBytes: 256 << 20, totalBytes: 4096 << 20),
+        ]) {
+          expect(await select(view, capacity: (_) async => sample), isNull);
+        }
+        client.files[19] = const TgFile(
+          id: 19,
+          downloading: true,
+          size: 128 << 20,
+        );
+        expect(
+          await select(
+            view,
+            capacity: (_) async => const StorageCapacity(
+              freeBytes: 256 << 20,
+              totalBytes: 1024 << 20,
+            ),
+          ),
+          isNull,
+        );
+        expect(engine.count('downloadFile'), 0);
+      },
+    );
+
+    test(
+      'an interrupted probe cannot download after reauthorization',
+      () async {
+        engine.row = _document();
+        final view = await open();
+        expect(
+          await select(
+            view,
+            capacity: (_) async {
+              client.retireSession();
+              return const StorageCapacity(
+                freeBytes: 512 << 20,
+                totalBytes: 1024 << 20,
+              );
+            },
+          ),
+          isNull,
+        );
+        expect(engine.count('downloadFile'), 0);
+      },
+    );
+
+    test(
+      'two save grants still require the same unprotected chat and document',
+      () async {
+        engine.row = _document(path: _path);
+        final view = await open();
+        for (final bad in [
+          {'@type': 'chat', 'id': 10, 'has_protected_content': true},
+          {'@type': 'chat', 'id': 10},
+          {'@type': 'chat', 'id': 11, 'has_protected_content': false},
+          {'@type': 'error', 'id': 10, 'has_protected_content': false},
+        ]) {
+          engine.chat = bad;
+          expect(await select(view), isNull);
+        }
+        engine.chat = {
+          '@type': 'chat',
+          'id': 10,
+          'has_protected_content': false,
+        };
+        for (final bad in [
+          _document(path: _path)..remove('can_be_saved'),
+          _document(path: _path)..['can_be_saved'] = false,
+          _document(path: _path, name: 'renamed.pdf'),
+        ]) {
+          engine.row = bad;
+          expect(await select(view), isNull);
+        }
+        engine.row = _document(path: _path);
+        final selected = (await select(view))!;
+        expect(view.media.presenting(selected), isTrue);
+        await view.media.presented(selected);
+        expect(engine.count('openMessageContent'), 0);
+        engine.emit({
+          '@type': 'updateChatHasProtectedContent',
+          'chat_id': 10,
+          'has_protected_content': true,
+        });
+        engine.emit({
+          '@type': 'updateChatHasProtectedContent',
+          'chat_id': 10,
+          'has_protected_content': false,
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(view.media.presenting(selected), isFalse);
+        expect(view.current, isFalse);
+      },
+    );
+
+    test(
+      'legacy, protected and misleading document names cannot be handed off',
+      () async {
+        for (final bad in [
+          _document()..remove('can_be_saved'),
+          _document()..['can_be_saved'] = false,
+          _document(name: 'run.exe'),
+          _document(name: '../report.pdf'),
+          _document(name: 'name\u202e.pdf'),
+          _document(name: 'report.pdf\n'),
+        ]) {
+          engine.row = bad;
+          final view = await open();
+          expect(view.media.fileFor(view.rows.single, video: false), isNull);
+          view.close();
+        }
+      },
+    );
+
+    testWidgets(
+      'a downloaded document requires confirmation before fresh authorization',
+      (tester) async {
+        engine.row = _document(path: _path);
+        await tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: TelegramChatScreen(controller: _Owner(client), chatId: 10),
+          ),
+        );
+        await tester.pumpAndSettle();
+        Finder key(String id) => find.byKey(ValueKey('telegram-$id'));
+        await tester.tap(key('reply-context-500'));
+        await tester.pumpAndSettle();
+        final before = engine.count('getMessage');
+        await tester.tap(key('context-file-40'));
+        await tester.pumpAndSettle();
+        expect(find.text('report.pdf'), findsOneWidget);
+        expect(find.byType(LinearProgressIndicator), findsNothing);
+        await tester.tapAt(const Offset(2, 2));
+        await tester.pumpAndSettle();
+        expect(engine.count('getMessage'), before);
+        await tester.tap(key('context-file-40'));
+        await tester.pumpAndSettle();
+        engine.row['can_be_saved'] = false;
+        await tester.tap(key('history-external-confirm'));
+        await tester.pumpAndSettle();
+        expect(engine.count('getMessage'), before + 1);
+        expect(engine.count('downloadFile'), 0);
+        expect(engine.count('openMessageContent'), 0);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
 
     test('music requires a supported player and a current login', () async {
       engine.row = _media(kind: 'Audio', path: _path)..['can_be_saved'] = false;

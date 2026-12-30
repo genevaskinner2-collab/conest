@@ -8,8 +8,10 @@ import '../matrix_service.dart';
 import '../matrix_timeline.dart';
 import 'route_visibility.dart';
 
+typedef MatrixHistorySelection = ({MatrixHistoryMatch match, bool reply});
+
 /// Local message search for a single membership. Older pages are requested
-/// only on an explicit tap. No query or search results leave this route.
+/// only on an explicit tap. Only an explicit selection returns to the room.
 class MatrixHistoryScreen extends StatefulWidget {
   const MatrixHistoryScreen({
     super.key,
@@ -165,13 +167,13 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
     }
   }
 
-  void _reply(MatrixHistoryMatch hit) {
+  void _choose(MatrixHistoryMatch hit, {required bool reply}) {
     final timeline = _timeline;
     if (_visible &&
         timeline != null &&
         identical(hit, _selected) &&
         hit.current(timeline)) {
-      Navigator.of(context).pop(hit);
+      Navigator.of(context).pop((match: hit, reply: reply));
     }
   }
 
@@ -235,17 +237,27 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
                               overflow: TextOverflow.ellipsis,
                             ),
                           if (identical(item, hit.item))
-                            TextButton.icon(
-                              key: const ValueKey('matrix-history-reply'),
-                              onPressed: () => _reply(hit),
-                              icon: const Icon(Icons.reply),
-                              label: Text(
-                                item.threadRoot == null
-                                    ? l10nOf(context).menuReply
-                                    : widget.client.supportsThreads
-                                    ? 'Reply in thread'
-                                    : 'Reply in room',
-                              ),
+                            Wrap(
+                              children: [
+                                TextButton.icon(
+                                  key: const ValueKey('matrix-history-jump'),
+                                  onPressed: () => _choose(hit, reply: false),
+                                  icon: const Icon(Icons.chat_outlined),
+                                  label: const Text('Show in room'),
+                                ),
+                                TextButton.icon(
+                                  key: const ValueKey('matrix-history-reply'),
+                                  onPressed: () => _choose(hit, reply: true),
+                                  icon: const Icon(Icons.reply),
+                                  label: Text(
+                                    item.threadRoot == null
+                                        ? l10nOf(context).menuReply
+                                        : widget.client.supportsThreads
+                                        ? 'Reply in thread'
+                                        : 'Reply in room',
+                                  ),
+                                ),
+                              ],
                             ),
                         ],
                       ),

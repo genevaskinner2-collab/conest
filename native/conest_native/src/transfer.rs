@@ -41,6 +41,65 @@ mod checkpoint_api {
     use conest_core::transfer::{checkpoint_delay_us, covered_bytes};
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn conest_transfer_piece_v1(
+        size: i64,
+        block: i64,
+        count: i64,
+        index: i64,
+    ) -> i64 {
+        if size <= 0 || block <= 0 || count <= 0 || index < 0 {
+            return 0;
+        }
+        conest_core::transfer::retained_piece_bytes(
+            size as u64,
+            block as u64,
+            count as u64,
+            index as u64,
+        )
+        .unwrap_or(0) as i64
+    }
+
+    #[test]
+    fn retained_indices_never_wrap_into_a_valid_piece() {
+        let piece = conest_transfer_piece_v1;
+        let block = 128 << 10;
+        assert_eq!(piece(block + 1, block, 2, 1), 17);
+        assert_eq!(piece(block + 1, block, 2, -1), 0);
+        assert_eq!(piece(block + 1, block, 2, 1 << 32), 0);
+        assert_eq!(piece(block + 1, block, (1 << 32) + 2, 0), 0);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn conest_transfer_sources_v1(
+        registered: i64,
+        bulk: i64,
+        permitted: i64,
+        lan: i64,
+    ) -> i64 {
+        if registered < 0 || bulk < 0 || permitted < 0 || !(0..=7).contains(&lan) {
+            return -1;
+        }
+        i64::from(conest_core::transfer::has_file_source(
+            registered as u64,
+            bulk as u64,
+            permitted as u64,
+            lan & 1 != 0,
+            lan & 2 != 0,
+            lan & 4 != 0,
+        ))
+    }
+
+    #[test]
+    fn file_sources_reject_negative_or_extra_bits() {
+        let check = conest_transfer_sources_v1;
+        assert_eq!(check(3, 5, 6, 0), 0);
+        assert_eq!(check(3, 5, 7, 0), 1);
+        assert_eq!(check(0, 0, 0, 7), 1);
+        assert_eq!(check(0, 0, 0, 8), -1);
+        assert_eq!(check(-1, 0, 0, 7), -1);
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn conest_transfer_block_bytes_v1(flags: i64) -> i64 {
         use conest_core::transfer::{SendRoutes, send_block};
         if !(0..=127).contains(&flags) {

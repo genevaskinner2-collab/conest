@@ -129,7 +129,9 @@ static OUTGOING: LazyLock<Mutex<HashMap<String, Outgoing>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The local web entrance (see `tor_proxy.rs`), while Tor runs.
-static WEB_PROXY: LazyLock<Mutex<Option<proxy::WebProxy>>> = LazyLock::new(|| Mutex::new(None));
+static WEB_PROXY: LazyLock<Mutex<Option<(u64, proxy::WebProxy)>>> =
+    LazyLock::new(|| Mutex::new(None));
+static WEB_PROXY_START: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
 
 struct TorState {
     client: Arc<TorClient<PreferredRuntime>>,
@@ -246,30 +248,47 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
 /// Opens (or returns) the local web entrance for this app's own requests,
 /// answering only the given user name and password. Tor must be running.
 async fn web_proxy(request: &Value) -> Result<Value> {
-    if let Ok(running) = WEB_PROXY.lock()
-        && let Some(running) = running.as_ref()
-        && !running.task.is_finished()
-    {
-        return Ok(json!({"port": running.port}));
-    }
     let user = request["user"].as_str().context("missing user")?.to_owned();
     let password = request["password"]
         .as_str()
         .context("missing password")?
         .to_owned();
-    let client = STATE
-        .lock()
-        .map_err(|_| anyhow!("Tor state poisoned"))?
-        .as_ref()
-        .map(|state| state.client.clone())
-        .context("Tor is not running")?;
-    let started = proxy::start(client, user, password).await?;
-    let port = started.port;
-    if let Ok(mut slot) = WEB_PROXY.lock()
-        && let Some(old) = slot.replace(started)
+    let (client, generation) = {
+        let state = STATE.lock().map_err(|_| anyhow!("Tor state poisoned"))?;
+        let running = state.as_ref().context("Tor is not running")?;
+        (running.client.clone(), GENERATION.load(Ordering::SeqCst))
+    };
+    let _single = WEB_PROXY_START.lock().await;
     {
-        old.task.abort();
+        let state = STATE.lock().map_err(|_| anyhow!("Tor state poisoned"))?;
+        if GENERATION.load(Ordering::SeqCst) != generation || state.is_none() {
+            bail!("Tor was stopped");
+        }
+        let web = WEB_PROXY
+            .lock()
+            .map_err(|_| anyhow!("Tor proxy state poisoned"))?;
+        if let Some((owner, running)) = web.as_ref()
+            && *owner == generation
+            && !running.task.is_finished()
+        {
+            if !running.matches(&user, &password) {
+                bail!("Tor proxy belongs to another local session");
+            }
+            return Ok(json!({"port": running.port}));
+        }
     }
+    let started = unless_stopped(generation, proxy::start(client, user, password)).await??;
+    let port = started.port;
+    // Keep installation atomic with stop's generation change. A prepared
+    // listener is aborted on drop if this session has already been retired.
+    let state = STATE.lock().map_err(|_| anyhow!("Tor state poisoned"))?;
+    if GENERATION.load(Ordering::SeqCst) != generation || state.is_none() {
+        bail!("Tor was stopped");
+    }
+    let mut web = WEB_PROXY
+        .lock()
+        .map_err(|_| anyhow!("Tor proxy state poisoned"))?;
+    *web = Some((generation, started));
     Ok(json!({"port": port}))
 }
 
@@ -333,7 +352,9 @@ async fn start(request: &Value) -> Result<Value> {
         builder.bridges().transports().push(transport);
     }
     if bridges > 0 {
-        builder.bridges().enabled(arti_client::config::BoolOrAuto::Explicit(true));
+        builder
+            .bridges()
+            .enabled(arti_client::config::BoolOrAuto::Explicit(true));
     }
     let config = builder.build().context("Tor configuration")?;
     let client = TorClient::builder()
@@ -366,10 +387,16 @@ async fn start(request: &Value) -> Result<Value> {
     let nickname = request["nickname"].as_str().unwrap_or("conest");
     let mut service_config = OnionServiceConfigBuilder::default();
     service_config
-        .nickname(nickname.parse().map_err(|error| anyhow!("bad nickname: {error}"))?)
+        .nickname(
+            nickname
+                .parse()
+                .map_err(|error| anyhow!("bad nickname: {error}"))?,
+        )
         .max_concurrent_streams_per_circuit(MAX_STREAMS_PER_CIRCUIT)
         .rate_limit_at_intro(Some(TokenBucketConfig::new(10, 50)));
-    let service_config = service_config.build().context("onion service configuration")?;
+    let service_config = service_config
+        .build()
+        .context("onion service configuration")?;
     // A just-stopped service may still hold its keystore lock briefly.
     let mut attempt = 0;
     let (service, requests) = loop {
@@ -474,14 +501,14 @@ async fn accept_streams(requests: impl futures_util::Stream<Item = RendRequest> 
 async fn stop() {
     // The generation changes under the state lock (see `running_address`
     // and the install in `start`).
-    let state = match STATE.lock() {
+    let (state, retired) = match STATE.lock() {
         Ok(mut state) => {
-            GENERATION.fetch_add(1, Ordering::SeqCst);
-            state.take()
+            let retired = GENERATION.fetch_add(1, Ordering::SeqCst);
+            (state.take(), retired)
         }
         Err(_) => {
-            GENERATION.fetch_add(1, Ordering::SeqCst);
-            None
+            let retired = GENERATION.fetch_add(1, Ordering::SeqCst);
+            (None, retired)
         }
     };
     CANCEL.notify_waiters();
@@ -489,9 +516,9 @@ async fn stop() {
         outgoing.clear();
     }
     if let Ok(mut web) = WEB_PROXY.lock()
-        && let Some(web) = web.take()
+        && web.as_ref().is_some_and(|(owner, _)| *owner == retired)
     {
-        web.task.abort();
+        web.take();
     }
     let Some(state) = state else { return };
     for task in state.tasks {
@@ -556,7 +583,10 @@ async fn read_frames(mut stream: DataStream, heard: impl Fn()) {
 /// Sends one frame to the onion service `onion` (a `.onion` host), within
 /// [`SEND`] overall; `stop` ends it.
 async fn send(request: &Value) -> Result<Value> {
-    let onion = request["onion"].as_str().context("missing onion")?.to_owned();
+    let onion = request["onion"]
+        .as_str()
+        .context("missing onion")?
+        .to_owned();
     anyhow::ensure!(
         onion.ends_with(".onion") && onion.len() == 62,
         "not a v3 onion address"
@@ -572,7 +602,12 @@ async fn send(request: &Value) -> Result<Value> {
             .ok_or_else(|| anyhow!("Tor is not running"))?;
         (client, GENERATION.load(Ordering::SeqCst))
     };
-    match timeout(SEND, unless_stopped(generation, deliver(client, onion, data))).await {
+    match timeout(
+        SEND,
+        unless_stopped(generation, deliver(client, onion, data)),
+    )
+    .await
+    {
         Ok(Ok(result)) => result,
         Ok(Err(stopped)) => Err(stopped),
         Err(_) => Err(anyhow!("sending over Tor timed out")),
@@ -593,7 +628,11 @@ async fn deliver(
                 || Arc::strong_count(slot) > 1
                 || slot
                     .try_lock()
-                    .map(|guard| guard.as_ref().is_some_and(|(_, used)| used.elapsed() < IDLE))
+                    .map(|guard| {
+                        guard
+                            .as_ref()
+                            .is_some_and(|(_, used)| used.elapsed() < IDLE)
+                    })
                     .unwrap_or(true)
         });
         outgoing.entry(onion.clone()).or_default().clone()

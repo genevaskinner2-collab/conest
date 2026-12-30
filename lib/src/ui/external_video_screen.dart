@@ -18,7 +18,8 @@ class ExternalVideoScreen extends StatefulWidget {
     required this.keyPrefix,
     this.presented,
     this.circular = false,
-  });
+    this.audio = false,
+  }) : assert(!audio || !circular);
 
   // Linux uses the desktop viewer for exportable files. Loading its native
   // libmpv backend in process is disabled by the application.
@@ -31,6 +32,7 @@ class ExternalVideoScreen extends StatefulWidget {
   final String keyPrefix;
   final Future<void> Function()? presented;
   final bool circular;
+  final bool audio;
 
   @override
   State<ExternalVideoScreen> createState() => _ExternalVideoScreenState();
@@ -43,6 +45,7 @@ class _ExternalVideoScreenState extends State<ExternalVideoScreen>
   bool _started = false;
   bool _reported = false;
   final _playing = ValueNotifier(false);
+  final _seconds = ValueNotifier(0);
   VideoPlayerController? _player;
 
   bool get _active => mounted && !_retired && widget.current();
@@ -97,6 +100,7 @@ class _ExternalVideoScreenState extends State<ExternalVideoScreen>
     WidgetsBinding.instance.removeObserver(this);
     _retire();
     _playing.dispose();
+    _seconds.dispose();
     super.dispose();
   }
 
@@ -136,7 +140,7 @@ class _ExternalVideoScreenState extends State<ExternalVideoScreen>
       if (!player.value.isInitialized ||
           player.value.hasError ||
           player.value.duration <= Duration.zero ||
-          player.value.size.isEmpty) {
+          !widget.audio && player.value.size.isEmpty) {
         _failure();
         return;
       }
@@ -161,6 +165,7 @@ class _ExternalVideoScreenState extends State<ExternalVideoScreen>
     }
     final state = player.value;
     _playing.value = state.isPlaying;
+    if (widget.audio) _seconds.value = state.position.inSeconds;
     if (state.hasError) {
       // The controller can be notifying its listeners as an error arrives.
       scheduleMicrotask(_failure);
@@ -189,6 +194,25 @@ class _ExternalVideoScreenState extends State<ExternalVideoScreen>
   @override
   Widget build(BuildContext context) {
     Widget frame(VideoPlayerController player) {
+      if (widget.audio) {
+        String time(int seconds) =>
+            '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
+        final duration = time(player.value.duration.inSeconds);
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.audiotrack_outlined, size: 48),
+            const SizedBox(height: 12),
+            ValueListenableBuilder<int>(
+              valueListenable: _seconds,
+              builder: (_, seconds, _) => Text(
+                '${time(seconds)} / $duration',
+                textDirection: TextDirection.ltr,
+              ),
+            ),
+          ],
+        );
+      }
       final child = VideoPlayer(
         player,
         key: ValueKey('${widget.keyPrefix}-frame'),
@@ -206,7 +230,7 @@ class _ExternalVideoScreenState extends State<ExternalVideoScreen>
     return Scaffold(
       appBar: AppBar(
         leading: const CloseButton(),
-        title: Text(l10n.autoMediaVideos),
+        title: Text(widget.audio ? l10n.autoMediaMusic : l10n.autoMediaVideos),
       ),
       body: SafeArea(
         child: !_active
@@ -214,7 +238,13 @@ class _ExternalVideoScreenState extends State<ExternalVideoScreen>
             : _failed
             ? Center(
                 child: Text(
-                  l10n.uiCouldNotPlayThisVideoF7D318(l10n.uiUnavailable2C9C1F),
+                  widget.audio
+                      ? l10n.uiPlaybackFailedValue1C0E1A(
+                          l10n.uiUnavailable2C9C1F,
+                        )
+                      : l10n.uiCouldNotPlayThisVideoF7D318(
+                          l10n.uiUnavailable2C9C1F,
+                        ),
                 ),
               )
             : !_started || player == null

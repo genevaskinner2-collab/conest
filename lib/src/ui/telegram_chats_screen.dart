@@ -15,6 +15,7 @@ import '../network_errors.dart';
 import '../telegram/telegram_audio.dart';
 import '../telegram/telegram_client.dart';
 import '../telegram/telegram_delivery.dart';
+import '../telegram/telegram_dialogs.dart';
 import '../telegram/telegram_document.dart';
 import '../telegram/telegram_forward.dart';
 import '../telegram/telegram_list_actions.dart';
@@ -27,7 +28,6 @@ import '../telegram/telegram_outbox.dart';
 import '../telegram/telegram_schedule.dart';
 import '../telegram/telegram_search.dart';
 import '../telegram/telegram_video.dart';
-import '../voice_message_service.dart' show VoiceMessageService;
 import 'horizontal_chip_row.dart';
 import 'courier_chat.dart';
 import 'route_visibility.dart';
@@ -48,6 +48,41 @@ import 'telegram_video_screen.dart';
 import 'telegram_voice.dart';
 
 part 'telegram_context_screen.dart';
+
+Future<bool> _openTelegramDocument(
+  MessengerController controller,
+  TelegramClient client,
+  TgFile file,
+  String path,
+  bool Function() current, {
+  bool history = false,
+}) async {
+  if (!current()) return false;
+  if (Platform.isAndroid) {
+    return TelegramDocument.open(
+      root: client.filesDirectory,
+      path: path,
+      name: file.name,
+      expectedSize: file.size,
+      current: current,
+      grant: controller.platformBridge.openTelegramDocument,
+    );
+  }
+  try {
+    final uri = await TelegramDocument.desktopUri(
+      client.filesDirectory,
+      path,
+      file.size,
+      expectedName: history ? file.name : null,
+    );
+    if (uri == null || !current()) return false;
+    await controller.openExternalUrl(uri);
+    return true;
+  } catch (_) {
+    // A platform exception may include a private local path.
+    return false;
+  }
+}
 
 /// What to call a chat: Saved Messages by its own name.
 String telegramChatTitle(BuildContext? context, TgChat chat) =>
@@ -401,6 +436,80 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
   String _query = '';
   Object _revision = Object();
   bool _organizing = false;
+  TelegramDialogFilter _filter = TelegramDialogFilter.all;
+
+  bool _hasDraft(TgChat chat) =>
+      widget.login != null &&
+      identical(widget.login, widget.client.bridgeLogin) &&
+      identical(widget.client.chats[chat.id], chat) &&
+      widget.client.draftOf(chat.id) != null;
+
+  Widget _filterMenu(BuildContext context, Object revision) {
+    final labels = l10nOf(context);
+    (String, IconData) option(TelegramDialogFilter choice) => switch (choice) {
+      TelegramDialogFilter.all => (labels.telegramAllChats, Icons.filter_list),
+      TelegramDialogFilter.unread => (
+        labels.telegramFilterUnread,
+        Icons.mark_email_unread_outlined,
+      ),
+      TelegramDialogFilter.direct => (
+        labels.autoMediaDirect,
+        Icons.person_outline,
+      ),
+      TelegramDialogFilter.groups => (
+        labels.autoMediaGroups,
+        Icons.group_outlined,
+      ),
+      TelegramDialogFilter.channels => (
+        labels.telegramFilterChannels,
+        Icons.campaign_outlined,
+      ),
+      TelegramDialogFilter.drafts => (
+        labels.telegramFilterDrafts,
+        Icons.edit_note_outlined,
+      ),
+      TelegramDialogFilter.mentions => (
+        labels.telegramUnreadMentions,
+        Icons.alternate_email,
+      ),
+      TelegramDialogFilter.reactions => (
+        labels.telegramUnreadReactions,
+        Icons.add_reaction_outlined,
+      ),
+    };
+    final (label, icon) = option(_filter);
+    final active = _filter != TelegramDialogFilter.all;
+    return PopupMenuButton<TelegramDialogFilter>(
+      key: const ValueKey('telegram-chat-filter'),
+      tooltip: active ? label : labels.uiFilterD7DECF,
+      icon: Icon(
+        icon,
+        color: active ? Theme.of(context).colorScheme.primary : null,
+      ),
+      initialValue: _filter,
+      onSelected: (choice) {
+        if (!mounted ||
+            !identical(revision, _revision) ||
+            !widget.current() ||
+            choice == _filter) {
+          return;
+        }
+        setState(() {
+          _filter = choice;
+          _revision = Object();
+        });
+      },
+      itemBuilder: (context) => [
+        for (final choice in TelegramDialogFilter.values)
+          CheckedPopupMenuItem(
+            key: ValueKey('telegram-chat-filter-${choice.name}'),
+            value: choice,
+            checked: choice == _filter,
+            child: Text(option(choice).$1),
+          ),
+      ],
+    );
+  }
 
   Widget? _activity(BuildContext context, TgChat chat) {
     final count = chat.unread > 0
@@ -562,9 +671,17 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
     final needle = _query;
     bool matches(TgChat chat) =>
         telegramChatTitle(context, chat).toLowerCase().contains(needle);
+    final unfiltered = needle.isEmpty && _filter == TelegramDialogFilter.all;
+    final candidates = TelegramDialogs.filter(widget.chats, _filter, _hasDraft);
     final shown = needle.isEmpty
-        ? widget.chats
-        : widget.chats.where(matches).toList(growable: false);
+        ? candidates
+        : candidates.where(matches).toList(growable: false);
+    bool selectable(TgChat row) =>
+        mounted &&
+        identical(revision, _revision) &&
+        (needle.isEmpty || matches(row)) &&
+        (_filter == TelegramDialogFilter.all ||
+            TelegramDialogs.filter([row], _filter, _hasDraft).isNotEmpty);
     final page = widget.search ? widget.client.nextChatPage(widget.list) : null;
     final next = page == null
         ? null
@@ -587,13 +704,13 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
     final list = shown.isEmpty
         ? Center(
             child: Text(
-              needle.isEmpty ? l10n.telegramNoChats : l10n.uiNoChatsFoundC6BD82,
+              unfiltered ? l10n.telegramNoChats : l10n.uiNoChatsFoundC6BD82,
             ),
           )
         : ListView.builder(
             // Save just the unfiltered offset. Queries neither overwrite
             // that position nor allocate persistent storage for each edit.
-            key: needle.isEmpty
+            key: unfiltered
                 ? const PageStorageKey('telegram-chat-offset')
                 : ObjectKey(revision),
             prototypeItem: const _ChatRowExtent(),
@@ -604,11 +721,7 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
               final last = chat.lastMessage;
               // Resolve only the presence of a local unsent draft when
               // returning to this list. Never render its private contents.
-              final draft =
-                  widget.login != null &&
-                  identical(widget.login, widget.client.bridgeLogin) &&
-                  identical(widget.client.chats[chat.id], chat) &&
-                  widget.client.draftOf(chat.id) != null;
+              final draft = _hasDraft(chat);
               return ListTile(
                 key: ValueKey('telegram-chat-${chat.id}'),
                 leading: CircleAvatar(
@@ -640,13 +753,11 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
                   overflow: TextOverflow.ellipsis,
                 ),
                 trailing: _activity(context, chat),
-                onLongPress: () => _organize(chat, revision),
+                onLongPress: () {
+                  if (selectable(chat)) unawaited(_organize(chat, revision));
+                },
                 onTap: () {
-                  if (mounted &&
-                      identical(revision, _revision) &&
-                      (needle.isEmpty || matches(chat))) {
-                    widget.open(chat);
-                  }
+                  if (selectable(chat)) widget.open(chat);
                 },
               );
             },
@@ -696,6 +807,7 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
                 ),
               ),
             ),
+            _filterMenu(context, revision),
             IconButton(
               key: const ValueKey('telegram-new-chat'),
               tooltip: l10n.uiNewChat009BF6,
@@ -2426,7 +2538,6 @@ class _TelegramChatScreenState extends State<_ChatSession>
     _requireScrollAfterHistory = true;
     _scrollingHistory = false;
     _userReached = null;
-    VoiceMessageService playback() => widget.controller.voiceMessageService;
     try {
       final latest = await Navigator.of(context).push<bool>(
         MaterialPageRoute(
@@ -2435,12 +2546,12 @@ class _TelegramChatScreenState extends State<_ChatSession>
               ? _MessageContextScreen(
                   view: view,
                   stillCurrent: current,
-                  playback: playback,
+                  controller: widget.controller,
                 )
               : _EarlierMessages(
                   history: history,
                   stillCurrent: current,
-                  playback: playback,
+                  controller: widget.controller,
                 ),
         ),
       );
@@ -2594,7 +2705,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
         chat.access(target).external;
     if (!canShare() || _busy) return;
     await _run(() async {
-      final opened = await _openDocument(client, file, path, canShare);
+      final opened = await _openTelegramDocument(
+        widget.controller,
+        client,
+        file,
+        path,
+        canShare,
+      );
       if (!opened && canShare()) {
         _toast(
           l10n.uiCouldNotOpenValueValue283326(
@@ -2604,37 +2721,6 @@ class _TelegramChatScreenState extends State<_ChatSession>
         );
       }
     }, stillCurrent: canShare);
-  }
-
-  Future<bool> _openDocument(
-    TelegramClient client,
-    TgFile file,
-    String path,
-    bool Function() current,
-  ) async {
-    if (Platform.isAndroid) {
-      return TelegramDocument.open(
-        root: client.filesDirectory,
-        path: path,
-        name: file.name,
-        expectedSize: file.size,
-        current: current,
-        grant: widget.controller.platformBridge.openTelegramDocument,
-      );
-    }
-    try {
-      final uri = await TelegramDocument.desktopUri(
-        client.filesDirectory,
-        path,
-        file.size,
-      );
-      if (uri == null || !current()) return false;
-      await widget.controller.openExternalUrl(uri);
-      return true;
-    } catch (_) {
-      // A platform exception may include a private local path.
-      return false;
-    }
   }
 
   Widget _content(
@@ -3426,9 +3512,9 @@ class _EarlierMessages extends StatefulWidget {
   const _EarlierMessages({
     required this.history,
     required this.stillCurrent,
-    required this.playback,
+    required this.controller,
   });
-  final VoiceMessageService Function() playback;
+  final MessengerController controller;
 
   final TelegramEarlierHistory history;
   final bool Function() stillCurrent;
@@ -3514,7 +3600,7 @@ class _EarlierMessagesState extends State<_EarlierMessages> {
           builder: (_) => _MessageContextScreen(
             view: view,
             stillCurrent: () => _active,
-            playback: widget.playback,
+            controller: widget.controller,
           ),
         ),
       );

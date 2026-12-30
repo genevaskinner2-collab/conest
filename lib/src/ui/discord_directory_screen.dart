@@ -1404,9 +1404,13 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           'User ID · ${data.userId}',
           key: PageStorageKey((widget.owner, 'discord-oauth-profile-id')),
         ),
-        if (data.avatarPath != null)
+        for (final banner in [
+          if (data.avatarPath != null) false,
+          if (data.bannerPath != null) true,
+        ])
           _Picture(
-            key: ObjectKey(data),
+            key: ValueKey((data, banner)),
+            banner: banner,
             account: widget.account,
             owner: widget.owner,
             directory: data,
@@ -1754,9 +1758,13 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
         Text(guild.name, style: Theme.of(context).textTheme.titleLarge),
         SelectableText(guild.id),
         Text(_caption(guild)),
-        if (guild.iconPath != null)
+        for (final banner in [
+          if (guild.iconPath != null) false,
+          if (guild.bannerPath != null) true,
+        ])
           _Picture(
-            key: ObjectKey(guild),
+            key: ValueKey((guild, banner)),
+            banner: banner,
             account: widget.account,
             owner: widget.owner,
             directory: widget.account.directory!,
@@ -1786,9 +1794,13 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           Text(
             'Checked · ${MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(membership.checkedAt.toLocal()))}',
           ),
-          if (membership.avatarPath != null)
+          for (final banner in [
+            if (membership.avatarPath != null) false,
+            if (membership.bannerPath != null) true,
+          ])
             _Picture(
-              key: ObjectKey(membership),
+              key: ValueKey((membership, banner)),
+              banner: banner,
               account: widget.account,
               owner: widget.owner,
               directory: widget.account.directory!,

@@ -6,6 +6,7 @@ import 'package:conest/src/models.dart';
 import 'package:conest/src/storage.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
+import 'package:conest/src/telegram/telegram_draft_resume.dart';
 import 'package:conest/src/telegram/telegram_notices.dart';
 import 'package:conest/src/telegram/telegram_service.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -26,6 +27,19 @@ class _SessionEngine extends FakeTdEngine {
   }
 
   bool refuseClose = false;
+  bool ambiguousSend = false;
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    if (ambiguousSend && request['@type'] == 'sendMessage') {
+      requests.add(request);
+      throw TimeoutException('No confirmation');
+    }
+    return super.send(request, timeout: timeout);
+  }
+
   final entered = Completer<void>();
   Completer<void>? release;
 
@@ -187,6 +201,35 @@ void main() {
     relay =
         restored.networkChats['telegramBridgeSettings'] as Map<String, Object?>;
   }
+
+  test('M30 oversized removals retire only the affected alert', () async {
+    final service = make();
+    addTearDown(service.dispose);
+    final client = await ready(service);
+    await service.setNotificationsEnabled(client.bridgeLogin!, true);
+    final engine = engines.single;
+    engine.alert(300);
+    await Future<void>.delayed(Duration.zero);
+    final token = shown.single.$1;
+    final ids = List.generate(256, (i) => i + 1);
+    Future<void> removed(int group, List<int> values) async {
+      engine.emit({
+        '@type': 'updateNotificationGroup',
+        'notification_group_id': group,
+        'chat_id': 10,
+        'total_count': 1,
+        'removed_notification_ids': values,
+      });
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await removed(7, ids);
+    await removed(8, [...ids, 300]);
+    expect(dismissed, isNot(contains(token)));
+    await removed(7, [...ids, 300]);
+    expect(dismissed, contains(token));
+    expect(service.takeNotification(token), isNull);
+  });
 
   test(
     'M30 only a current incoming TDLib alert can open a local chat',
@@ -404,6 +447,172 @@ void main() {
     await ready(restored);
     expect(restored.notificationsEnabled, isFalse);
   });
+
+  test(
+    'M30 only an untouched composer can cross a matching temporary pause',
+    () {
+      final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+      if (mode != null) expect(TelegramDraftResume.native, mode == '1');
+      const original = (actor: 1, chat: 10, kind: 3, peer: 10);
+      bool allows(
+        TelegramDraftScope next, {
+        int units = 100,
+        bool same = true,
+        bool writable = true,
+        bool reply = false,
+        bool attempted = false,
+      }) => TelegramDraftResume.accept(
+        original,
+        next,
+        units,
+        sameSession: same,
+        writable: writable,
+        reply: reply,
+        attempted: attempted,
+      );
+      expect(allows(original, units: 20000), isTrue);
+      expect(allows(original, units: 20001), isFalse);
+      expect(allows(original, units: 0), isFalse);
+      expect(allows(original, same: false), isFalse);
+      expect(allows(original, writable: false), isFalse);
+      expect(allows(original, reply: true), isFalse);
+      expect(allows(original, attempted: true), isFalse);
+      for (final next in [
+        (actor: 2, chat: 10, kind: 3, peer: 10),
+        (actor: 1, chat: 11, kind: 3, peer: 10),
+        (actor: 1, chat: 10, kind: 1, peer: 10),
+        (actor: 1, chat: 10, kind: 3, peer: 11),
+      ]) {
+        expect(allows(next), isFalse);
+      }
+    },
+  );
+
+  test(
+    'M30 offline reconnect restores text in memory without sending or storing it',
+    () async {
+      final service = make();
+      addTearDown(service.dispose);
+      final old = await ready(service);
+      const text = 'private unsent 🕊';
+      final draft = old.saveDraft(old.bridgeLogin!, 10, text)!;
+      offline = true;
+      await Future.wait([service.stop(), service.stop()]);
+      expect(old.draftOf(10), isNull);
+      expect(service.client, isNull);
+      expect(
+        jsonEncode([account, mods, relay, outbound]),
+        isNot(contains(text)),
+      );
+      offline = false;
+      final next = await ready(service);
+      expect(next.draftOf(10)?.text, text);
+      expect(next.draftOf(10), isNot(same(draft)));
+      expect(next.draftReply(10), isNull);
+      expect(jsonEncode(engines.last.requests), isNot(contains(text)));
+      expect(
+        engines.last.requests.where((r) => r['@type'] == 'sendMessage'),
+        isEmpty,
+      );
+      next.saveDraft(next.bridgeLogin!, 10, '');
+      await service.stop();
+      expect((await ready(service)).draftOf(10), isNull);
+    },
+  );
+
+  for (final change in [
+    'actor',
+    'profile',
+    'key',
+    'chat',
+    'peer',
+    'access',
+    'challenge',
+    'slot',
+    'reply',
+    'pending',
+    'timeout',
+    'failed',
+    'close',
+  ]) {
+    test('M30 paused drafts fail closed after $change', () async {
+      final service = make(
+        configure: (engine) {
+          if (engines.length == 1) return;
+          final chat = engine.chats[10]!;
+          switch (change) {
+            case 'chat':
+              chat['type'] = {'@type': 'chatTypePrivate', 'user_id': 10};
+            case 'peer':
+              chat['type'] = {
+                '@type': 'chatTypeBasicGroup',
+                'basic_group_id': 12,
+              };
+            case 'access':
+              chat['permissions'] = {'can_send_basic_messages': false};
+            case 'challenge':
+              engine.loggedIn = false;
+          }
+        },
+      );
+      addTearDown(service.dispose);
+      final current = await ready(service);
+      final engine = engines.last;
+      final draft = current.saveDraft(
+        current.bridgeLogin!,
+        10,
+        'never replay',
+        reply: change == 'reply' ? current.visibleMessage(10, 5) : null,
+      )!;
+      if (change == 'reply') expect(current.draftReply(10), isNotNull);
+      if (change == 'pending' || change == 'failed') {
+        engine.failSends = true;
+        expect(await current.sendText(10, draft.text, draft: draft), isTrue);
+        if (change == 'failed') {
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+          expect(current.draftOf(10), same(draft));
+        } else {
+          expect(current.draftOf(10), isNull);
+        }
+      }
+      if (change == 'timeout') {
+        engine.ambiguousSend = true;
+        await expectLater(
+          current.sendText(10, draft.text, draft: draft),
+          throwsA(isA<TimeoutException>()),
+        );
+        expect(current.draftOf(10), same(draft));
+      }
+      if (change == 'close') engine.refuseClose = true;
+      await service.stop();
+      engine.refuseClose = false;
+      switch (change) {
+        case 'actor':
+          actor = 2;
+        case 'profile':
+          profile = Object();
+        case 'key':
+          account = {'enabled': true, 'dbKey': 'new-key'};
+        case 'slot':
+          await service.addAccount();
+        case 'challenge':
+          await service.start();
+          await Future<void>.delayed(Duration.zero);
+          final next = service.client!;
+          expect(next.auth, TgAuth.waitPhone);
+          await next.submitPhone(engines.last.phone);
+          await Future<void>.delayed(Duration.zero);
+          await next.submitCode(engines.last.code);
+      }
+      final resumed = await ready(service);
+      expect(resumed.draftOf(10), isNull);
+      expect(
+        jsonEncode(engines.last.requests),
+        isNot(contains('never replay')),
+      );
+    });
+  }
 
   test('M30 restored sessions anchor only their own unread history', () async {
     // Both local databases happen to use the same chat and message IDs.

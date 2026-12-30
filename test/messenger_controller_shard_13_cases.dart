@@ -1299,6 +1299,50 @@ void registerMessengerControllerShard13() {
       }, reason: 'Bob never learned Alice can take route tests');
     });
 
+    test('a pending route report retires with its profile', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final vault = _MemoryVaultStore();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(alice.dispose);
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(bob.dispose);
+      final replacement = _MemoryVaultStore();
+      final fresh = await _createController(
+        relayClient: relay,
+        vaultStore: replacement,
+        displayName: 'New profile',
+      );
+      addTearDown(fresh.dispose);
+      await _pairControllers(alice, bob);
+      final peer = alice.contacts.single;
+      final sent = Completer<void>();
+      network.holdEnvelope = (envelope) async {
+        if (envelope.kind != 'route_probe') return false;
+        if (!sent.isCompleted) sent.complete();
+        return true;
+      };
+      final expected = expectLater(alice.testContactRoutes(peer), throwsStateError);
+      await sent.future.timeout(const Duration(seconds: 5));
+      await alice.flushPendingChanges();
+      await fresh.flushPendingChanges();
+      await vault.save(await replacement.load());
+      await alice.initialize(requireUnlock: true);
+      expect(alice.identity!.deviceId, fresh.identity!.deviceId);
+      await expected.timeout(const Duration(seconds: 3));
+      expect(alice.routeTestReportFor(peer.deviceId), isNull);
+      expect(alice.askContactCapabilities(peer), isFalse);
+    });
+
     test('an explicit probe measures a recently failed Iroh route', () async {
       final network = _InProcessIrohNetwork();
       final relay = _FakeRelayClient();

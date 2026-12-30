@@ -1109,6 +1109,7 @@ dependencies = [
  "hmac 0.12.1",
  "iroh",
  "jni 0.22.4",
+ "libc",
  "matrix-sdk",
  "matrix-sdk-ui",
  "mime",

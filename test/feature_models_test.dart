@@ -807,6 +807,50 @@ void main() {
     expect(signals.where((s) => s.action == 'invite'), hasLength(1));
   });
 
+  test('retiring a held call prevents admission and publication', () async {
+    final signals = <VoiceCallSignal>[];
+    final media = _RecordingGatedMedia();
+    final now = DateTime.utc(2026, 1, 1);
+    final service = VoiceCallService(
+      localDeviceId: 'me',
+      transport: _TestCallTransport(signals),
+      media: media,
+      now: () => now,
+    );
+    addTearDown(service.dispose);
+    final outgoing = await service.startOutgoing('peer');
+    await service.onAccepted(callId: outgoing.callId);
+    media.holdClose();
+    final ending = service.endRemote(reason: 'Peer left');
+    await media.closeEntered.future;
+    final admitted = <String>[];
+    var current = true;
+    Future<bool> ring(String id) => service.receiveInvite(
+      VoiceCallSignal(
+        callId: id,
+        action: 'invite',
+        senderDeviceId: 'other',
+        recipientDeviceId: 'me',
+        issuedAt: now,
+      ),
+      stillCurrent: () => current,
+      onAdmitted: () => admitted.add(id),
+    );
+    final held = ring('retired');
+    current = false;
+    media.releaseClose();
+    await ending;
+    expect(await held, isFalse);
+    expect(admitted, isEmpty);
+    expect(service.active!.state, VoiceCallState.ended);
+    current = true;
+    expect(await ring('current'), isTrue);
+    expect(await ring('occupied'), isFalse);
+    expect(admitted, ['current']);
+    expect(service.active!.callId, 'current');
+    expect(signals.where((s) => s.action == 'busy').single.callId, 'occupied');
+  });
+
   test('an invite during teardown waits for cleanup and then rings', () async {
     final signals = <VoiceCallSignal>[];
     final media = _RecordingGatedMedia();

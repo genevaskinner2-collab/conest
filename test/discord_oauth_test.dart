@@ -140,6 +140,12 @@ class _Connection implements DiscordConnection {
   void close() => closed = true;
 }
 
+class _ImageLogin extends _Connection implements DiscordImageLifetime {
+  Duration? remaining = const Duration(minutes: 1);
+  @override
+  Duration? remainingAccess(DiscordDirectory current) => remaining;
+}
+
 Map<String, Object?> _stored(
   String user, {
   String rotation = 'grant-one',
@@ -542,6 +548,137 @@ void main() {
   );
 
   test(
+    'banners use only a projected path, an active login and a private native ticket',
+    () async {
+      const hash = '0123456789abcdef0123456789abcdef';
+      final data = DiscordDirectory.fromResponses(
+        {'id': _user, 'username': 'User', 'banner': hash},
+        [
+          {
+            'id': '22',
+            'name': 'Oak',
+            'owner': false,
+            'permissions': '0',
+            'banner': 'a_$hash',
+          },
+          {
+            'id': '33',
+            'name': 'Pine',
+            'owner': false,
+            'permissions': '0',
+            'banner': '../other',
+          },
+        ],
+      );
+      final api = _ImageLogin()..login.complete(data);
+      final account = DiscordAccount(
+        canConnect: () => true,
+        changed: () {},
+        connection: () => api,
+      );
+      await _signIn(account);
+      try {
+        final owner = account.selection;
+        DiscordPictureRequest? banner([DiscordGuild? guild]) =>
+            account.picture(owner, data, guild: guild, banner: true);
+        expect(banner(data.guilds.last), isNull);
+        if (!DiscordDirectory.features.nativePictures) {
+          expect(data.bannerPath, isNull);
+          expect(banner(), isNull);
+          expect(banner(data.guilds.first), isNull);
+          return;
+        }
+        expect(data.bannerPath, '/banners/$_user/$hash.png');
+        expect(data.guilds.first.bannerPath, '/banners/22/a_$hash.png');
+        final bytes = Uint8List(33)
+          ..setAll(0, [
+            137,
+            80,
+            78,
+            71,
+            13,
+            10,
+            26,
+            10,
+            0,
+            0,
+            0,
+            13,
+            73,
+            72,
+            68,
+            82,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            128,
+          ]);
+        expect(DiscordDirectory.acceptsPicture(bytes), isFalse);
+        expect(DiscordDirectory.acceptsPicture(bytes, banner: true), isTrue);
+        Future<_LocalHttp> read(
+          DiscordPictureRequest request, {
+          bool expire = false,
+        }) async {
+          final response = _LocalResponse(200, bytes);
+          response.headers.contentType = ContentType('image', 'png');
+          final http = _LocalHttp([response]);
+          if (expire) http.onOpen = (_) => api.remaining = null;
+          expect(request.window, const Duration(minutes: 1));
+          final result = await HttpOverrides.runZoned(
+            request.load,
+            createHttpClient: (_) => http,
+          );
+          expect(result, expire ? isNull : bytes);
+          expect(http.closed, isTrue);
+          return http;
+        }
+
+        final first = await read(banner()!);
+        final second = await read(banner(data.guilds.first)!);
+        expect(
+          first.requests.single.uri.toString(),
+          'https://cdn.discordapp.com/banners/$_user/$hash.png?size=512',
+        );
+        expect(
+          second.requests.single.uri.toString(),
+          'https://cdn.discordapp.com/banners/22/a_$hash.png?size=512',
+        );
+        for (final request in [...first.requests, ...second.requests]) {
+          expect(request.method, 'GET');
+          expect(request.followRedirects, isFalse);
+          expect(request.headers.fields, {
+            HttpHeaders.acceptHeader: 'image/png',
+          });
+          expect(request.body.length, 0);
+        }
+        final cancelled = await read(banner()!, expire: true);
+        expect(cancelled.requests.single.headers.fields, isEmpty);
+        expect(banner(), isNull);
+        expect(account.directory, same(data));
+        final native = DiscordImageRead();
+        try {
+          // A foreign path fails in the worker before HTTP client creation.
+          final rejected = await native.load(
+            owner: _user,
+            source: '/avatars/22/$hash.png',
+          );
+          expect(rejected.bytes, isNull);
+          expect(rejected.retry, isNull);
+        } finally {
+          native.close();
+        }
+      } finally {
+        account.dispose();
+      }
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
     'CDN failures never replace a login or bypass the response size limit',
     () async {
       final data = DiscordDirectory.fromResponses({
@@ -754,6 +891,7 @@ void main() {
           _LocalResponse(200, {
             'roles': [],
             'avatar': hash,
+            'banner': hash,
             'user': {'id': _user},
           }),
       ]);
@@ -778,6 +916,42 @@ void main() {
         expect(current.picture(owner, data, membership: first), isNull);
         final sample = (await current.membership(data, guild, refresh: true))!;
         expect(photo(first), isNull);
+        expect(
+          current.picture(
+            owner,
+            data,
+            guild: guild,
+            membership: first,
+            banner: true,
+          ),
+          isNull,
+        );
+        if (DiscordDirectory.features.nativePictures) {
+          expect(
+            sample.bannerPath,
+            '/guilds/$_server/users/$_user/banners/$hash.png',
+          );
+          final preview = current.picture(
+            owner,
+            data,
+            guild: guild,
+            membership: sample,
+            banner: true,
+          )!;
+          final cdn = _LocalHttp([_LocalResponse(404, {})]);
+          expect(
+            await HttpOverrides.runZoned(
+              preview.load,
+              createHttpClient: (_) => cdn,
+            ),
+            isNull,
+          );
+          expect(
+            cdn.requests.single.uri.toString(),
+            'https://cdn.discordapp.com/guilds/$_server/users/$_user/banners/$hash.png?size=512',
+          );
+          expect(cdn.closed, isTrue);
+        }
         expect(
           photo(
             DiscordMembership.fromResponse(

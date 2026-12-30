@@ -58,12 +58,27 @@ extension _OwnSyncQuota on MessengerController {
     return _quotaPeer(peer.deviceId, owner);
   }
 
-  Duration? _filePullDelay(ContactRecord peer, int bytes, DateTime now) {
+  Duration? _filePullDelay(
+    ContactRecord peer,
+    int bytes,
+    DateTime now,
+    FilePullRange range,
+    void Function() onRelease,
+  ) {
     final ledger = _quotaForCurrentProfile();
     if (ledger == null) return null;
-    if (!ledger.needsFilePeer) return ledger.filePullDelay(bytes, now);
-    final stamp = _filePeerStamp(peer);
-    return stamp == null ? null : ledger.filePullDelay(bytes, now, peer: stamp);
+    String? stamp;
+    if (ledger.needsFilePeer) {
+      stamp = _filePeerStamp(peer);
+      if (stamp == null) return null;
+    }
+    return ledger.filePullDelay(
+      bytes,
+      now,
+      peer: stamp,
+      range: range,
+      onRelease: onRelease,
+    );
   }
 
   // A per-device refusal leaves other paid siblings available. Network,
@@ -80,6 +95,7 @@ extension _OwnSyncQuota on MessengerController {
     QuotaFlow flow,
     int bytes, {
     bool batch = true,
+    FilePullRange? range,
   }) {
     final ledger = _quotaForCurrentProfile();
     final device = contact.deviceId;
@@ -99,7 +115,15 @@ extension _OwnSyncQuota on MessengerController {
         owner != _historyOwner(device, account: identity?.accountId)) {
       return null;
     }
-    return ledger.reserve(peer, flow, rate, bytes, now, batch: batch);
+    return ledger.reserve(
+      peer,
+      flow,
+      rate,
+      bytes,
+      now,
+      batch: batch,
+      range: range,
+    );
   }
 
   Future<void> _saveQuota() => _saveSnapshotSilently(notify: false);
@@ -132,10 +156,15 @@ extension _OwnSyncQuota on MessengerController {
           identical(_snapshot.syncQuota, ledger.snapshot)) {
         return;
       }
-      unawaited(_saveSnapshotSilently(notify: false, debounce: true)
-          .catchError((Object error) {
-        appendDebugLog('Could not save inbound allowance: ${error.runtimeType}');
-      }));
+      unawaited(
+        _saveSnapshotSilently(notify: false, debounce: true).catchError((
+          Object error,
+        ) {
+          appendDebugLog(
+            'Could not save inbound allowance: ${error.runtimeType}',
+          );
+        }),
+      );
     });
     return true;
   }

@@ -3,6 +3,7 @@ import 'dart:ffi';
 import 'dart:math';
 
 import '../native_library.dart';
+import 'accounting.dart' show NativeAccounting;
 
 typedef _Native = Int64 Function(Int64, Int64, Int64, Int64, Int64);
 typedef _Plan = int Function(int, int, int, int, int);
@@ -107,6 +108,73 @@ final class HistoryService {
       }
       _rows[peer] = row;
     }
+  }
+
+  /// Each charged timestamp is a debit. Keep the larger multiplicity from
+  /// either image, including distinct pages charged in the same microsecond.
+  static Object? reconcile(String owner, Object? snapshot, Object? checkpoint) {
+    final a = HistoryService(owner, snapshot);
+    final b = HistoryService(owner, checkpoint);
+    if (a._closed || b._closed) return false;
+    if (snapshot == null) return checkpoint;
+    if (checkpoint == null) return snapshot;
+    if (NativeAccounting.available) {
+      List<int> encode(HistoryService record) => [
+        record._rows.length,
+        for (final entry in record._rows.entries) ...[
+          entry.key.length,
+          ...entry.key.codeUnits,
+          entry.value.length,
+          ...entry.value,
+        ],
+      ];
+      final merged = NativeAccounting.reconcile(1, encode(a), encode(b));
+      if (merged.isEmpty) return false;
+      final rows = <String, List<int>>{};
+      var i = 1;
+      for (var n = 0; n < merged[0]; n++) {
+        final units = merged[i++];
+        final peer = String.fromCharCodes(merged.sublist(i, i + units));
+        i += units;
+        final count = merged[i++];
+        rows[peer] = merged.sublist(i, i + count);
+        i += count;
+      }
+      return [1, owner, rows];
+    }
+    final peers = {...a._rows.keys, ...b._rows.keys};
+    if (peers.length > _maxPeers) return false;
+    final rows = <String, List<int>>{};
+    for (final peer in peers) {
+      final left = a._rows[peer] ?? const <int>[];
+      final right = b._rows[peer] ?? const <int>[];
+      final row = <int>[];
+      var i = 0;
+      var j = 0;
+      while (i < left.length || j < right.length) {
+        final at = i == left.length
+            ? right[j]
+            : j == right.length
+            ? left[i]
+            : min(left[i], right[j]);
+        var x = 0;
+        var y = 0;
+        while (i < left.length && left[i] == at) {
+          i++;
+          x++;
+        }
+        while (j < right.length && right[j] == at) {
+          j++;
+          y++;
+        }
+        for (var n = 0; n < max(x, y); n++) {
+          row.add(at);
+        }
+        if (row.length > 300) return false;
+      }
+      rows[peer] = row;
+    }
+    return [1, owner, rows];
   }
 
   static final _Plan? _native = _load();
@@ -220,7 +288,9 @@ final class HistoryService {
     }
     final plan = _native ?? _compat;
     final prior = _rows[peer];
-    if (prior == null && _rows.length >= _maxPeers && _expiredPeer(at) == null) {
+    if (prior == null &&
+        _rows.length >= _maxPeers &&
+        _expiredPeer(at) == null) {
       return null;
     }
     // A capacity check, disabled chat or corrected clock can abandon an

@@ -25,6 +25,8 @@ final class DiscordFeatures {
   bool get completeSignIn => _features.contains('completeSignIn');
   bool get pictures => _features.contains('pictures');
   bool get memberAvatar => pictures && _features.contains('memberAvatar');
+  bool get nativePictures =>
+      nativeHttp && pictures && _features.contains('nativePictures');
   bool get reauthorize => sessions && _features.contains('reauthorize');
   bool get browser => _features.contains('browser');
   bool get authorization => _features.contains('authorization');

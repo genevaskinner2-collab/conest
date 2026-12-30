@@ -42,6 +42,24 @@ pub unsafe extern "C" fn conest_route_evidence_v1(
     frame: *mut u16,
     len: usize,
 ) -> i32 {
+    if operation > 11 {
+        return -1;
+    }
+    unsafe { conest_route_evidence_v2(state, operation, now, families, frame, len) }
+}
+
+/// # Safety
+/// Same ownership and frame rules as v1. Operations 12..=17 add per-peer
+/// probe registration, matching, completion and reply/request budgets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_route_evidence_v2(
+    state: *mut RouteEvidence,
+    operation: u8,
+    now: i64,
+    families: u32,
+    frame: *mut u16,
+    len: usize,
+) -> i32 {
     if state.is_null()
         || !state.is_aligned()
         || frame.is_null()
@@ -78,6 +96,11 @@ pub unsafe extern "C" fn conest_route_evidence_v1(
             let pending = table.suspects(peer, now);
             return output(pending, words);
         }
+        12 if a != 0 && b != 0 => return i32::from(table.start_probe(peer, id)),
+        13 if a != 0 && b != 0 => return i32::from(table.matches_probe(peer, id)),
+        14 if a != 0 && b != 0 => return i32::from(table.finish_probe(peer, id)),
+        15 | 16 if a != 0 => return i32::from(table.admit_reply(peer, now, operation == 16)),
+        17 if a != 0 => return table.capabilities(peer, now),
         _ => return -1,
     }
     0

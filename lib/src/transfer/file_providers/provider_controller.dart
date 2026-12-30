@@ -2,27 +2,67 @@ part of '../../messenger_controller.dart';
 
 /// One locally authenticated, revocable alternative for a pending direct
 /// transfer. Never serialized. The journal tracks only verified file blocks.
-final class _RetainedOffer {
+sealed class _RetainedOffer {
   _RetainedOffer({
     required this.profile,
     required this.sender,
     required this.message,
-    required this.descriptor,
-    required this.source,
-    required this.access,
     required this.kind,
-  }) : block = BlockSource.retained(descriptor.providerId);
-
+    required this.block,
+  });
   final Object profile;
   final ContactRecord sender;
   final ChatMessage message;
-  final ProviderDescriptor descriptor;
-  final RetainedProviderSource source;
-  final ProviderAccess access;
   final TransportKind kind;
   final BlockSource block;
   final token = Object();
-  ProviderSession? active;
+  int get count;
+  bool get resumable;
+  bool get hasReaders;
+  bool permitted(String recipient, int nowMs);
+  bool ownedBy(Object account, int index);
+  void cancel();
+}
+
+final class _SealedRetainedOffer extends _RetainedOffer {
+  _SealedRetainedOffer({
+    required super.profile,
+    required super.sender,
+    required super.message,
+    required this.pieces,
+    required this.authenticatesPiece,
+    required this.access,
+    required super.kind,
+  }) : expiresAtMs = pieces
+           .map((piece) => piece.descriptor.expiresAtMs)
+           .reduce(min),
+       super(block: BlockSource.retained(pieces.first.descriptor.providerId));
+
+  final List<RetainedPiece> pieces;
+  final bool Function(RetainedPiece, String)? authenticatesPiece;
+  final int expiresAtMs;
+  ProviderDescriptor get descriptor => pieces.first.descriptor;
+  final ProviderAccess access;
+  final readers = <int, ProviderSession>{};
+  @override
+  int get count => pieces.length;
+  @override
+  bool get resumable => authenticatesPiece != null;
+  @override
+  bool get hasReaders => readers.isNotEmpty;
+  @override
+  bool permitted(String recipient, int nowMs) =>
+      descriptor.recipientId == recipient && expiresAtMs > nowMs;
+  @override
+  bool ownedBy(Object account, int index) =>
+      pieces[index].source.ownedBy(account, descriptor.providerId);
+  @override
+  void cancel() {
+    for (final reader in readers.values.toList(growable: false)) {
+      reader.cancel();
+    }
+    readers.clear();
+  }
 }
 
 extension RetainedProviderController on MessengerController {
@@ -347,6 +387,57 @@ extension RetainedProviderController on MessengerController {
     required RetainedProviderSource source,
     required ProviderAccess access,
   }) {
+    final file = _inboundAttachments[descriptor.transferId]?.descriptor;
+    if (file == null || file.chunkCount != 1) return null;
+    return _offerRetainedPieces(
+      senderDeviceId: senderDeviceId,
+      messageId: messageId,
+      pieces: [
+        RetainedPiece(
+          index: 0,
+          plainHashBase64: file.fileHashBase64,
+          descriptor: descriptor,
+          source: source,
+        ),
+      ],
+      access: access,
+    );
+  }
+
+  /// Explicitly bind a complete ordered set of already cached objects.
+  /// The independent owner authenticates the position and plaintext
+  /// digest as well as each sealed descriptor. Restart needs a fresh grant.
+  void Function()? offerRetainedBlocks({
+    required String senderDeviceId,
+    required String messageId,
+    required List<RetainedPiece> pieces,
+    required ProviderAccess access,
+    required bool Function(RetainedPiece piece, String fileHashBase64)
+    authenticatesPiece,
+  }) {
+    if (pieces.isEmpty ||
+        pieces.length >
+            MessengerController.maxAttachmentSizeBytes ~/
+                MessengerController._attachmentChunkSize ||
+        pieces.first.descriptor.providerId != 'matrix') {
+      return null;
+    }
+    return _offerRetainedPieces(
+      senderDeviceId: senderDeviceId,
+      messageId: messageId,
+      pieces: List<RetainedPiece>.unmodifiable(pieces),
+      access: access,
+      authenticatesPiece: authenticatesPiece,
+    );
+  }
+
+  void Function()? _offerRetainedPieces({
+    required String senderDeviceId,
+    required String messageId,
+    required List<RetainedPiece> pieces,
+    required ProviderAccess access,
+    bool Function(RetainedPiece, String)? authenticatesPiece,
+  }) {
     if (!_vaultStore.enableProviderReservationTrial ||
         _disposed ||
         _contactApprovalOwner == null ||
@@ -354,6 +445,7 @@ extension RetainedProviderController on MessengerController {
         !conestActive) {
       return null;
     }
+    final descriptor = pieces.first.descriptor;
     final kind = switch (descriptor.providerId) {
       'email' => TransportKind.deltaChat,
       'xmpp' => TransportKind.xmpp,
@@ -378,12 +470,10 @@ extension RetainedProviderController on MessengerController {
         advertised == null ||
         file.protocolVersion != 2 ||
         file.chunkSize != MessengerController._attachmentChunkSize ||
-        file.chunkCount != 1 ||
+        file.chunkCount != pieces.length ||
         file.chunkHashes.isNotEmpty ||
-        file.sizeBytes <= 0 ||
-        file.sizeBytes > file.chunkSize ||
-        descriptor.length != file.sizeBytes + 16 ||
-        descriptor.groupId != null ||
+        (pieces.length == 1 &&
+            pieces.single.plainHashBase64 != file.fileHashBase64) ||
         // The journal and the chat recreate separate objects on restart.
         // Compare once before binding either of them to the new attempt.
         (!identical(advertised, file) &&
@@ -391,21 +481,46 @@ extension RetainedProviderController on MessengerController {
       return null;
     }
     final previous = state.retainedProvider;
-    final offer = _RetainedOffer(
+    final offer = _SealedRetainedOffer(
       profile: _contactApprovalGeneration,
       sender: sender,
       message: message,
-      descriptor: descriptor,
-      source: source,
+      pieces: pieces,
+      authenticatesPiece: authenticatesPiece,
       access: access,
       kind: kind,
     );
     try {
+      if (!_retainedAllowed(state, offer)) return null;
+      final objects = <String>{};
+      for (var index = 0; index < pieces.length; index++) {
+        final piece = pieces[index];
+        final d = piece.descriptor;
+        if (piece.index != index ||
+            d.transferId != id ||
+            d.providerId != descriptor.providerId ||
+            d.recipientId != descriptor.recipientId ||
+            d.groupId != null ||
+            !objects.add(d.objectId) ||
+            d.length !=
+                AttachmentPolicy.retainedPieceBytes(
+                  file.sizeBytes,
+                  file.chunkSize,
+                  file.chunkCount,
+                  index,
+                ) ||
+            piece.plainHashBase64.length != 44 ||
+            base64Decode(piece.plainHashBase64).length != 32 ||
+            !_retainedAllowed(state, offer, index: index) ||
+            access.recipientId != d.recipientId ||
+            !access.authenticates(d) ||
+            !access.allowsRetention(d) ||
+            authenticatesPiece?.call(piece, file.fileHashBase64) == false ||
+            !identical(state.retainedProvider, previous)) {
+          return null;
+        }
+      }
       if (!_retainedAllowed(state, offer) ||
-          access.recipientId != descriptor.recipientId ||
-          !access.authenticates(descriptor) ||
-          !access.allowsRetention(descriptor) ||
-          !_retainedAllowed(state, offer) ||
           !identical(state.retainedProvider, previous)) {
         return null;
       }
@@ -438,8 +553,11 @@ extension RetainedProviderController on MessengerController {
   /// Retained storage is separate from carrier envelope traffic. Refusal
   /// by any of the device, contact or peer layers still vetoes this file.
   /// Never change carriesBulk or advertise a file route for a chat client.
-  bool _retainedAllowed(_InboundAttachmentState state, _RetainedOffer offer) {
-    final descriptor = offer.descriptor;
+  bool _retainedAllowed(
+    _InboundAttachmentState state,
+    _RetainedOffer offer, {
+    int index = 0,
+  }) {
     final me = identity;
     final file = state.descriptor;
     final sender = _contactByDeviceId(state.peerDeviceId);
@@ -458,9 +576,10 @@ extension RetainedProviderController on MessengerController {
         state.retryFinalCheckpoint ||
         state.debugTest != null ||
         state.blobs != null ||
-        state.received.isNotEmpty ||
-        descriptor.recipientId != me.deviceId ||
-        descriptor.expiresAtMs <= _now().millisecondsSinceEpoch ||
+        (state.received.isNotEmpty && !offer.resumable) ||
+        index < 0 ||
+        index >= offer.count ||
+        !offer.permitted(me.deviceId, _now().millisecondsSinceEpoch) ||
         sender == null ||
         !_retainedContactAllowed(sender) ||
         sender.accountId != offer.sender.accountId ||
@@ -480,7 +599,7 @@ extension RetainedProviderController on MessengerController {
       _ => null,
     };
     return account != null &&
-        offer.source.ownedBy(account, descriptor.providerId) &&
+        offer.ownedBy(account, index) &&
         _retainedPolicyAllows(sender, offer.kind, file.sizeBytes);
   }
 
@@ -490,18 +609,21 @@ extension RetainedProviderController on MessengerController {
     final allowed = _retainedAllowed(state, offer);
     if (!identical(offer, state.retainedProvider)) return;
     if (!allowed ||
-        (offer.active != null && state.sources.inFlightOn(offer.block) == 0) ||
         (!state.sources.contains(offer.block) &&
             !state.sources.add(offer.block, preferred: true))) {
       _removeRetained(state, offer);
+      return;
     }
+    final slots = offer.count > 1 && _currentEnergyBudget.hedgedBlocks ? 2 : 1;
+    state.sources.retainWithin(
+      slots,
+      localCache: offer.kind == TransportKind.matrix ? offer.block : null,
+    );
   }
 
   void _removeRetained(_InboundAttachmentState state, _RetainedOffer offer) {
     if (!identical(state.retainedProvider, offer)) return;
-    state.retainedProvider = null;
-    state.requestedInFlight.removeAll(state.sources.remove(offer.block));
-    offer.active?.cancel();
+    state.retireRetainedProvider();
   }
 
   /// Withdraw in the settings turn, before any save or restart. Waiting
@@ -518,6 +640,7 @@ extension RetainedProviderController on MessengerController {
       _reviewRelayPermissions(peerId: peerId);
     }
     if (!_vaultStore.enableProviderReservationTrial) return;
+    _reviewMatrixCacheSelections(detached: detached);
     final target = peerId == null ? null : _contactByDeviceId(peerId);
     bool withdrawn(String id, TransportKind kind, int size) {
       if (peerId != null && id != peerId) return false;
@@ -563,7 +686,7 @@ extension RetainedProviderController on MessengerController {
         // sign-in with the same account has a different incarnation.
         final client = _matrixClient;
         if (offer.kind == TransportKind.matrix &&
-            (client == null || !offer.source.ownedBy(client, 'matrix'))) {
+            (client == null || !offer.ownedBy(client, 0))) {
           retired.add((state, offer));
         }
       } else if (withdrawn(
@@ -576,8 +699,9 @@ extension RetainedProviderController on MessengerController {
     }
     for (final (state, offer) in retired) {
       if (!identical(offer, state.retainedProvider)) continue;
+      final active = offer.hasReaders;
       _removeRetained(state, offer);
-      if (offer.active != null) {
+      if (active) {
         scheduleMicrotask(() => _resumePeerAfterRetained(state));
       }
     }
@@ -587,6 +711,7 @@ extension RetainedProviderController on MessengerController {
   /// decision. Pausing one file must leave every other source alone.
   void _retireRetainedProviders([_InboundAttachmentState? paused]) {
     if (!_vaultStore.enableProviderReservationTrial) return;
+    _cancelMatrixCacheSelections(paused);
     _cancelRetainedVerification(paused);
     if (paused != null) {
       final offer = paused.retainedProvider;
@@ -610,11 +735,10 @@ extension RetainedProviderController on MessengerController {
         !conestActive ||
         !identical(_inboundAttachments[state.descriptor.id], state) ||
         state.finalizing ||
-        state.received.isNotEmpty ||
+        state.isComplete ||
         state.paused ||
         state.awaitingAcceptance ||
-        !state.accepted ||
-        state.requestedInFlight.isNotEmpty) {
+        !state.accepted) {
       return;
     }
     final peer = _contactByDeviceId(state.peerDeviceId);
@@ -631,13 +755,24 @@ extension RetainedProviderController on MessengerController {
     final offer = state.retainedProvider;
     final lease = state.sources.claimProvider(index, source);
     if (lease == null) return;
-    if (index != 0 ||
-        offer == null ||
+    if (offer == null ||
         offer.block != source ||
-        offer.active != null) {
+        index < 0 ||
+        index >= offer.count) {
       state.requestedInFlight.removeAll(state.sources.remove(source));
       return;
     }
+    if (offer is _MatrixCacheOffer) {
+      await _fetchMatrixCacheBlock(state, offer, source, index, lease);
+      return;
+    }
+    final sealedOffer = offer as _SealedRetainedOffer;
+    final piece = sealedOffer.pieces[index];
+    final positions = sealedOffer.authenticatesPiece;
+    // A replacement lease can begin before the cancelled read's finally
+    // runs. Only this index is changing hands.
+    sealedOffer.readers.remove(index)?.cancel();
+    ProviderSession? reading;
     final id = state.descriptor.id;
     final session = _transferSessionById(id);
     final sender = _contactByDeviceId(state.peerDeviceId);
@@ -653,7 +788,7 @@ extension RetainedProviderController on MessengerController {
           session == null ||
           !identical(session.attachment, state.descriptor) ||
           !attached() ||
-          !_retainedAllowed(state, offer)) {
+          !_retainedAllowed(state, offer, index: index)) {
         return;
       }
       final message = offer.message;
@@ -664,30 +799,41 @@ extension RetainedProviderController on MessengerController {
             : message.copyWith(attachment: session.attachment),
         transfer: session,
       );
-      DirectProviderTransfer? current(ProviderDescriptor descriptor) =>
-          attached() &&
-              state.accepted &&
-              !state.awaitingAcceptance &&
-              state.partialPath != null &&
-              identical(session, _transferSessionById(id)) &&
-              identical(sender, _contactByDeviceId(state.peerDeviceId)) &&
-              _retainedAllowed(state, offer)
-          ? binding
-          : null;
+      DirectProviderTransfer? current(ProviderDescriptor descriptor) {
+        if (!attached() ||
+            !identical(piece.descriptor, descriptor) ||
+            positions?.call(piece, state.descriptor.fileHashBase64) == false ||
+            !state.accepted ||
+            state.awaitingAcceptance ||
+            state.partialPath == null ||
+            !identical(sender, _contactByDeviceId(state.peerDeviceId)) ||
+            !_retainedAllowed(state, offer, index: index) ||
+            !attached()) {
+          return null;
+        }
+        final latest = _transferSessionById(id);
+        if (identical(session, latest)) return binding;
+        if (positions == null || latest == null) return null;
+        // Other verified blocks can publish an updated partial checkpoint
+        // while this read is pending. Recheck that exact current row.
+        return (sender: sender, message: binding.message, transfer: latest);
+      }
 
-      final reader = offer.active = ProviderSession.retained(
-        descriptor: offer.descriptor,
-        source: offer.source,
-        access: _DirectProviderAccess(
-          offer.access,
-          binding,
-          current,
-          renewing:
-              session.state == TransferState.reconnecting ||
-              (state.noFileRoute && session.state == TransferState.pending),
-        ),
-        nowMs: () => _now().millisecondsSinceEpoch,
-      );
+      final reader = reading = sealedOffer.readers[index] =
+          ProviderSession.retained(
+            descriptor: piece.descriptor,
+            source: piece.source,
+            access: _DirectProviderAccess(
+              sealedOffer.access,
+              binding,
+              current,
+              matrixPiece: positions == null ? null : index,
+              renewing:
+                  session.state == TransferState.reconnecting ||
+                  (state.noFileRoute && session.state == TransferState.pending),
+            ),
+            nowMs: () => _now().millisecondsSinceEpoch,
+          );
       final sealed = await lease.wait(reader.fetch());
       bool authorized() => attached() && reader.receipt != null && attached();
       if (sealed == null || !authorized()) return;
@@ -699,7 +845,7 @@ extension RetainedProviderController on MessengerController {
         attachmentId: id,
         index: index,
         packedBytes: sealed,
-        expectedHash: base64Decode(state.descriptor.fileHashBase64),
+        expectedHash: base64Decode(piece.plainHashBase64),
         via: source,
         providerCurrent: authorized,
       );
@@ -708,8 +854,12 @@ extension RetainedProviderController on MessengerController {
         appendDebugLog('Provider read failed: ${error.runtimeType}');
       }
     } finally {
-      if (identical(state.retainedProvider, offer)) {
-        if (attached()) {
+      if (identical(state.retainedProvider, offer) &&
+          identical(sealedOffer.readers[index], reading)) {
+        sealedOffer.readers.remove(index);
+        reading?.cancel();
+        final failed = attached();
+        if (failed) {
           // failed() retires this lease before remove() can report the
           // orphan. Free the inbound slot now unless a peer hedge owns it.
           state.sources.failed(index, source);
@@ -717,8 +867,13 @@ extension RetainedProviderController on MessengerController {
             state.requestedInFlight.remove(index);
           }
         }
-        _removeRetained(state, offer);
-        _resumePeerAfterRetained(state);
+        if (failed ||
+            positions == null ||
+            state.isComplete ||
+            state.sources.wasDropped(source)) {
+          _removeRetained(state, offer);
+          _resumePeerAfterRetained(state);
+        }
       }
     }
   }

@@ -90,6 +90,23 @@ class BlockSourceSet {
   /// At most this many blocks asked of one source at a time.
   final int windowPerSource;
 
+  // An account reader can have fewer allowed operations than either
+  // the peer window or the aggregate provider budget.
+  int? _retainedSlots;
+  BlockSource? _localCache;
+  void retainWithin(int? slots, {BlockSource? localCache}) {
+    assert(
+      localCache == null ||
+          (slots != null &&
+              slots > 0 &&
+              localCache.route == SourceRoute.retained),
+    );
+    if (_retainedSlots == slots && _localCache == localCache) return;
+    _retainedSlots = slots;
+    _localCache = localCache;
+    _revision++;
+  }
+
   final bool useNativePlanner;
   final RouteStriper<BlockSource> striper;
 
@@ -165,6 +182,24 @@ class BlockSourceSet {
     return null;
   }
 
+  /// A linked device reserves room for this exact request, including
+  /// during decryption. Retire that hold with its lease on every exit.
+  bool bindPeerRetirement(
+    int index,
+    BlockSource source,
+    Object turn,
+    void Function() release,
+  ) {
+    if (source.route != SourceRoute.peer ||
+        turn is! _Request ||
+        turn.release != null ||
+        !identical(turn, requestTurn(index, source))) {
+      return false;
+    }
+    turn.release = release;
+    return true;
+  }
+
   /// Withdraw exactly one attempt without charging a failure. Only the
   /// caller that retires the last live turn may free the shared index.
   /// A delayed authorization result can outlive a reissue to the same peer.
@@ -177,7 +212,7 @@ class BlockSourceSet {
       return false;
     }
     _revision++;
-    turn.provider?._retire();
+    turn.retire();
     striper.cancelled(turn.lease);
     if (requests.isNotEmpty) return false;
     _requests.remove(index);
@@ -257,7 +292,7 @@ class BlockSourceSet {
     for (final index in _requests.keys.toList()) {
       final requests = _requests[index]!;
       for (final request in requests.where((r) => r.source == source)) {
-        request.provider?._retire();
+        request.retire();
         striper.cancelled(request.lease);
       }
       requests.removeWhere((r) => r.source == source);
@@ -281,7 +316,7 @@ class BlockSourceSet {
     _revision++;
     for (final index in retired) {
       for (final request in _requests.remove(index)!) {
-        request.provider?._retire();
+        request.retire();
         striper.cancelled(request.lease);
       }
     }
@@ -290,6 +325,15 @@ class BlockSourceSet {
   /// Existing work can drain after a downgrade. Never start a new peer
   /// while the live set already fills the path budget.
   bool allowsPath(BlockSource source, PeerPathLimit? paths) {
+    // A selected, verified local copy needs no competing network requests.
+    // Existing requests can drain. Removal immediately restores other paths.
+    final local = _localCache;
+    if (local != null && source != local && contains(local)) return false;
+    if (source.route == SourceRoute.retained &&
+        _retainedSlots != null &&
+        inFlightOn(source) >= _retainedSlots!) {
+      return false;
+    }
     if (paths == null ||
         source.route != SourceRoute.peer ||
         source.id == paths.direct) {
@@ -319,7 +363,7 @@ class BlockSourceSet {
   }) {
     // The compact refill format has no exclusion mask. Use live choices
     // when a device cannot be charged in this particular window.
-    if (held != null) {
+    if (held != null || _retainedSlots != null) {
       return (index) => choose(index, paths: paths, held: held);
     }
     final count = _sources.length;
@@ -596,7 +640,7 @@ class BlockSourceSet {
     final requests = _requests.remove(index);
     var asked = false;
     for (final request in requests ?? const <_Request>[]) {
-      request.provider?._retire();
+      request.retire();
       if (request.source == source) {
         asked = true;
         striper.succeeded(request.lease);
@@ -618,7 +662,7 @@ class BlockSourceSet {
     if (requests == null) return;
     _revision++;
     for (final request in requests.where((r) => r.source == source).toList()) {
-      request.provider?._retire();
+      request.retire();
       striper.failed(request.lease);
       requests.remove(request);
     }
@@ -631,7 +675,7 @@ class BlockSourceSet {
     _revision++;
     for (final requests in _requests.values) {
       for (final request in requests) {
-        request.provider?._retire();
+        request.retire();
         striper.failed(request.lease);
       }
     }
@@ -745,6 +789,15 @@ class _Request {
   _Request(this.source, this.lease, this.at, this.hedge);
   bool deadlineReached = false;
   ProviderLease? provider;
+  void Function()? release;
+
+  void retire() {
+    provider?._retire();
+    final onRetire = release;
+    release = null;
+    onRetire?.call();
+  }
+
   final BlockSource source;
   final StripeLease<BlockSource> lease;
   final DateTime at;

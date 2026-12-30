@@ -10,12 +10,14 @@ class _Picture extends StatefulWidget {
     required this.visible,
     this.guild,
     this.membership,
+    this.banner = false,
   });
   final DiscordAccount account;
   final Object owner;
   final DiscordDirectory directory;
   final DiscordGuild? guild;
   final DiscordMembership? membership;
+  final bool banner;
   final bool Function() visible;
 
   @override
@@ -25,6 +27,7 @@ class _Picture extends StatefulWidget {
 class _PictureState extends State<_Picture> with WidgetsBindingObserver {
   DiscordPictureRequest? _request;
   ui.Image? _frame;
+  Timer? _expiry;
   bool _failed = false;
   bool get _active =>
       mounted &&
@@ -39,6 +42,8 @@ class _PictureState extends State<_Picture> with WidgetsBindingObserver {
   }
 
   void _clear() {
+    _expiry?.cancel();
+    _expiry = null;
     _request?.cancel();
     _request = null;
     _frame?.dispose();
@@ -67,10 +72,16 @@ class _PictureState extends State<_Picture> with WidgetsBindingObserver {
       widget.directory,
       guild: widget.guild,
       membership: widget.membership,
+      banner: widget.banner,
     );
     if (request == null) {
       setState(() => _failed = true);
       return;
+    }
+    if (request.window case final remaining?) {
+      _expiry = Timer(remaining, () {
+        if (mounted) setState(_clear);
+      });
     }
     setState(() {
       _request = request;
@@ -87,7 +98,9 @@ class _PictureState extends State<_Picture> with WidgetsBindingObserver {
       buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       if (!active()) return;
       descriptor = await ui.ImageDescriptor.encoded(buffer);
-      if (!active() || descriptor.width > 128 || descriptor.height > 128) {
+      if (!active() ||
+          descriptor.width > request.edge ||
+          descriptor.height > request.edge) {
         return;
       }
       codec = await descriptor.instantiateCodec();
@@ -108,6 +121,7 @@ class _PictureState extends State<_Picture> with WidgetsBindingObserver {
         setState(() {
           _request = null;
           _failed = _frame == null;
+          if (_failed) _expiry?.cancel();
         });
       }
     }
@@ -116,11 +130,18 @@ class _PictureState extends State<_Picture> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     if (!_active) return const SizedBox.shrink();
-    final (id, title) = widget.membership != null
-        ? ('discord-member-avatar', 'Server profile photo')
-        : widget.guild == null
-        ? ('discord-avatar', 'Profile photo')
-        : ('discord-server-icon', 'Server icon');
+    final (id, title) = switch ((
+      widget.banner,
+      widget.membership != null,
+      widget.guild != null,
+    )) {
+      (false, true, _) => ('discord-member-avatar', 'Server profile photo'),
+      (true, true, _) => ('discord-member-banner', 'Server profile banner'),
+      (false, false, false) => ('discord-avatar', 'Profile photo'),
+      (true, false, false) => ('discord-avatar-banner', 'Profile banner'),
+      (false, false, true) => ('discord-server-icon', 'Server icon'),
+      (true, false, true) => ('discord-server-banner', 'Server banner'),
+    };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -128,14 +149,22 @@ class _PictureState extends State<_Picture> with WidgetsBindingObserver {
           Semantics(
             label: title,
             image: true,
-            child: ClipOval(
-              child: RawImage(
-                image: image,
-                width: 96,
-                height: 96,
-                fit: BoxFit.cover,
-              ),
-            ),
+            child: widget.banner
+                ? ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      maxWidth: 360,
+                      maxHeight: 148,
+                    ),
+                    child: RawImage(image: image, fit: BoxFit.contain),
+                  )
+                : ClipOval(
+                    child: RawImage(
+                      image: image,
+                      width: 96,
+                      height: 96,
+                      fit: BoxFit.cover,
+                    ),
+                  ),
           ),
         TextButton.icon(
           key: ValueKey(id),
@@ -161,7 +190,7 @@ class _PictureState extends State<_Picture> with WidgetsBindingObserver {
           Text(
             widget.membership == null
                 ? '$title unavailable.'
-                : 'Photo unavailable. Try refreshing your membership.',
+                : '$title unavailable. Try refreshing your membership.',
           ),
       ],
     );

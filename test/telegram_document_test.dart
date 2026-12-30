@@ -86,6 +86,19 @@ void main() {
         if (mode != null) expect(TelegramDocument.nativeSuffix, mode == '1');
         final local = await original.copy(p.join(root.path, 'report 2.PDF'));
         final foreign = await original.copy(p.join(cache.path, 'other.pdf'));
+        for (final (name, accepted) in [
+          ('Report.pdf', true),
+          ('Report.xls', false),
+          ('Report.exe', false),
+        ]) {
+          final opened = await TelegramDocument.desktopUri(
+            root.path,
+            local.path,
+            payload.length,
+            expectedName: name,
+          );
+          expect(opened != null, accepted);
+        }
         final uri = await TelegramDocument.desktopUri(
           root.path,
           local.path,

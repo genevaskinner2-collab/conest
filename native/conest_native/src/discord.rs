@@ -65,6 +65,7 @@ fn guild(data: &Value) -> Option<Guild<'_>> {
     Some(Guild {
         id: data["id"].as_str()?,
         icon: data["icon"].as_str(),
+        banner: data["banner"].as_str(),
         name: data["name"].as_str()?,
         owner: data["owner"].as_bool()?,
         permissions,
@@ -188,6 +189,7 @@ fn server_query(data: &Value, expected: &str) -> Option<Value> {
                 community: community.as_bool()?,
                 verified: verified.as_bool()?,
                 icon: None,
+                banner: None,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -232,7 +234,7 @@ fn project(data: &Value) -> Option<Value> {
     match data["kind"].as_str()? {
         "capabilities" => Some(json!({
             "version":1,
-            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp","localExport","oauthRecovery","completeSignIn","membershipStatus","memberAvatar","memberChecks","serverInvite"]
+            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp","localExport","oauthRecovery","completeSignIn","membershipStatus","memberAvatar","memberChecks","serverInvite","nativePictures"]
         })),
         "inviteLink" => Some(json!({"code":discord::invite_code(data["raw"].as_str()?)?})),
         "serverInvite" => server_invite(data["code"].as_str()?, &data["invite"]),
@@ -404,7 +406,13 @@ fn project(data: &Value) -> Option<Value> {
             for (dest, src) in header.iter_mut().zip(input) {
                 *dest = u8::try_from(src.as_u64()?).ok()?;
             }
-            Some(json!({"ok":discord::picture_header(data["bytes"].as_u64()?,&header)}))
+            let bytes = data["bytes"].as_u64()?;
+            let allowed = if data["banner"] == true {
+                discord::Rendition::Banner.accepts(bytes, &header)
+            } else {
+                discord::picture_header(bytes, &header)
+            };
+            Some(json!({"ok":allowed}))
         }
         "favorites" => {
             fn ids(value: &Value) -> Option<Vec<&str>> {
@@ -495,6 +503,7 @@ fn project(data: &Value) -> Option<Value> {
                         "created":discord::created_at_ms(g.id),
                         "bits":g.permissions.to_string(),
                         "iconPath":discord::picture_path(discord::Picture::GuildIcon,g.id,g.icon),
+                        "bannerPath":discord::picture_path(discord::Picture::Banner,g.id,g.banner),
                         "privileges":g.privileges().collect::<Vec<_>>(),
                     })
                 })
@@ -504,6 +513,7 @@ fn project(data: &Value) -> Option<Value> {
                 "guilds":guilds, "created":discord::created_at_ms(result.id),
                 "badges":badges,
                 "avatarPath":discord::picture_path(discord::Picture::Avatar,result.id,profile["avatar"].as_str()),
+                "bannerPath":discord::picture_path(discord::Picture::Banner,result.id,profile["banner"].as_str()),
                 "accent":profile["accent_color"].as_u64().filter(|v|*v<=0xff_ffff),
                 "locale":profile["locale"].as_str().and_then(discord::locale),
                 "tag":server_tag.map(|(id, tag)| json!({"id":id,"text":tag})),
@@ -568,6 +578,9 @@ fn project(data: &Value) -> Option<Value> {
                 "timeoutUntil":member["communication_disabled_until"].as_str().and_then(discord::label),
                 "avatarPath":discord::picture_path(
                     discord::Picture::MemberAvatar { guild }, expected?, member["avatar"].as_str(),
+                ),
+                "bannerPath":discord::picture_path(
+                    discord::Picture::MemberBanner { guild }, expected?, member["banner"].as_str(),
                 ),
                 "status":discord::membership_status(
                     member["flags"].as_u64().unwrap_or_default(),
@@ -820,6 +833,7 @@ mod tests {
             "memberAvatar",
             "memberChecks",
             "serverInvite",
+            "nativePictures",
         ] {
             assert!(features.iter().any(|entry| entry == kind));
         }

@@ -9,6 +9,49 @@ void main() {
   const lan = 4 << 20;
   const day = Duration.microsecondsPerDay;
 
+  test('retained pieces cover the original file and its exact short tail', () {
+    final mode = Platform.environment['CONEST_TRANSFER_PIECE_NATIVE'];
+    if (mode != null) expect(AttachmentPolicy.nativePiece, mode == '1');
+    final piece = AttachmentPolicy.retainedPieceBytes;
+    for (final size in [1, mail, mail + 1, mail * 19 - 1, 30 << 20]) {
+      final count = (size + mail - 1) ~/ mail;
+      var total = 0;
+      for (var i = 0; i < count; i++) {
+        total += piece(size, mail, count, i) - 16;
+      }
+      expect(total, size);
+      expect(piece(size, mail, count, -1), 0);
+      expect(piece(size, mail, count, count), 0);
+      expect(piece(size, mail, count + 1, 0), 0);
+      expect(piece(size, lan, count, 0), 0);
+    }
+    expect(piece((30 << 20) + 1, mail, 241, 0), 0);
+  });
+
+  test(
+    'a current direct channel or a permitted bulk adapter resumes a file',
+    () {
+      final mode = Platform.environment['CONEST_TRANSFER_SOURCES_NATIVE'];
+      if (mode != null) expect(AttachmentPolicy.nativeSources, mode == '1');
+      for (var flags = 0; flags < 8; flags++) {
+        bool check(int registered, int bulk, int permitted) =>
+            AttachmentPolicy.hasFileSource(
+              registered: registered,
+              bulk: bulk,
+              permitted: permitted,
+              running: flags & 1 != 0,
+              fresh: flags & 2 != 0,
+              lanAllowed: flags & 4 != 0,
+            );
+        expect(check(3, 5, 6), flags == 7);
+        expect(check(0, 0, 0), flags == 7);
+        expect(check(3, 5, 7), isTrue);
+        expect(check(1 << 62, 1 << 62, 1 << 62), isTrue);
+        expect(check(-1, 0, 0), isFalse);
+      }
+    },
+  );
+
   test(
     'file negotiation keeps all deployed route and capability combinations',
     () {

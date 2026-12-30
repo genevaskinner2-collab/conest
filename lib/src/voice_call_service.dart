@@ -327,9 +327,14 @@ class VoiceCallService {
     return _active ?? session;
   }
 
-  Future<bool> receiveInvite(VoiceCallSignal signal) async {
+  Future<bool> receiveInvite(
+    VoiceCallSignal signal, {
+    bool Function()? stillCurrent,
+    void Function()? onAdmitted,
+  }) async {
     final signalAge = _now().toUtc().difference(signal.issuedAt.toUtc());
     if (_disposed ||
+        stillCurrent?.call() == false ||
         signal.recipientDeviceId != localDeviceId ||
         signalAge > const Duration(seconds: 45) ||
         signalAge < const Duration(seconds: -5) ||
@@ -341,6 +346,7 @@ class VoiceCallService {
     }
     final refreshedAge = _now().toUtc().difference(signal.issuedAt.toUtc());
     if (_disposed ||
+        stillCurrent?.call() == false ||
         refreshedAge > const Duration(seconds: 45) ||
         refreshedAge < const Duration(seconds: -5) ||
         _terminalCallIds.contains(signal.callId)) {
@@ -372,6 +378,7 @@ class VoiceCallService {
           signalAction: 'cancel',
         );
         if (_disposed ||
+            stillCurrent?.call() == false ||
             _teardown != null ||
             _active?.callId != active.callId ||
             canOpenMedia?.call() == false ||
@@ -398,6 +405,9 @@ class VoiceCallService {
       outgoing: false,
       startedAt: signal.issuedAt,
     );
+    // Commit invitation state only after this service owns the ringing slot.
+    if (stillCurrent?.call() == false) return false;
+    onAdmitted?.call();
     _recoveryMutePending = false;
     _set(session);
     _startRingExpiry(session, issuedAt: signal.issuedAt);

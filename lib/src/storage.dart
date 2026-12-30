@@ -26,8 +26,11 @@ import 'native_library.dart';
 import 'vault_cipher.dart';
 import 'vault_envelope.dart';
 import 'sync/saved_recovery.dart';
+import 'sync/quota.dart' show SyncQuota;
+import 'sync/history_service.dart' show HistoryService;
 
 part 'saved_deletion_store.dart';
+part 'sync_accounting_store.dart';
 part 'vault_validation.dart';
 part 'transfer/file_providers/provider_reservations.dart';
 
@@ -357,6 +360,7 @@ class VaultStore {
       _AppendRows.native != null;
 
   VaultStore({
+    this.enableSyncAccountingTrial = false,
     this.enableSavedDeletionTrial = false,
     this.enrollFreshSavedProfiles = false,
     this.requiredSavedReceipt,
@@ -374,6 +378,8 @@ class VaultStore {
 
   final Future<File> Function()? _vaultFileProvider;
   final VaultKeyProvider _keyProvider;
+  final bool enableSyncAccountingTrial;
+  final _SyncAccounting _syncAccounting = _SyncAccounting();
   final bool enableSavedDeletionTrial;
   final bool enrollFreshSavedProfiles;
   final bool enableProviderReservationTrial;
@@ -612,7 +618,10 @@ class VaultStore {
     }
     // A readable vault with an unverifiable deletion record is locked.
     // Trying a different snapshot must never bypass that decision.
-    if (opened != null) return _loadSavedIndex(opened);
+    if (opened != null) {
+      final restored = await _restoreSyncAccounting(opened, file, key);
+      return _loadSavedIndex(restored);
+    }
     if (await backup.exists()) {
       try {
         opened = await _openVault(backup, key);
@@ -623,7 +632,8 @@ class VaultStore {
     if (opened == null) {
       throw primaryError ?? const FormatException('Vault backup is corrupt.');
     }
-    final recovered = await _loadSavedIndex(opened);
+    final accounted = await _restoreSyncAccounting(opened, file, key);
+    final recovered = await _loadSavedIndex(accounted);
     final index = _savedIndex;
     if (index != null &&
         (!identical(recovered, opened) || opened.savedDeletionMarker != index.marker)) {
@@ -725,6 +735,12 @@ class VaultStore {
       }
       // Never publish the omission of a Saved row before its local marker.
       if (index != null) await _commitSavedIndex(index, snapshot.identity!);
+      if (enableSyncAccountingTrial && snapshot.identity != null) {
+        final vault = await _vaultFile();
+        final key = await _readOrCreateVaultKey();
+        await _syncAccounting.prepare(vault, key, snapshot.identity!, snapshotJson);
+        _requireCurrent(current);
+      }
       final saved = await _saveSnapshotJson(
         snapshotJson,
         current: current,
@@ -1022,6 +1038,8 @@ class VaultStore {
         write.catchError((Object _) {}),
     ]);
     final file = await _vaultFile();
+    await _deleteTree(Directory('${file.path}.sync-usage'));
+    _syncAccounting.reset();
     await _deleteTree(Directory('${file.path}.groups'));
     await _deleteTree(Directory('${file.path}.ratchet'));
     await _deleteTree(Directory('${file.path}.matrix'));

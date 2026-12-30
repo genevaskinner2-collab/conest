@@ -160,7 +160,43 @@ pub struct FilePull {
     pub settling: bool,
 }
 
+/// A held request either waits for a new allowance or competes for bytes
+/// already requested on another range. In the latter case the last lease
+/// closing can unblock it well before the clock advances.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PullWake {
+    pub delay_ms: u64,
+    pub on_release: bool,
+}
+
 impl FilePull {
+    pub fn preview(self, bytes: u64, now_ms: u64, outstanding: u64) -> Option<PullWake> {
+        let delay_ms = self.delay_ms(bytes, now_ms)?;
+        let limit = Traffic::File.limit();
+        if outstanding > limit {
+            return None;
+        }
+        let mut wake = PullWake {
+            delay_ms,
+            on_release: false,
+        };
+        if delay_ms == 0 && outstanding != 0 {
+            const DAY: u64 = 86_400_000;
+            // Live requests may arrive tomorrow, even though today's
+            // confirmed spend stops counting at the next UTC boundary.
+            let charged = if self.day.is_some_and(|day| u64::from(day) >= now_ms / DAY) {
+                self.shared
+            } else {
+                0
+            };
+            if outstanding > limit - charged - bytes {
+                wake.delay_ms = DAY - now_ms % DAY;
+                wake.on_release = true;
+            }
+        }
+        Some(wake)
+    }
+
     /// Read-only preview in milliseconds. Use the same byte policy as a
     /// receipt, without crossing midnight or consuming any prepayment.
     pub fn delay_ms(self, bytes: u64, now_ms: u64) -> Option<u64> {
@@ -188,6 +224,37 @@ impl FilePull {
             midnight
         })
     }
+}
+
+#[test]
+fn active_ranges_cross_midnight_without_recharging_yesterday() {
+    let now = 86_340_000;
+    let cap = Traffic::File.limit();
+    let mut pull = FilePull {
+        day: Some(0),
+        shared: cap - 4,
+        peer: PeerSlot::Available,
+        clock_ready: true,
+        settling: false,
+    };
+    let ready = PullWake {
+        delay_ms: 0,
+        on_release: false,
+    };
+    let held = PullWake {
+        delay_ms: 60_000,
+        on_release: true,
+    };
+    assert_eq!(pull.preview(1, now, 3), Some(ready));
+    assert_eq!(pull.preview(1, now, 4), Some(held));
+    assert_eq!(pull.preview(4, now, 1), Some(held));
+    assert!(!pull.preview(5, now, 1).unwrap().on_release);
+    assert_eq!(pull.preview(cap - 4, now + 60_000, 4), Some(ready));
+    assert!(pull.preview(cap, now + 60_000, 1).unwrap().on_release);
+    assert_eq!(pull.preview(1, now, cap + 1), None);
+    assert_eq!(pull.preview(u64::MAX, now, 1), None);
+    pull.peer = PeerSlot::Occupied;
+    assert!(!pull.preview(4, now, 4).unwrap().on_release);
 }
 
 #[test]

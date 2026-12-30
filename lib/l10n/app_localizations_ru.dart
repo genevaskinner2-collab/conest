@@ -7657,4 +7657,34 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get telegramAlbumUnconfirmed =>
       'Некоторые фотографии могли быть отправлены. Проверьте чат перед повторной отправкой.';
+
+  @override
+  String get telegramOpenExternal => 'Открыть файл в другом приложении?';
+
+  @override
+  String get telegramFilterUnread => 'Непрочитанные';
+
+  @override
+  String get telegramFilterChannels => 'Каналы';
+
+  @override
+  String get telegramFilterDrafts => 'Черновики';
+
+  @override
+  String get matrixCopyAction => 'Использовать копию из Matrix';
+
+  @override
+  String get matrixCopyInfo =>
+      'Выберите файл, уже скачанный в Matrix. Conest проверит его на этом устройстве и при необходимости скачает недостающие части из других разрешённых источников.';
+
+  @override
+  String get matrixCopyEmpty =>
+      'В загруженных на устройство чатах Matrix подходящих файлов нет.';
+
+  @override
+  String get matrixCopyUnavailable =>
+      'Не удалось проверить эту копию. Выберите другой файл или скачайте обычным способом.';
+
+  @override
+  String get matrixCopyConfirm => 'Проверить и скачать';
 }

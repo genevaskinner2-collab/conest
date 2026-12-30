@@ -26,9 +26,9 @@ class _MessageContextScreen extends StatefulWidget {
   const _MessageContextScreen({
     required this.view,
     required this.stillCurrent,
-    required this.playback,
+    required this.controller,
   });
-  final VoiceMessageService Function() playback;
+  final MessengerController controller;
   final TelegramMessageContext view;
   final bool Function() stillCurrent;
 
@@ -112,14 +112,68 @@ class _MessageContextScreenState extends State<_MessageContextScreen> {
       _usingMedia = true;
       _mediaError = null;
     });
-    final selected = await media.select(
-      row,
-      file,
-      video: TelegramVideoScreen.supported,
-      audio: TelegramAudio.supported,
-      stillCurrent: _visible,
-    );
+    final document = row.content.kind == TgContentKind.document;
+    final owner = widget.controller;
+    final name = row.content.file?.name;
+    bool ownsSelection() =>
+        _active &&
+        (!document ||
+            owner.telegram.ownsClient(view.client) &&
+                identical(media.fileFor(row, video: false), file));
+    bool active() => _visible() && ownsSelection();
+    TgMessage? held;
     try {
+      if (!active()) return;
+      if (file.downloading) {
+        final stopped = await media.stop(row, file, stillCurrent: active);
+        if (!stopped && active()) setState(() => _mediaError = row.id);
+        return;
+      }
+      if (document && file.downloaded) {
+        if (name == null || !TelegramDocument.historyName(name)) return;
+        final labels = l10nOf(context);
+        final allowed = await showDialog<bool>(
+          context: context,
+          builder: (context) => ListenableBuilder(
+            listenable: owner.telegram,
+            builder: (context, _) => !ownsSelection()
+                ? AlertDialog(title: Text(labels.uiUnavailable2C9C1F))
+                : AlertDialog(
+                    title: Text(labels.telegramOpenExternal),
+                    content: SingleChildScrollView(child: Text(name)),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(context, false),
+                        child: Text(labels.actionCancel),
+                      ),
+                      FilledButton.icon(
+                        key: const ValueKey(
+                          'telegram-history-external-confirm',
+                        ),
+                        icon: const Icon(Icons.open_in_new),
+                        onPressed: () => Navigator.pop(context, true),
+                        label: Text(labels.uiOpenCF9B77),
+                      ),
+                    ],
+                  ),
+          ),
+        );
+        if (allowed != true || !active()) return;
+      }
+      final selected = held = await media.select(
+        row,
+        file,
+        video: TelegramVideoScreen.supported,
+        audio: TelegramAudio.supported,
+        reserve:
+            !document ||
+            file.downloaded ||
+            owner.identity?.connectivity.storageReserveEnabled != false,
+        // A download can finish in updateFile before its request returns.
+        // Selection identity is checked before dispatch inside select.
+        stillCurrent: () =>
+            _visible() && (!document || owner.telegram.ownsClient(view.client)),
+      );
       if (!_visible()) return;
       if (selected == null) {
         setState(() => _mediaError = row.id);
@@ -129,6 +183,20 @@ class _MessageContextScreenState extends State<_MessageContextScreen> {
       if (file.path == null || path == null) return;
       bool current() => _active && media.presenting(selected);
       if (!mounted || !current()) return;
+      if (document) {
+        bool canOpen() =>
+            current() && active() && view.chat.access(selected).external;
+        final ok = await _openTelegramDocument(
+          owner,
+          view.client,
+          selected.content.file!,
+          path,
+          canOpen,
+          history: true,
+        );
+        if (!ok && canOpen()) setState(() => _mediaError = row.id);
+        return;
+      }
       final root = view.client.filesDirectory;
       await Navigator.of(context).push<void>(
         MaterialPageRoute(
@@ -160,7 +228,8 @@ class _MessageContextScreenState extends State<_MessageContextScreen> {
                                   root: root,
                                   music: music,
                                   opened: () => media.presented(selected),
-                                  service: widget.playback,
+                                  service: () =>
+                                      widget.controller.voiceMessageService,
                                   current: () =>
                                       current() &&
                                       context.mounted &&
@@ -191,7 +260,7 @@ class _MessageContextScreenState extends State<_MessageContextScreen> {
         ),
       );
     } finally {
-      if (selected != null) media.release(selected);
+      if (held != null) media.release(held);
       if (mounted) setState(() => _usingMedia = false);
     }
   }
@@ -228,19 +297,23 @@ class _MessageContextScreenState extends State<_MessageContextScreen> {
             ? null
             : IconButton(
                 key: ValueKey('telegram-context-file-${row.id}'),
-                tooltip: file.downloaded
+                tooltip: file.downloading
+                    ? l10n.telegramStopDownload
+                    : file.downloaded
                     ? l10n.uiOpenCF9B77
                     : l10n.telegramDownload,
                 icon: Icon(
                   file.downloading
-                      ? Icons.downloading
+                      ? Icons.stop_circle_outlined
                       : !file.downloaded
                       ? Icons.download_outlined
+                      : row.content.kind == TgContentKind.document
+                      ? Icons.open_in_new
                       : row.content.kind == TgContentKind.photo
                       ? Icons.photo_outlined
                       : Icons.play_circle_outline,
                 ),
-                onPressed: _loading || _usingMedia || file.downloading
+                onPressed: _loading || _usingMedia
                     ? null
                     : () => _useMedia(row, file),
               ),
@@ -271,7 +344,9 @@ class _MessageContextScreenState extends State<_MessageContextScreen> {
       ),
       body: Column(
         children: [
-          if (_loading || _usingMedia)
+          // Keep the action locked, but do not animate underneath a
+          // document confirmation or another covering route.
+          if ((_loading || _usingMedia) && allContainingRoutesCurrent(context))
             const LinearProgressIndicator()
           else if (_failed && view.missingDate)
             Padding(

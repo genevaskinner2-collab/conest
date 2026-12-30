@@ -1,7 +1,8 @@
 import 'dart:io';
 import 'package:conest/src/contact_core.dart';
 import 'package:conest/src/contact_inbox.dart';
-import 'package:conest/src/models.dart' show HeldEnvelope;
+import 'package:conest/src/models.dart'
+    show ContactRemovalTombstone, HeldEnvelope, VaultSnapshot;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -31,6 +32,46 @@ void main() {
     for (final (offset, count) in [(0, -1), (-1, 1), (4100, 1), (19, 20)]) {
       expect(() => ContactCore.project(offset, count, false), throwsArgumentError);
     }
+  });
+
+  test('contact refusal snapshots retain only an owned immutable map', () {
+    final marker = ContactRemovalTombstone(
+      deviceId: 'old',
+      removedAt: DateTime.utc(2026, 12, 29),
+    );
+    final source = {'old': marker};
+    final image = VaultSnapshot.empty().copyWith(contactRemovalTombstones: source);
+    final held = image.contactRemovalTombstones;
+    source.clear();
+    expect(held['old'], same(marker));
+    expect(held.clear, throwsUnsupportedError);
+    expect(image.copyWith().contactRemovalTombstones, same(held));
+    source['new'] = ContactRemovalTombstone(
+      deviceId: 'new',
+      removedAt: marker.removedAt,
+    );
+    final replacement = image.copyWith(contactRemovalTombstones: source);
+    expect(replacement.contactRemovalTombstones, isNot(same(held)));
+    expect(held.keys, ['old']);
+    expect(VaultSnapshot.fromJson(replacement.toJson()).contactRemovalTombstones.keys,
+        ['new']);
+  });
+
+  test('negotiated contacts leave spare rows to visible withdrawals', () {
+    final expected = Platform.environment['CONEST_CONTACT_WITHDRAWALS_NATIVE'];
+    if (expected != null) expect(ContactCore.nativeWithdrawals, expected == '1');
+    expect(ContactCore.project(0, 19, true, withdrawals: 2),
+        (live: 19, skip: 0, take: 1, terminal: false));
+    expect(ContactCore.project(20, 19, true, withdrawals: 2),
+        (live: 0, skip: 1, take: 1, terminal: true));
+    expect(ContactCore.project(4100, 4, true, withdrawals: 4097),
+        (live: 0, skip: 4096, take: 1, terminal: true));
+    expect(ContactCore.project(8180, 0, true, withdrawals: 10000),
+        (live: 0, skip: 8180, take: 12, terminal: true));
+    expect(ContactCore.project(8180, 4097, true, withdrawals: 4100),
+        (live: 0, skip: 4084, take: 12, terminal: true));
+    expect(() => ContactCore.project(0, 1, false, withdrawals: 2), throwsArgumentError);
+    expect(() => ContactCore.project(0, 1, true, withdrawals: -1), throwsArgumentError);
   });
 
   test('partial contact repair requires matching receipts and rate debits', () {

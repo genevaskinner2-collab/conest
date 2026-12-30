@@ -11,9 +11,13 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart' as path_provider;
 
+import 'conversation_batches.dart';
 import 'conversation_broadcast_plan.dart';
+import 'conversation_call_plan.dart';
 import 'conversation_flights.dart';
+import 'conversation_inbound.dart';
 import 'conversation_json.dart';
+import 'conversation_saves.dart';
 import 'conversation_search.dart' show searchTimeline;
 import 'crypto_service.dart';
 import 'history_core.dart';
@@ -98,6 +102,9 @@ import 'matrix_carrier.dart';
 import 'matrix_client.dart';
 import 'matrix_native.dart';
 import 'matrix_service.dart';
+import 'matrix_media.dart';
+import 'matrix_timeline.dart' show MatrixItemKind;
+import 'verified_cache_file.dart';
 import 'email/carrier_mail.dart';
 import 'email/mail_socket.dart';
 import 'email_carrier.dart';
@@ -255,6 +262,9 @@ part 'conversation_parked.dart';
 part 'conversation_flight_dispatch.dart';
 part 'conversation_join.dart';
 part 'conversation_incoming.dart';
+part 'conversation_calls.dart';
+part 'conversation_batch_dispatch.dart';
+part 'conversation_envelope.dart';
 part 'conversation_trace.dart';
 part 'conversation_group_incoming.dart';
 part 'conversation_outgoing.dart';
@@ -268,7 +278,9 @@ part 'conversation_reactions.dart';
 part 'conversation_notices.dart';
 part 'conversation_lobby.dart';
 part 'conversation_settings.dart';
+part 'conversation_persistence.dart';
 part 'conversation_text_retry.dart';
+part 'conversation_route_tests.dart';
 part 'delta_attachments_controller.dart';
 part 'forward_broker.dart';
 part 'own_mesh/holder_controller.dart';
@@ -286,6 +298,8 @@ part 'transfer/attachment_delivery.dart';
 part 'transfer/file_providers/direct_email_block.dart';
 part 'transfer/file_providers/relay_provider.dart';
 part 'transfer/file_providers/provider_controller.dart';
+part 'transfer/file_providers/matrix_cache_controller.dart';
+part 'transfer/file_providers/matrix_reuse.dart';
 part 'transfer/file_providers/retained_email_cleanup.dart';
 part 'transfer/file_providers/retained_email_scheduler.dart';
 part 'transfer/file_providers/group_recipient.dart';
@@ -1035,6 +1049,7 @@ class MessengerController extends ChangeNotifier {
     _applyAndroidBackgroundPreference();
     _resumeFileRoutes();
     _resumeGroupAnnouncements();
+    _resumePendingJoins();
     if (_contactApprovalOwner != null) _resumeFileCheckpoints();
     for (final contact in _snapshot.contacts) {
       _pumpOutboundQueue(contact);
@@ -1105,21 +1120,11 @@ class MessengerController extends ChangeNotifier {
   _MailboxRoutes? _mailboxes;
   bool get _longPollRunning => _longPollSlots.isNotEmpty;
 
-  // Reference count: while > 0, `notifyListeners` defers and sets the
-  // pending flag instead of dispatching. The last `_processEnvelopes` to
-  // exit (depth → 0) flushes one combined notify. Reference counting
-  // (rather than a capture/restore boolean) is safe for *parallel/over-
-  // lapping* calls — long-poll, pollNow, and _handleLocalEnvelopeStored
-  // all run concurrent _processEnvelopes futures, and the old capture/
-  // restore left the deferred flag permanently `true` whenever an outer
-  // call finished before its overlapping inner call (a5b93fe regression).
-  int _notificationsDeferredDepth = 0;
-  bool _deferredNotificationPending = false;
-  bool _conversationMutationPending = false;
-  Timer? _deferredNotificationTimer;
-  static const Duration _deferredNotificationInterval = Duration(
-    milliseconds: 250,
-  );
+  late var _inboxBatches = EnvelopeBatches(_pulseConversations);
+  int get _notificationsDeferredDepth => _inboxBatches.depth;
+  bool get _deferredNotificationPending => _inboxBatches.pending;
+  void _publishEnvelopeShell() => super.notifyListeners();
+
   // True after `dispose()` returns. Late-firing Timers and async
   // continuations that try to call notifyListeners would otherwise hit
   // ChangeNotifier's debug assertion ("used after being disposed");
@@ -1317,9 +1322,8 @@ class MessengerController extends ChangeNotifier {
   DateTime? _lastPairingBeaconSentAt;
   DateTime? _runtimeActiveUntil;
   DateTime? _nextScheduledPollAt;
-  Timer? _pendingSaveTimer;
+  var _snapshotSaves = SnapshotSaves(_saveDebounceWindow);
   final _activeSnapshotWrites = <Future<void>>{};
-  Completer<void>? _pendingSaveCompleter;
   int _vaultSaveCount = 0;
   DateTime? _lastVaultSaveAt;
   int _fetchCallCount = 0;
@@ -1917,6 +1921,7 @@ class MessengerController extends ChangeNotifier {
       _retiredVoiceMedia = _voiceCallService;
     }
     unawaited(_voiceCallService?.dispose());
+    final voiceOwner = _directInboxOwner;
     _voiceCallService = VoiceCallService(
       localDeviceId: me.deviceId,
       transport: _ControllerVoiceCallTransport(this),
@@ -1925,7 +1930,9 @@ class MessengerController extends ChangeNotifier {
       terminalCallIds: _snapshot.voiceCallSummaries.map(
         (summary) => summary.callId,
       ),
-      onTerminal: _persistVoiceCallSummary,
+      onTerminal: (summary) => identical(voiceOwner, _directInboxOwner)
+          ? _persistVoiceCallSummary(summary)
+          : Future<void>.value(),
       noiseSuppressionEnabled: me.voiceNoiseSuppressionEnabled,
       pushToTalkMuted: () =>
           voiceSettings.inputMode == VoiceInputMode.pushToTalk &&
@@ -2092,60 +2099,6 @@ class MessengerController extends ChangeNotifier {
     await _saveSnapshotSilently(notify: false);
   }
 
-  Future<void> _sendVoiceCallSignal(VoiceCallSignal signal) async {
-    final me = _requireIdentity();
-    if (signal.senderDeviceId != me.deviceId ||
-        signal.recipientDeviceId == me.deviceId) {
-      throw StateError('Invalid local voice-call signal identity.');
-    }
-    final contact = _contactByDeviceId(signal.recipientDeviceId);
-    if (contact == null || !contact.canSendOutbound) {
-      throw StateError('Voice calls require an approved contact.');
-    }
-    if (signal.action == 'invite' && me.experimentalVoiceCallsEnabled != true) {
-      throw StateError(
-        'Experimental voice calls are off. Enable them in Settings to call.',
-      );
-    }
-    if (signal.action == 'invite' &&
-        !_canUseIrohForContact(contact, asleepOk: true)) {
-      throw StateError(
-        'Voice calls require Iroh to be enabled for this contact.',
-      );
-    }
-    if (signal.action == 'invite' &&
-        (contact.featureCapabilityVersion < 1 ||
-            !contact.featureCapabilities.contains(
-              ApplicationCapability.voiceCallsV1,
-            ))) {
-      unawaited(
-        _sendReciprocalContactExchange(
-          contact,
-          recipientKnowsIdentity: true,
-          requestPeerCapabilities: true,
-        ),
-      );
-      throw StateError(
-        'This contact has not confirmed voice-call support. Both devices need a compatible Conest build; retry after their profile updates.',
-      );
-    }
-    // The call's media goes over Iroh: it comes up with the signal.
-    await _cold.wakeFor([
-      TransportKind.iroh.name,
-    ], linger: const Duration(minutes: 2));
-    await _enqueueAndDeliverEnvelope(
-      contact: contact,
-      payload: QueuedEnvelopePayload(
-        kind: 'voice_call_signal',
-        messageId: _randomId('call'),
-        conversationId: _crypto.conversationIdFor(contact.deviceId),
-        plaintext: await _voiceCallSignalPlaintext(signal, contact),
-        createdAt: _now().toUtc(),
-      ),
-      kind: PendingAckKind.voiceCallSignal,
-    );
-  }
-
   Future<void> _sendVoiceCallAudioFrame(Uint8List frame) async {
     final service = _voiceCallService;
     final session = service?.active;
@@ -2307,13 +2260,17 @@ class MessengerController extends ChangeNotifier {
   /// secret, so call audio is not protected by the static pairwise key.
   Future<String> _voiceCallSignalPlaintext(
     VoiceCallSignal signal,
-    ContactRecord contact,
-  ) async {
+    ContactRecord contact, {
+    bool Function()? stillCurrent,
+  }) async {
     final json = signal.toJson();
     final sessions = _ratchet;
     if (signal.action == 'invite' &&
         sessions != null &&
         await sessions.hasSession(ratchetPeerId(contact))) {
+      if (stillCurrent?.call() == false) {
+        throw StateError('Call invitation was retired.');
+      }
       final random = Random.secure();
       final secret = List<int>.generate(32, (_) => random.nextInt(256));
       _rememberVoiceCallMediaSecret(signal.callId, secret);
@@ -5311,6 +5268,7 @@ class MessengerController extends ChangeNotifier {
   final Map<String, Timer> _groupDeputyTimers = {};
   Duration _deputyDelay = const Duration(minutes: 10);
   final Set<String> _replayingSiblings = {};
+  final _siblingReplay = _SiblingReplay();
   final Map<String, _GroupJoin> _pendingJoins = {};
   final Map<String, _GroupJoin> _joining = {};
   final Map<String, String> _announcedFor = {};
@@ -5737,6 +5695,7 @@ class MessengerController extends ChangeNotifier {
               prior.publicKeyBase64 != next.publicKeyBase64 ||
               prior.signingPublicKeyBase64 != next.signingPublicKeyBase64);
       if (replacing) {
+        _retireSnapshotSaves();
         _limiters.close();
         _retireInboxAndSyncBatches();
       }
@@ -14139,6 +14098,7 @@ class MessengerController extends ChangeNotifier {
     _portPreference = null;
     _retireLink();
     _contactApprovalGeneration = Object();
+    _retireSnapshotSaves();
     _contactApprovalResets++;
     _discordService?.retireProfile();
     _contactApprovalOwner = null;
@@ -14241,9 +14201,6 @@ class MessengerController extends ChangeNotifier {
     _pollTimer?.cancel();
     _pollTimer = null;
     _nextScheduledPollAt = null;
-    _pendingSaveTimer?.cancel();
-    _pendingSaveTimer = null;
-    _pendingSaveCompleter = null;
     const platformCallTimeout = Duration(seconds: 2);
     await _platformBridge
         .setAndroidBackgroundRuntimeEnabled(false)
@@ -14468,6 +14425,7 @@ class MessengerController extends ChangeNotifier {
     }
     _digestCache = null;
     _retireInboxAndSyncBatches();
+    _retireSnapshotSaves();
     final publishedGeneration = _contactApprovalGeneration = Object();
     _openedVaultGeneration = publishedGeneration;
     _contactApprovalOwner = Object();
@@ -20890,27 +20848,12 @@ class MessengerController extends ChangeNotifier {
       _reconsiderRelayPolls();
     }
     if (_notificationsDeferredDepth > 0) {
-      _deferredNotificationPending = true;
-      _scheduleDeferredNotificationFlush();
+      _inboxBatches.defer();
       return;
     }
     ActivityCounters.instance.noteNotification();
     super.notifyListeners();
     _scheduleTransferForegroundSync();
-  }
-
-  void _scheduleDeferredNotificationFlush() {
-    if (_disposed || _deferredNotificationTimer?.isActive == true) return;
-    _deferredNotificationTimer = Timer(_deferredNotificationInterval, () {
-      _deferredNotificationTimer = null;
-      if (_disposed || !_deferredNotificationPending) return;
-      _deferredNotificationPending = false;
-      _conversationMutationPending = false;
-      // Long relay batches may contain slow attachment or receipt work.
-      // Refresh chat views without rebuilding MaterialApp and the full shell;
-      // byte progress has its own notifier.
-      conversationRevision.value++;
-    });
   }
 
   void _scheduleTransferForegroundSync() {
@@ -20975,75 +20918,6 @@ class MessengerController extends ChangeNotifier {
       route: route,
     );
     return outcome.processed;
-  }
-
-  Future<_EnvelopeProcessingOutcome> _processEnvelopeBatch(
-    List<RelayEnvelope> envelopes, {
-    PeerRouteKind ingressKind = PeerRouteKind.relay,
-    required bool failOnProcessingError,
-    bool callerSavesBeforeAck = false,
-    MessageRoute? route,
-  }) async {
-    _notificationsDeferredDepth++;
-    var outcome = const _EnvelopeProcessingOutcome();
-    final handling = Stopwatch()..start();
-    try {
-      // The route rides in the zone: batches overlap, and the messages it
-      // marks are created deep inside processing.
-      outcome = await runZoned(
-        () => _measureEnvelopeStage(
-          EnvelopeStage.batchDispatch,
-          () => _processEnvelopesInternal(envelopes, ingressKind),
-        ),
-        zoneValues: {_ingressRouteKey: route},
-      );
-    } finally {
-      // How long the app itself took with a batch that held messages (not
-      // file pieces): the release gate watches it.
-      if (_needsEnvelopeDurability(envelopes)) {
-        envelopeHandling.add(handling.elapsedMicroseconds);
-      }
-      // Conversation upserts and state changes mark this batch dirty. Flush
-      // them once here; transfer progress alone does not rebuild the shell.
-      _notificationsDeferredDepth--;
-      if (_notificationsDeferredDepth == 0 && _deferredNotificationPending) {
-        _deferredNotificationTimer?.cancel();
-        _deferredNotificationTimer = null;
-        _deferredNotificationPending = false;
-        final refreshConversations = _conversationMutationPending;
-        _conversationMutationPending = false;
-        if (!_disposed) super.notifyListeners();
-        if (!_disposed && refreshConversations) conversationRevision.value++;
-        _scheduleTransferForegroundSync();
-      }
-    }
-    // Leased text batches already have one mandatory save in the caller.
-    // Transfer-only batches normally skip it, but a held copy needs it too.
-    if (outcome.parked > 0 &&
-        !(callerSavesBeforeAck && _needsEnvelopeDurability(envelopes))) {
-      if (_disposed) {
-        if (failOnProcessingError) throw StateError('Inbox closed before save.');
-        return outcome;
-      }
-      // What this batch parked is on disk before its lease is acknowledged;
-      // if the save fails the lease is kept (the batch fails) and the relay
-      // hands the envelopes out again.
-      try {
-        await _measureEnvelopeStage(
-          EnvelopeStage.parkedSave,
-          () => _saveSnapshotSilently(notify: false),
-        );
-      } catch (error) {
-        recordError('vault', 'Parked envelopes not saved: $error');
-        if (failOnProcessingError) rethrow;
-      }
-    }
-    if (failOnProcessingError && outcome.failed > 0) {
-      throw StateError(
-        '${outcome.failed} relay envelope(s) failed during processing.',
-      );
-    }
-    return outcome;
   }
 
   /// How long the app took to handle each batch of incoming messages, in
@@ -21135,6 +21009,12 @@ class MessengerController extends ChangeNotifier {
     var parked = 0;
     var contended = false;
     final flights = _inFlightEnvelopeIds;
+    void markSeen(String id) {
+      if (identical(flights, _inFlightEnvelopeIds) && !_historyInactive) {
+        _markSeen(id);
+      }
+    }
+
     final lobbyOwner = appModeOwner;
     final lobbyNetwork = _lanGeneration;
     final orderedEnvelopes = _orderForProcessing(envelopes);
@@ -21211,7 +21091,7 @@ class MessengerController extends ChangeNotifier {
       var refusedDirect = false;
       try {
         if (_locallyDeletedMessageIds.contains(envelope.messageId)) {
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           // Deleted here (maybe a copy another own device passed on): its
           // sender still learns it arrived, or would send it again.
           if (envelope.kind == 'direct_message') {
@@ -21277,7 +21157,7 @@ class MessengerController extends ChangeNotifier {
             EnvelopeSampleKind.ack,
             () => _handleAck(envelope),
           );
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
@@ -21289,7 +21169,7 @@ class MessengerController extends ChangeNotifier {
           );
           try {
             if (await _handleContactExchange(envelope, timing)) {
-              _markSeen(envelope.messageId);
+              markSeen(envelope.messageId);
             }
           } finally {
             timing?.finish();
@@ -21299,13 +21179,13 @@ class MessengerController extends ChangeNotifier {
 
         if (envelope.kind == _ratchetBundleKind) {
           await _handleRatchetBundle(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'ratchet_bulk_key') {
           await _handleRatchetBulkKey(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
@@ -21323,13 +21203,13 @@ class MessengerController extends ChangeNotifier {
               reportFailure: known ?? true,
             );
           }
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'route_update') {
           if (await _handleRouteUpdate(envelope)) {
-            _markSeen(envelope.messageId);
+            markSeen(envelope.messageId);
           }
           continue;
         }
@@ -21340,7 +21220,7 @@ class MessengerController extends ChangeNotifier {
           final owner = _forwards;
           if (await _handleForwardRequest(envelope) &&
               identical(owner, _forwards)) {
-            _markSeen(envelope.messageId);
+            markSeen(envelope.messageId);
           }
           continue;
         }
@@ -21355,7 +21235,7 @@ class MessengerController extends ChangeNotifier {
         if (envelope.kind == 'group_membership') {
           await _handleGroupMembership(envelope);
           _rememberMessageDigest(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
@@ -21366,7 +21246,7 @@ class MessengerController extends ChangeNotifier {
             refusedDirect = true;
             continue;
           }
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
@@ -21377,7 +21257,7 @@ class MessengerController extends ChangeNotifier {
             refusedDirect = true;
             continue;
           }
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
@@ -21389,19 +21269,19 @@ class MessengerController extends ChangeNotifier {
             EnvelopeSampleKind.groupCall,
             () => _handleGroupCallSignal(envelope),
           );
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'group_file_part') {
           await _handleGroupFilePart(envelope, ingressKind);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'group_history') {
           await _handleGroupHistory(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
@@ -21416,13 +21296,13 @@ class MessengerController extends ChangeNotifier {
           if (publication == _GroupPublication.accepted) {
             _rememberMessageDigest(envelope);
           }
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'contact_remove') {
           await _handleContactRemoval(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
@@ -21442,13 +21322,13 @@ class MessengerController extends ChangeNotifier {
           } else {
             await _handleAttachmentEnvelope(envelope);
           }
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'message_edit') {
           if (await _handleMessageEdit(envelope, ingressKind)) {
-            _markSeen(envelope.messageId);
+            markSeen(envelope.messageId);
           }
           continue;
         }
@@ -21460,7 +21340,7 @@ class MessengerController extends ChangeNotifier {
             refusedDirect = true;
             continue;
           }
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
@@ -21469,7 +21349,7 @@ class MessengerController extends ChangeNotifier {
           // Keep an out-of-order reaction eligible for replay until its
           // target message is present. Once applied, the normal seen ledger
           // gives it the same exactly-once behavior as other controls.
-          if (applied) _markSeen(envelope.messageId);
+          if (applied) markSeen(envelope.messageId);
           continue;
         }
 
@@ -21479,19 +21359,19 @@ class MessengerController extends ChangeNotifier {
         // identity, ingress-policy, decryption, and deduplication checks.
         if (envelope.kind == 'debug_probe') {
           await _handleDebugProbe(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'route_probe') {
           await _handleRouteProbe(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'account_link') {
           await _handleAccountLink(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
@@ -21499,62 +21379,67 @@ class MessengerController extends ChangeNotifier {
           final generation = _contactApprovalGeneration;
           await _handleAccountSync(envelope);
           if (!_disposed && identical(generation, _contactApprovalGeneration)) {
-            _markSeen(envelope.messageId);
+            markSeen(envelope.messageId);
           }
           continue;
         }
 
         if (envelope.kind == 'debug_transport_test') {
           await _handleDebugTransportTest(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'route_probe_reply') {
           await _handleRouteProbeReply(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'debug_probe_ack') {
           await _handleDebugAcknowledgement(envelope, twoWay: false);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'debug_two_way_message') {
           await _handleDebugTwoWayMessage(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'debug_two_way_reply') {
           await _handleDebugAcknowledgement(envelope, twoWay: true);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'debug_file_test_probe') {
           await _handleDebugFileTestProbe(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'debug_file_test_probe_ack') {
           await _handleDebugFileTestProbeAck(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'debug_file_test_result') {
           await _handleDebugFileTestResult(envelope);
-          _markSeen(envelope.messageId);
+          markSeen(envelope.messageId);
           continue;
         }
 
         if (envelope.kind == 'voice_call_signal') {
-          await _handleVoiceCallSignal(envelope);
-          _markSeen(envelope.messageId);
+          final owner = _directInboxOwner;
+          await _handleVoiceCallSignal(envelope, ingressKind);
+          if (_directInboxCurrent(owner, envelope)) {
+            markSeen(envelope.messageId);
+          } else {
+            refusedDirect = true;
+          }
           continue;
         }
 
@@ -21652,7 +21537,7 @@ class MessengerController extends ChangeNotifier {
           continue;
         }
         _rememberMessageDigest(envelope);
-        _markSeen(envelope.messageId);
+        markSeen(envelope.messageId);
       } catch (error) {
         // A copy no session can read does not become readable by being
         // fetched again; the sender's session reset sends it afresh. Held,
@@ -21661,7 +21546,12 @@ class MessengerController extends ChangeNotifier {
         if (error is _SiblingNotKnownYet) {
           // Kept on this device (the lease goes) and read again when the
           // account's list arrives.
-          if (_parkSiblingEnvelope(envelope)) parked++;
+          if (_parkSiblingEnvelope(
+            envelope,
+            lanIngress: ingressKind == PeerRouteKind.lan,
+          )) {
+            parked++;
+          }
         } else if (_canBecomeReadable(error)) {
           // A pre-key message ahead of its bundle, or one from a peer we hold
           // no session with: kept here, not on the relay's lease, and read
@@ -21757,291 +21647,10 @@ class MessengerController extends ChangeNotifier {
     return text.length <= maxLength ? text : '${text.substring(0, maxLength)}…';
   }
 
-  bool _isValidInboundEnvelope(RelayEnvelope envelope) {
-    final me = _snapshot.identity;
-    if (me == null) return false;
-    bool bounded(String value, int max) =>
-        value.isNotEmpty &&
-        value.length <= max &&
-        !RegExp(r'[\x00-\x1f\x7f]').hasMatch(value);
-    if (!bounded(envelope.kind, 64) ||
-        !bounded(envelope.messageId, 160) ||
-        !bounded(envelope.conversationId, 256) ||
-        !bounded(envelope.senderAccountId, 160) ||
-        !bounded(envelope.senderDeviceId, 160) ||
-        !bounded(envelope.recipientDeviceId, 160)) {
-      return false;
-    }
-    final now = _now().toUtc();
-    final createdAt = envelope.createdAt.toUtc();
-    if (createdAt.isAfter(now.add(const Duration(days: 1))) ||
-        createdAt.isBefore(now.subtract(const Duration(days: 30)))) {
-      return false;
-    }
-    if (envelope.kind == 'lan_lobby_message') {
-      return _validLobbyEnvelope(envelope, me);
-    }
-    if (envelope.recipientDeviceId != me.deviceId ||
-        envelope.senderDeviceId == me.deviceId) {
-      return false;
-    }
-    if (envelope.protocolVersion == 1 && envelope.kind == 'account_link') {
-      // Linking a device: sealed with the link secret, checked by the
-      // handler, and only read while a link is under way.
-      final payload = envelope.payloadBase64;
-      return payload != null &&
-          payload.length <= maxLinkMessageBytes * 2 &&
-          (_linkAsNew != null || _linkAsExisting != null);
-    }
-    if (envelope.protocolVersion == 1) {
-      // Known contacts may ask again (a lost acceptance, a removal they
-      // never heard of): the handler checks the request against the keys
-      // pinned for them.
-      if (envelope.kind != 'contact_exchange' ||
-          envelope.payloadBase64 == null) {
-        return false;
-      }
-      try {
-        return base64Decode(envelope.payloadBase64!).length <=
-            _maxBootstrapPayloadBytes;
-      } catch (_) {
-        return false;
-      }
-    }
-    if (envelope.protocolVersion == 3) {
-      final ciphertext = envelope.ciphertextBase64;
-      if (_ratchet == null ||
-          !ratchetedEnvelopeKinds.contains(envelope.kind) ||
-          (envelope.ratchetType != 0 && envelope.ratchetType != 1) ||
-          envelope.payloadBase64 != null ||
-          envelope.nonceBase64 != null ||
-          envelope.macBase64 != null ||
-          ciphertext == null) {
-        return false;
-      }
-      try {
-        return base64Decode(ciphertext).length <=
-            _maxEncryptedEnvelopeCiphertextBytes;
-      } catch (_) {
-        return false;
-      }
-    }
-    if (envelope.protocolVersion != 2 ||
-        !_v2PairwiseKinds.contains(envelope.kind) ||
-        envelope.payloadBase64 != null ||
-        envelope.nonceBase64 == null ||
-        envelope.ciphertextBase64 == null ||
-        envelope.macBase64 == null) {
-      return false;
-    }
-    try {
-      return base64Decode(envelope.nonceBase64!).length == 12 &&
-          base64Decode(envelope.macBase64!).length == 16 &&
-          base64Decode(envelope.ciphertextBase64!).length <=
-              _maxEncryptedEnvelopeCiphertextBytes;
-    } catch (_) {
-      return false;
-    }
-  }
-
   @visibleForTesting
   Future<void> Function(RelayEnvelope)? afterGroupReceiptDecryptionForTesting;
 
-  /// Replies that handlers owe go out after the handler, not inside it: a
-  /// carrier's turn (seconds behind a burst) must never hold the processing
-  /// of what arrived. At most 64 wait; what is dropped here is sent again by
-  /// the peer's own retry (membership, exchange, call, session).
-  int _afterProcessingPending = 0;
-
-  void _afterProcessing(String what, Future<void> Function() send) {
-    if (_disposed) return;
-    if (_afterProcessingPending >= 64) {
-      appendDebugLog('$what not sent: too many replies waiting.');
-      return;
-    }
-    _afterProcessingPending++;
-    unawaited(() async {
-      try {
-        await send();
-      } catch (error) {
-        if (!_disposed) appendDebugLog('$what not sent: $error');
-      } finally {
-        _afterProcessingPending--;
-      }
-    }());
-  }
-
-  Future<void> _handleVoiceCallSignal(RelayEnvelope envelope) async {
-    final service = _voiceCallService;
-    final contact = _contactByDeviceId(envelope.senderDeviceId);
-    if (service == null ||
-        contact == null ||
-        contact.ownDevice ||
-        !contact.canSendOutbound) {
-      return;
-    }
-    if (envelope.conversationId !=
-        _crypto.conversationIdFor(contact.deviceId)) {
-      return;
-    }
-    final decoded = await _crypto.decryptMessage(
-      contact: contact,
-      envelope: envelope,
-    );
-    final value = jsonDecode(decoded);
-    if (value is! Map<String, dynamic>) return;
-    final signal = VoiceCallSignal.fromJson(value);
-    if (signal.senderDeviceId != contact.deviceId ||
-        signal.recipientDeviceId != identity?.deviceId) {
-      return;
-    }
-    final mediaSecret = value['mediaSecret'];
-    if (signal.action == 'invite' && mediaSecret is String) {
-      final List<int> secret;
-      try {
-        secret = base64Decode(mediaSecret);
-      } on FormatException {
-        return;
-      }
-      if (secret.length != 32) return;
-      _rememberVoiceCallMediaSecret(signal.callId, secret);
-    }
-    if (signal.action == 'invite') {
-      // A call to a cold device: Iroh comes up for its media, without
-      // holding up what else arrived.
-      unawaited(
-        _cold
-            .wakeFor([
-              TransportKind.iroh.name,
-            ], linger: const Duration(minutes: 2))
-            .catchError((Object _) {}),
-      );
-    }
-    if (signal.action == 'invite' &&
-        identity?.experimentalVoiceCallsEnabled != true) {
-      final me = identity;
-      if (me != null) {
-        _afterProcessing(
-          'Call busy reply',
-          () => _sendVoiceCallSignal(
-            VoiceCallSignal(
-              callId: signal.callId,
-              action: 'busy',
-              senderDeviceId: me.deviceId,
-              recipientDeviceId: contact.deviceId,
-              issuedAt: _now().toUtc(),
-            ),
-          ),
-        );
-      }
-      await _sendAck(contact: contact, envelope: envelope);
-      return;
-    }
-    if (signal.action == 'invite' &&
-        !_canUseIrohForContact(contact, asleepOk: true)) {
-      final me = identity;
-      if (me != null) {
-        _afterProcessing(
-          'Call busy reply',
-          () => _sendVoiceCallSignal(
-            VoiceCallSignal(
-              callId: signal.callId,
-              action: 'busy',
-              senderDeviceId: me.deviceId,
-              recipientDeviceId: contact.deviceId,
-              issuedAt: _now().toUtc(),
-            ),
-          ),
-        );
-      }
-      await _sendAck(contact: contact, envelope: envelope);
-      return;
-    }
-    if (signal.action == 'invite' &&
-        (contact.featureCapabilityVersion < 1 ||
-            !contact.featureCapabilities.contains(
-              ApplicationCapability.voiceCallsV1,
-            ))) {
-      final me = identity;
-      unawaited(
-        _sendReciprocalContactExchange(
-          contact,
-          recipientKnowsIdentity: true,
-          requestPeerCapabilities: true,
-        ),
-      );
-      if (me != null) {
-        _afterProcessing(
-          'Call busy reply',
-          () => _sendVoiceCallSignal(
-            VoiceCallSignal(
-              callId: signal.callId,
-              action: 'busy',
-              senderDeviceId: me.deviceId,
-              recipientDeviceId: contact.deviceId,
-              issuedAt: _now(),
-            ),
-          ),
-        );
-      }
-      await _sendAck(contact: contact, envelope: envelope);
-      return;
-    }
-    final me = identity;
-    if (signal.action == 'invite' &&
-        !kIsWeb &&
-        Platform.isAndroid &&
-        !_appInForeground &&
-        me?.androidBackgroundCallsEnabled != true) {
-      if (me != null) {
-        _afterProcessing(
-          'Call busy reply',
-          () => _sendVoiceCallSignal(
-            VoiceCallSignal(
-              callId: signal.callId,
-              action: 'busy',
-              senderDeviceId: me.deviceId,
-              recipientDeviceId: contact.deviceId,
-              issuedAt: _now(),
-            ),
-          ),
-        );
-      }
-      await _sendAck(contact: contact, envelope: envelope);
-      return;
-    }
-    if (signal.action != 'invite' &&
-        (service.active?.callId != signal.callId ||
-            service.active?.peerDeviceId != contact.deviceId)) {
-      return;
-    }
-    switch (signal.action) {
-      case 'invite':
-        await service.receiveInvite(signal);
-      case 'accept':
-        await service.onAccepted(callId: signal.callId);
-      case 'busy':
-      case 'cancel':
-      case 'reject':
-      case 'hangup':
-        await service.endRemote(
-          reason: switch (signal.action) {
-            'busy' => 'Busy',
-            'cancel' => 'Remote canceled the call.',
-            'reject' => 'Call rejected.',
-            _ => 'Remote hang-up',
-          },
-        );
-      case 'mute':
-      case 'unmute':
-        // The remote mute state is informational; local capture remains
-        // governed by the media engine and local mute control.
-        break;
-      default:
-        return;
-    }
-    await _sendAck(contact: contact, envelope: envelope);
-  }
+  var _replyWindow = ConversationReplies();
 
   /// Receiver-side dispatcher for the five v0.3.2 attachment envelope
   /// kinds. The sender peer is looked up from `senderDeviceId` to derive
@@ -23404,6 +23013,7 @@ class MessengerController extends ChangeNotifier {
     // The source it came from, when not [sender] itself (a relay blob).
     BlockSource? via,
     bool Function()? providerCurrent,
+    _VerifiedCacheBlock? cacheBlock,
   }) async {
     final source = via ?? BlockSource.peer(sender.deviceId);
     final state = _inboundAttachments[attachmentId];
@@ -23419,9 +23029,12 @@ class MessengerController extends ChangeNotifier {
         index: index,
         packedBytes: packedBytes,
         expectedHash: expectedHash,
-        route: via?.route == SourceRoute.retained ? null : route ?? _ingressRoute,
+        route: via?.route == SourceRoute.retained
+            ? null
+            : route ?? _ingressRoute,
         via: via,
         providerCurrent: providerCurrent,
+        cacheBlock: cacheBlock,
       );
     } finally {
       _receivingAttachmentBlocks.remove(key);
@@ -23438,6 +23051,7 @@ class MessengerController extends ChangeNotifier {
     MessageRoute? route,
     BlockSource? via,
     bool Function()? providerCurrent,
+    _VerifiedCacheBlock? cacheBlock,
   }) async {
     if (attachmentId.isEmpty ||
         attachmentId.length > 160 ||
@@ -23466,7 +23080,8 @@ class MessengerController extends ChangeNotifier {
     }
     // Bind an own-device block to this exact authorization lifetime before
     // decrypting. A removed and re-linked peer may have the same keys.
-    bool sameTurn() => identical(turn, state.sources.requestTurn(index, source));
+    bool sameTurn() =>
+        identical(turn, state.sources.requestTurn(index, source));
     final own = sender.ownDevice && via == null;
     final owner = own ? identity : null;
     final cert = own ? accountDevices?.deviceFor(sender.deviceId) : null;
@@ -23477,10 +23092,13 @@ class MessengerController extends ChangeNotifier {
         cert != null &&
         _historyPeerCurrent(sender.deviceId, link) &&
         _historyDispatchCurrent(owner, sender, cert) &&
-        state.accepted && _ownTransferAllowed(state) &&
+        state.accepted &&
+        _ownTransferAllowed(state) &&
         identical(_inboundAttachments[attachmentId], state) &&
-        !state.paused && !state.finalizing &&
-        state.sources.contains(source) && sameTurn();
+        !state.paused &&
+        !state.finalizing &&
+        state.sources.contains(source) &&
+        sameTurn();
     if (own && (!authorized() || _quotaRate(true) == QuotaRate.held)) {
       state.cancelBlockRequest(index, source, turn);
       return;
@@ -23514,7 +23132,12 @@ class MessengerController extends ChangeNotifier {
       state.descriptor.chunkSize,
       state.descriptor.sizeBytes - offset,
     );
-    const authenticationTagLength = 16;
+    if (cacheBlock != null &&
+        (via?.route != SourceRoute.retained ||
+            !cacheBlock.matches(state, index, packedBytes, expectedHash))) {
+      return;
+    }
+    final authenticationTagLength = cacheBlock == null ? 16 : 0;
     if (packedBytes.length != expectedLength + authenticationTagLength) {
       await _sourceServedBadBlock(
         state,
@@ -23528,26 +23151,30 @@ class MessengerController extends ChangeNotifier {
     }
     final Uint8List bytes;
     try {
-      final key = base64Decode(state.descriptor.encryptionKeyBase64);
-      final nonce = state.blockHeader.nonce(index);
-      final aad = state.blockHeader.associatedData(index, expectedLength);
-      if (via?.route != SourceRoute.relayBlob) {
-        bytes = await _attachmentBlockWorker.decrypt(
-          key: key,
-          nonce: nonce,
-          aad: aad,
-          ciphertext: packedBytes,
-          expectedHash: expectedHash,
-        );
+      if (cacheBlock != null) {
+        bytes = cacheBlock.chunk.bytes;
       } else {
-        bytes = await _attachmentBlockWorker.decryptRelay(
-          key: key,
-          nonce: nonce,
-          aad: aad,
-          ciphertext: packedBytes,
-          expectedHash: expectedHash,
-          expectedBlobHash: state.blobs!.blobHashes[index],
-        );
+        final key = base64Decode(state.descriptor.encryptionKeyBase64);
+        final nonce = state.blockHeader.nonce(index);
+        final aad = state.blockHeader.associatedData(index, expectedLength);
+        if (via?.route != SourceRoute.relayBlob) {
+          bytes = await _attachmentBlockWorker.decrypt(
+            key: key,
+            nonce: nonce,
+            aad: aad,
+            ciphertext: packedBytes,
+            expectedHash: expectedHash,
+          );
+        } else {
+          bytes = await _attachmentBlockWorker.decryptRelay(
+            key: key,
+            nonce: nonce,
+            aad: aad,
+            ciphertext: packedBytes,
+            expectedHash: expectedHash,
+            expectedBlobHash: state.blobs!.blobHashes[index],
+          );
+        }
       }
     } on AttachmentBlockBusy {
       // Keep the existing retry deadline and provider reputation.
@@ -23581,16 +23208,25 @@ class MessengerController extends ChangeNotifier {
     // A competing response may have won during decryption. A replay must
     // leave the retry deadline for every still-missing range untouched.
     if (state.received.contains(index)) return;
+    if (own && _syncQuota?.receivingFileRange((state.sources, index)) == true) {
+      return;
+    }
     QuotaTicket? grant;
     try {
       if (own) {
         if (authorized()) {
-          grant = _reserveQuota(sender, QuotaFlow.receivedFile, bytes.length);
+          grant = _reserveQuota(
+            sender,
+            QuotaFlow.receivedFile,
+            bytes.length,
+            range: (state.sources, index),
+          );
         }
         if (grant == null ||
             (!grant.durable && !await grant.ensure(_saveQuota)) ||
             !_quotaCurrent(grant, true) ||
-            !authorized() || state.received.contains(index)) {
+            !authorized() ||
+            state.received.contains(index)) {
           state.cancelBlockRequest(index, source, turn);
           return;
         }
@@ -24146,6 +23782,10 @@ class MessengerController extends ChangeNotifier {
       } else {
         state.requestedInFlight.removeAll(state.sources.remove(source));
       }
+      return;
+    }
+    if (target.ownDevice && !_trackOwnPull(state, source, index, turn)) {
+      state.cancelBlockRequest(index, source, turn);
       return;
     }
     appendDebugLog(
@@ -25204,7 +24844,7 @@ class MessengerController extends ChangeNotifier {
         identical(pending.snapshot.target, _snapshot) &&
         _statusMessage == status &&
         !_networkHistoryChanged &&
-        _pendingSaveCompleter == null) {
+        !_snapshotSaves.needsWrite()) {
       return pending.write;
     }
     // Capture the same immutable snapshot the vault will see, including
@@ -28762,256 +28402,27 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
-  /// Probes waiting for their answer, by probe id.
-  final Map<String, Completer<void>> _routeProbeWaiters = {};
-  static const int _maxRouteProbeWaiters = 64;
-  static const int _maxRouteTestRoutes = 8;
+  final _routeTests = _RouteTests();
 
-  /// When this device answered each contact's probes lately (a bound).
-  final Map<String, List<DateTime>> _routeProbesAnswered = {};
-  static const int _maxRouteProbesPerMinute = 30;
+  /// The last completed test for the current contact binding.
+  RouteTestReport? routeTestReportFor(String deviceId) {
+    final entry = _routeTests.reports[deviceId];
+    return entry != null && _probeContactCurrent(entry.peer)
+        ? entry.report
+        : null;
+  }
 
-  final Map<String, RouteTestReport> _routeTestReports = {};
-
-  /// The last route test with [deviceId], if any.
-  RouteTestReport? routeTestReportFor(String deviceId) =>
-      _routeTestReports[deviceId];
-
-  /// Whether [contact]'s app answers route tests.
   bool canTestRoutes(ContactRecord contact) =>
       (_contactByDeviceId(contact.deviceId) ?? contact).featureCapabilities
           .contains(ApplicationCapability.routeProbeV1);
 
-  /// When this device last asked [deviceId] what it can do, from a screen.
-  final Map<String, DateTime> _capabilitiesAskedAt = {};
+  bool askContactCapabilities(ContactRecord contact) =>
+      _requestCapabilities(contact);
 
-  /// Asks [contact] what its app can do (at most once a minute): a list
-  /// sent while this device could not be reached may have been lost.
-  /// True while an answer may still come.
-  bool askContactCapabilities(ContactRecord contact) {
-    final current = _contactByDeviceId(contact.deviceId);
-    if (current == null || !current.canSendOutbound) return false;
-    final now = _now();
-    final last = _capabilitiesAskedAt[current.deviceId];
-    if (last != null && now.difference(last) < const Duration(minutes: 1)) {
-      return now.difference(last) < const Duration(seconds: 20);
-    }
-    _capabilitiesAskedAt[current.deviceId] = now;
-    unawaited(
-      _sendReciprocalContactExchange(
-        current,
-        recipientKnowsIdentity: true,
-        requestPeerCapabilities: true,
-      ).catchError((Object error) {
-        appendDebugLog('Asking ${current.alias} what it can do failed: $error');
-        return false;
-      }),
-    );
-    return true;
-  }
-
-  /// Sends a small probe on each route to [contact] in turn and times the
-  /// answer. A route that takes probes but never answers goes last for
-  /// messages (as one that loses messages does); one that answers moves up.
   Future<RouteTestReport> testContactRoutes(
     ContactRecord contact, {
     Duration replyTimeout = const Duration(seconds: 15),
-  }) async {
-    final current = _contactByDeviceId(contact.deviceId) ?? contact;
-    if (!current.canSendOutbound || !canTestRoutes(current)) {
-      throw StateError(
-        '${current.alias} cannot answer route tests yet (their app needs an '
-        'update).',
-      );
-    }
-    final me = _requireIdentity();
-    final used = <String>{};
-    // One route of each kind: one LAN address answers for the others.
-    final usedKinds = <TransportKind>{};
-    final usedLegacyKinds = <PeerRouteKind>{};
-    final probes =
-        <({_DeliveryRoute route, Stopwatch clock, Future<Duration?> answer})>[];
-    for (var index = 0; index < _maxRouteTestRoutes; index++) {
-      if (_routeProbeWaiters.length >= _maxRouteProbeWaiters) break;
-      final probeId = _randomId('rprobe');
-      final envelope = await _crypto.encryptPayloadEnvelope(
-        kind: 'route_probe',
-        messageId: probeId,
-        conversationId: _crypto.conversationIdFor(current.deviceId),
-        senderAccountId: me.accountId,
-        senderDeviceId: me.deviceId,
-        recipientDeviceId: current.deviceId,
-        contact: current,
-        plaintext: jsonEncode({'probeId': probeId}),
-        createdAt: _now().toUtc(),
-      );
-      final waiter = Completer<void>();
-      _routeProbeWaiters[probeId] = waiter;
-      final clock = Stopwatch()..start();
-      final _DeliveryRoute route;
-      try {
-        route = await _deliverToContact(
-          contact: current,
-          recipientDeviceId: current.deviceId,
-          envelope: envelope,
-          background: true,
-          allowForwarding: false,
-          excludeRouteKeys: used,
-          allowedUnifiedKinds: {
-            for (final kind in TransportKind.values)
-              if (!usedKinds.contains(kind)) kind,
-          },
-          skipLegacyKinds: usedLegacyKinds,
-          extraCopy: true,
-        );
-      } catch (_) {
-        _routeProbeWaiters.remove(probeId);
-        break; // No route left.
-      }
-      if (!used.add(route.routeKey)) {
-        _routeProbeWaiters.remove(probeId);
-        break;
-      }
-      usedKinds.add(route.transportKind);
-      if (route.endpoint?.kind case final kind?) usedLegacyKinds.add(kind);
-      probes.add((
-        route: route,
-        clock: clock,
-        answer: waiter.future
-            .then<Duration?>((_) => clock.elapsed)
-            .timeout(replyTimeout, onTimeout: () => null)
-            .whenComplete(() => _routeProbeWaiters.remove(probeId)),
-      ));
-    }
-    final answers = await Future.wait([
-      for (final probe in probes) probe.answer,
-    ]);
-    final results = <RouteTestResult>[];
-    final now = _now().toUtc();
-    for (var index = 0; index < probes.length; index++) {
-      final route = probes[index].route;
-      final roundTrip = answers[index];
-      final stored = route.path == TransportPathKind.storeForward;
-      results.add(
-        RouteTestResult(
-          label: route.label,
-          route: route.messageRoute,
-          roundTrip: roundTrip,
-          stored: stored && roundTrip == null,
-        ),
-      );
-      if (roundTrip != null) {
-        _routeEvidence.probe(
-          current.deviceId,
-          route.routeKey,
-          now.microsecondsSinceEpoch,
-          answered: true,
-        );
-        if (route.endpoint == null) {
-          _transportRegistry?.noteRoundTrip(
-            current.deviceId,
-            route.transportKind,
-            roundTrip,
-          );
-        }
-      } else if (!stored &&
-          !route.forwarded &&
-          !_radioKinds.contains(route.transportKind)) {
-        // (A radio may answer later than the test waits.)
-        // Took the probe, never answered: suspect at once.
-        _routeEvidence.probe(
-          current.deviceId,
-          route.routeKey,
-          now.microsecondsSinceEpoch,
-          answered: false,
-        );
-      }
-    }
-    if (results.any((result) => result.answered)) {
-      _reachability.noteTwoWaySuccess(current.deviceId);
-    }
-    final report = RouteTestReport(measuredAt: now, results: results);
-    _routeTestReports.remove(current.deviceId);
-    while (_routeTestReports.length >= 256) {
-      _routeTestReports.remove(_routeTestReports.keys.first);
-    }
-    _routeTestReports[current.deviceId] = report;
-    notifyListeners();
-    return report;
-  }
-
-  /// A contact's probe: answered with the route it came by, within a bound.
-  Future<void> _handleRouteProbe(RelayEnvelope envelope) async {
-    final contact = _contactByDeviceId(envelope.senderDeviceId);
-    if (contact == null ||
-        !contact.canSendOutbound ||
-        contact.accountId != envelope.senderAccountId ||
-        envelope.conversationId !=
-            _crypto.conversationIdFor(contact.deviceId)) {
-      return;
-    }
-    final now = _now().toUtc();
-    final answered = _routeProbesAnswered[contact.deviceId] ??= [];
-    answered.removeWhere(
-      (at) => now.difference(at) > const Duration(minutes: 1),
-    );
-    if (answered.length >= _maxRouteProbesPerMinute) return;
-    final decoded = jsonDecode(
-      await _crypto.decryptMessage(contact: contact, envelope: envelope),
-    );
-    if (decoded is! Map<String, dynamic> ||
-        decoded['probeId'] != envelope.messageId) {
-      return;
-    }
-    answered.add(now);
-    final me = _requireIdentity();
-    final reply = await _crypto.encryptPayloadEnvelope(
-      kind: 'route_probe_reply',
-      messageId: _randomId('rprobe-reply'),
-      conversationId: envelope.conversationId,
-      senderAccountId: me.accountId,
-      senderDeviceId: me.deviceId,
-      recipientDeviceId: contact.deviceId,
-      contact: contact,
-      plaintext: jsonEncode({
-        'probeId': envelope.messageId,
-        if (_ingressRoute case final route?) 'arrivedBy': route.name,
-      }),
-      createdAt: now,
-      acknowledgedMessageId: envelope.messageId,
-    );
-    // Not awaited: a slow way back must not hold up what else came in.
-    unawaited(
-      _deliverToContact(
-        contact: contact,
-        recipientDeviceId: contact.deviceId,
-        envelope: reply,
-        background: true,
-        allowForwarding: false,
-      ).then<void>((_) {}, onError: (_) {}),
-    );
-  }
-
-  Future<void> _handleRouteProbeReply(RelayEnvelope envelope) async {
-    final contact = _contactByDeviceId(envelope.senderDeviceId);
-    if (contact == null ||
-        contact.accountId != envelope.senderAccountId ||
-        envelope.conversationId !=
-            _crypto.conversationIdFor(contact.deviceId)) {
-      return;
-    }
-    final probeId = envelope.acknowledgedMessageId;
-    if (probeId == null || !_routeProbeWaiters.containsKey(probeId)) return;
-    final decoded = jsonDecode(
-      await _crypto.decryptMessage(contact: contact, envelope: envelope),
-    );
-    if (decoded is! Map<String, dynamic> || decoded['probeId'] != probeId) {
-      return;
-    }
-    final waiter = _routeProbeWaiters.remove(probeId);
-    if (waiter != null && !waiter.isCompleted) waiter.complete();
-    _reachability.noteTwoWaySuccess(contact.deviceId);
-  }
+  }) => _measureRoutes(contact, replyTimeout);
 
   /// Counts a file block sent on [route] (bytes per route, for the message
   /// details).
@@ -32731,6 +32142,18 @@ class MessengerController extends ChangeNotifier {
         : null;
     if (api != null) {
       _matrixClient = MatrixClientService(
+        playbackChanges: this,
+        canPlayMedia: () =>
+            current() &&
+            _matrixNoticesVisible &&
+            _voiceCallService?.active == null &&
+            _groupCallService?.active == null &&
+            _voiceCallService?.mediaBusy != true &&
+            _groupCallService?.mediaBusy != true &&
+            _retiredVoiceMedia?.mediaBusy != true &&
+            _groupCallTeardown == null &&
+            !voiceMessageService.isRecording &&
+            !voiceMessageService.isPlaying,
         uploadPolicy: ExternalAttachmentPolicy(
           clean: withoutFileMetadata,
           rename: outgoingFileName,
@@ -34276,13 +33699,17 @@ class MessengerController extends ChangeNotifier {
     );
     _vaultStore.bindSavedLink(me, linkedSnapshot);
     _digestCache = null;
-    if (changedAccount) _retireInboxAndSyncBatches();
+    if (changedAccount) {
+      _retireSnapshotSaves();
+      _retireInboxAndSyncBatches();
+    }
     final prior = snapshot.identity;
     if (prior?.accountId != accountId ||
         prior?.accountKeyPublicBase64 != accountKey) {
       _telegramService?.retireBridgeBatches();
     }
     _snapshot = linkedSnapshot;
+    if (changedAccount && conestActive) _ensureVoiceCallService();
     if (changedAccount) _retirePreviousAccountSync();
     _invalidateProfileScope();
     if (choice.settings == LinkSettingsChoice.takeAccount &&
@@ -36261,9 +35688,15 @@ class MessengerController extends ChangeNotifier {
     _removalNoticesAt.clear();
     _directInboxOwner = Object();
     _inFlightEnvelopeIds.retire();
+    _replyWindow.retire();
+    _replyWindow = ConversationReplies();
+    _inboxBatches.retire();
+    _inboxBatches = EnvelopeBatches(_pulseConversations);
+    _retireVoiceSignaling();
     _inFlightEnvelopeIds = _EnvelopeFlights();
     _coalescingSync.clear();
     _replayingParked.clear();
+    _routeTests.retire();
     _retireTextRetries();
     _receiptsInFlight.clear();
     _receiptRetryDue.clear();
@@ -38968,9 +38401,7 @@ class MessengerController extends ChangeNotifier {
   /// progress envelopes do not touch conversations and remain throttled.
   void _markConversationMutationForBatch() {
     if (_notificationsDeferredDepth > 0) {
-      _deferredNotificationPending = true;
-      _conversationMutationPending = true;
-      _scheduleDeferredNotificationFlush();
+      _inboxBatches.defer(conversation: true);
     } else if (!_disposed) {
       // Asynchronous delivery-state and attachment-offer updates can mutate a
       // conversation outside an inbound envelope batch. The controller's
@@ -39074,10 +38505,11 @@ class MessengerController extends ChangeNotifier {
   /// Callers needing a durable boundary can await this future.
   Future<void> flushPendingChanges() async {
     _syncQuota?.trim();
-    if (_pendingSaveCompleter != null ||
-        (_syncQuota?.dirty ?? false) ||
-        (_historyService?.dirty ?? false) ||
-        (_historyModified && !_historyInactive)) {
+    if (_snapshotSaves.needsWrite(
+      external: (_syncQuota?.dirty ?? false) ||
+          (_historyService?.dirty ?? false) ||
+          (_historyModified && !_historyInactive),
+    )) {
       await _saveSnapshotSilently(notify: false);
     }
     await Future.wait([..._activeSnapshotWrites, ?_linkPreviews?.flush()]);
@@ -39102,7 +38534,7 @@ class MessengerController extends ChangeNotifier {
     // An edit during the first commit can have started its own debounce.
     await flushPendingChanges();
     requireCurrentVault();
-    if (_pendingSaveCompleter != null ||
+    if (_snapshotSaves.needsWrite() ||
         _activeSnapshotWrites.isNotEmpty ||
         _publishingDecision != null ||
         (_syncQuota?.dirty ?? false) ||
@@ -39195,87 +38627,6 @@ class MessengerController extends ChangeNotifier {
       }
     } finally {
       _activeSnapshotWrites.remove(write);
-    }
-  }
-
-  Future<void> _saveSnapshotSilently({
-    bool notify = true,
-    bool debounce = false,
-    _HistoryWrite? historyWrite,
-    _VaultDecision? stageDecision,
-  }) async {
-    assert(!debounce || stageDecision == null);
-    _prunePendingRouteUpdateProbes();
-    _pruneRelayHealthScores();
-    if (debounce) {
-      final existingCompleter = _pendingSaveCompleter;
-      if (existingCompleter != null && !existingCompleter.isCompleted) {
-        if (notify) {
-          notifyListeners();
-        }
-        return existingCompleter.future;
-      }
-      final completer = Completer<void>();
-      _pendingSaveCompleter = completer;
-      _pendingSaveTimer?.cancel();
-      _pendingSaveTimer = Timer(_saveDebounceWindow, () async {
-        // Detach this batch before awaiting I/O. Changes arriving during the
-        // write must schedule another batch rather than join an older snapshot.
-        if (identical(_pendingSaveCompleter, completer)) {
-          _pendingSaveCompleter = null;
-          _pendingSaveTimer = null;
-        }
-        try {
-          _prunePendingRouteUpdateProbes();
-          _pruneRelayHealthScores();
-          await _writeCurrentSnapshot();
-          _vaultSaveCount++;
-          _lastVaultSaveAt = _now();
-          if (!completer.isCompleted) {
-            completer.complete();
-          }
-        } catch (error, stackTrace) {
-          if (!completer.isCompleted) {
-            completer.completeError(error, stackTrace);
-          }
-        } finally {
-          if (notify) {
-            notifyListeners();
-          }
-        }
-      });
-      if (notify) {
-        notifyListeners();
-      }
-      return completer.future;
-    }
-    // A staged decision can be vetoed independently of the ordinary
-    // pending edits. Their timer will wait for the publication barrier
-    // and capture whichever snapshot wins.
-    final pendingCompleter = stageDecision == null ? _pendingSaveCompleter : null;
-    if (pendingCompleter != null) {
-      _pendingSaveTimer?.cancel();
-      _pendingSaveTimer = null;
-      _pendingSaveCompleter = null;
-    }
-    try {
-      await _writeCurrentSnapshot(
-        historyWrite: historyWrite,
-        stageDecision: stageDecision,
-      );
-      _vaultSaveCount++;
-      _lastVaultSaveAt = _now();
-      if (pendingCompleter != null && !pendingCompleter.isCompleted) {
-        pendingCompleter.complete();
-      }
-    } catch (error, stackTrace) {
-      if (pendingCompleter != null && !pendingCompleter.isCompleted) {
-        pendingCompleter.completeError(error, stackTrace);
-      }
-      rethrow;
-    }
-    if (notify) {
-      notifyListeners();
     }
   }
 
@@ -39588,11 +38939,9 @@ class MessengerController extends ChangeNotifier {
     unawaited(_retireGroupHistory());
     _attachmentBlockWorker.close();
     _transferProgressUiTimer?.cancel();
-    _deferredNotificationTimer?.cancel();
     _transferProgressNotifier.dispose();
     _stopLongPoll();
     _pollTimer?.cancel();
-    _pendingSaveTimer?.cancel();
     _transferNotificationTimer?.cancel();
     for (final timer in _outboundStallTimers.values) {
       timer.cancel();
@@ -39652,7 +39001,9 @@ class _ControllerVoiceCallTransport implements VoiceCallSignalTransport {
 
   @override
   Future<void> send(VoiceCallSignal signal) =>
-      controller._sendVoiceCallSignal(signal);
+      identical(this, controller._voiceCallService?.transport)
+          ? controller._sendVoiceCallSignal(signal)
+          : Future<void>.error(StateError('Call service was retired.'));
 }
 
 class _PairingBeaconRoute {
@@ -40247,11 +39598,20 @@ class _InboundAttachmentState with _AttachmentPause {
     return completer.future;
   }
 
+  void retireRetainedProvider() {
+    final offer = retainedProvider;
+    if (offer == null) return;
+    retainedProvider = null;
+    sources.retainWithin(null);
+    requestedInFlight.removeAll(sources.remove(offer.block));
+    offer.cancel();
+  }
+
   Future<void> closeFile() {
-    requestedInFlight.removeAll(sources.cancelProviders());
+    retireRetainedProvider();
+    resetBlockRequests();
     checkpointTimer?.cancel();
     checkpointTimer = null;
-    wakeups.clear();
     final completer = Completer<void>();
     _partialIo = _partialIo.catchError((_) {}).then((_) async {
       try {

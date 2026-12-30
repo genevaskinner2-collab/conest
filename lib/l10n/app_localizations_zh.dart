@@ -7154,4 +7154,32 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get telegramAlbumUnconfirmed => '部分照片可能已发送。请先查看聊天，再决定是否重新发送。';
+
+  @override
+  String get telegramOpenExternal => '用其他应用打开此文件？';
+
+  @override
+  String get telegramFilterUnread => '未读';
+
+  @override
+  String get telegramFilterChannels => '频道';
+
+  @override
+  String get telegramFilterDrafts => '草稿';
+
+  @override
+  String get matrixCopyAction => '使用 Matrix 副本';
+
+  @override
+  String get matrixCopyInfo =>
+      '选择已在 Matrix 中下载的文件。Conest 会在此设备上验证文件，并可能从其他获准的来源下载缺失的部分。';
+
+  @override
+  String get matrixCopyEmpty => '在此设备已加载的 Matrix 聊天中未找到匹配的文件。';
+
+  @override
+  String get matrixCopyUnavailable => '无法验证此副本。请选择其他文件或使用常规下载。';
+
+  @override
+  String get matrixCopyConfirm => '验证并下载';
 }

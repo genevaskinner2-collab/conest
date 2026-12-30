@@ -8,24 +8,39 @@ final class DiscordPictureRequest {
     this._owner,
     this._directory,
     this._path,
+    this._guild,
+    this.banner,
+    this.window,
   );
 
   final DiscordAccount _account;
   final Object _owner;
   final DiscordDirectory _directory;
   final String _path;
+  final String? _guild;
+  final bool banner;
+  final Duration? window;
   HttpClient? _transport;
+  DiscordImageRead? _native;
   bool _started = false;
-  static const _limit = 128 * 1024;
+  int get edge => banner ? 512 : 128;
+  int get _limit => edge * 1024;
 
   bool get _current =>
       identical(_account._picture, this) &&
       identical(_account.incarnation, _owner) &&
       identical(_account.directory, _directory) &&
-      _account.canConnect();
+      _account.canConnect() &&
+      switch (_account._active) {
+        DiscordImageLifetime session =>
+          session.remainingAccess(_directory) != null,
+        _ => true,
+      };
 
   void cancel() {
     if (identical(_account._picture, this)) _account._picture = null;
+    _native?.close();
+    _native = null;
     _transport?.close(force: true);
     _transport = null;
   }
@@ -35,6 +50,19 @@ final class DiscordPictureRequest {
     _started = true;
     try {
       if (!_current) return null;
+      if (DiscordDirectory.features.nativePictures &&
+          HttpOverrides.current == null) {
+        final image = _native = DiscordImageRead();
+        final result = await image
+            .load(owner: _directory.userId, guild: _guild, source: _path)
+            .timeout(const Duration(seconds: 15));
+        if (!_current) return null;
+        if (result.retry case final delay?) {
+          _account._pictureRetry = _account._clock.elapsed + delay;
+        }
+        return result.bytes;
+      }
+      // Explicit application networking overrides and older native builds.
       final http = _transport = HttpClient()
         ..connectionTimeout = const Duration(seconds: 8)
         ..userAgent = 'Conest (https://github.com/glitch-228/conest, images)';
@@ -47,7 +75,7 @@ final class DiscordPictureRequest {
   }
 
   Future<Uint8List?> _read(HttpClient http) async {
-    final url = Uri.https('cdn.discordapp.com', _path, {'size': '128'});
+    final url = Uri.https('cdn.discordapp.com', _path, {'size': '$edge'});
     final request = await http.openUrl('GET', url);
     if (!_current) return null;
     request.followRedirects = false;
@@ -80,6 +108,8 @@ final class DiscordPictureRequest {
     }
     if (!_current || bytes.length < 33) return null;
     final result = bytes.takeBytes();
-    return DiscordDirectory.acceptsPicture(result) ? result : null;
+    return DiscordDirectory.acceptsPicture(result, banner: banner)
+        ? result
+        : null;
   }
 }

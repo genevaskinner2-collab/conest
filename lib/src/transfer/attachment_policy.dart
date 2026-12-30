@@ -5,6 +5,7 @@ import '../native_library.dart' show conestNativeLibraryCandidates;
 enum AttachmentAdmission { invalid, requiresDirect, admit }
 
 typedef _Select = int Function(int);
+typedef _FourFields = int Function(int, int, int, int);
 typedef _Offer = int Function(int, int, int, int, int);
 typedef _Progress = int Function(int, int, int, int, int, int, int);
 
@@ -19,13 +20,24 @@ abstract final class AttachmentPolicy {
   static final _native = _load();
   static bool get isNative => _native != null;
   static bool get nativeProgress => _native?.progress != null;
+  static bool get nativeSources => _native?.sources != null;
+  static bool get nativePiece => _native?.piece != null;
 
-  static ({_Select block, _Select window, _Offer offer, _Progress? progress})?
+  static ({
+    _Select block,
+    _Select window,
+    _Offer offer,
+    _Progress? progress,
+    _FourFields? sources,
+    _FourFields? piece,
+  })?
   _load() {
     const blockName = 'conest_transfer_block_bytes_v1';
     const windowName = 'conest_transfer_window_v1';
     const offerName = 'conest_transfer_offer_v1';
     const progressName = 'conest_transfer_progress_v1';
+    const sourcesName = 'conest_transfer_sources_v1';
+    const pieceName = 'conest_transfer_piece_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
       try {
@@ -76,9 +88,81 @@ abstract final class AttachmentPolicy {
           throw StateError('Attachment progress ABI mismatch');
         }
       }
-      return (block: block, window: window, offer: offer, progress: progress);
+      _FourFields? sources;
+      if (library.providesSymbol(sourcesName)) {
+        sources = library
+            .lookupFunction<
+              Int64 Function(Int64, Int64, Int64, Int64),
+              _FourFields
+            >(sourcesName, isLeaf: true);
+        if (sources(3, 5, 6, 0) != 0 ||
+            sources(3, 5, 7, 0) != 1 ||
+            sources(0, 0, 0, 7) != 1 ||
+            sources(0, 0, 0, 8) != -1) {
+          throw StateError('Attachment source ABI mismatch');
+        }
+      }
+      _FourFields? piece;
+      if (library.providesSymbol(pieceName)) {
+        piece = library
+            .lookupFunction<
+              Int64 Function(Int64, Int64, Int64, Int64),
+              _FourFields
+            >(pieceName, isLeaf: true);
+        if (piece(_mail + 1, _mail, 2, 1) != 17 ||
+            piece(_mail + 1, _mail, 2, 0) != _mail + 16 ||
+            piece(_mail + 1, _mail, 1, 0) != 0 ||
+            piece(_mail + 1, _mail, 2, 2) != 0) {
+          throw StateError('Attachment piece ABI mismatch');
+        }
+      }
+      return (
+        block: block,
+        window: window,
+        offer: offer,
+        progress: progress,
+        sources: sources,
+        piece: piece,
+      );
     }
     return null;
+  }
+
+  static int retainedPieceBytes(int size, int block, int count, int index) {
+    final piece = _native?.piece;
+    if (piece != null) return piece(size, block, count, index);
+    if (size <= 0 ||
+        size > 30 << 20 ||
+        block != _mail ||
+        count != (size - 1) ~/ block + 1 ||
+        index < 0 ||
+        index >= count) {
+      return 0;
+    }
+    return (index == count - 1 ? size - index * block : block) + 16;
+  }
+
+  static bool hasFileSource({
+    required int registered,
+    required int bulk,
+    required int permitted,
+    required bool running,
+    required bool fresh,
+    required bool lanAllowed,
+  }) {
+    if (registered < 0 || bulk < 0 || permitted < 0) return false;
+    final sources = _native?.sources;
+    if (sources == null) {
+      return registered & bulk & permitted != 0 ||
+          running && fresh && lanAllowed;
+    }
+    return sources(
+          registered,
+          bulk,
+          permitted,
+          (running ? 1 : 0) | (fresh ? 2 : 0) | (lanAllowed ? 4 : 0),
+        ) ==
+        1;
   }
 
   static int blockSize({

@@ -380,8 +380,8 @@ class TgMessage {
     this.sendState = TgSendState.sent,
     this.scheduled = false,
     this.selfDestruct = false,
-    this.canBeSaved = true,
-  });
+    bool? canBeSaved,
+  }) : _canBeSaved = canBeSaved;
 
   final int id;
   final int chatId;
@@ -402,7 +402,12 @@ class TgMessage {
   final TgSendState sendState;
   final bool scheduled;
   final bool selfDestruct;
-  final bool canBeSaved;
+  final bool? _canBeSaved;
+
+  /// Old TDLib rows can lack this field. Preserve their live-chat behavior,
+  /// but never treat that absence as a grant for a history export.
+  bool get canBeSaved => _canBeSaved != false;
+  bool get saveGranted => _canBeSaved == true;
 
   TgMessage copyWith({
     int? id,
@@ -431,7 +436,7 @@ class TgMessage {
     sendState: sendState ?? this.sendState,
     scheduled: scheduled,
     selfDestruct: selfDestruct,
-    canBeSaved: canBeSaved,
+    canBeSaved: _canBeSaved,
   );
 
   static int parseReplyCount(Object? info) {
@@ -524,8 +529,9 @@ class TgMessage {
                 : TgSendState.sending)
           : TgSendState.sent,
       scheduled: scheduling is Map,
-      canBeSaved:
-          !json.containsKey('can_be_saved') || json['can_be_saved'] == true,
+      canBeSaved: json.containsKey('can_be_saved')
+          ? json['can_be_saved'] == true
+          : null,
     );
   }
 }

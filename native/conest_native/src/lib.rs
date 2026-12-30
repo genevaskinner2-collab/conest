@@ -16,6 +16,7 @@ mod ble;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod desktop_camera;
 mod ffi;
+mod accounting;
 mod adaptation;
 mod authority;
 mod block_schedule;

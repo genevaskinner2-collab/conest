@@ -18,7 +18,6 @@ class _StoredPieceMedia extends FakeMatrixNative {
   static const room = '!room:example.org';
   late Uint8List bytes;
   int downloads = 0;
-  Future<void>? downloadGate;
 
   @override
   Future<Map<String, dynamic>> request(
@@ -28,7 +27,6 @@ class _StoredPieceMedia extends FakeMatrixNative {
   ]) async {
     if (op == 'download') {
       downloads++;
-      if (downloadGate case final gate?) await gate;
       await File(parameters['path'] as String).writeAsBytes(bytes);
       return {'bytes': bytes.length};
     }
@@ -38,9 +36,11 @@ class _StoredPieceMedia extends FakeMatrixNative {
 }
 
 class _TrialTransfer implements ProviderAccess {
+  _TrialTransfer({Uint8List? bytes})
+    : bytes = bytes ?? (Uint8List(71023)..last = 29);
   final api = _StoredPieceMedia();
   final relay = _FakeRelayClient();
-  final bytes = Uint8List(71023)..last = 29;
+  final Uint8List bytes;
   late MessengerController receiver;
   late MessengerController sender;
   late ChatMessage message;
@@ -69,7 +69,9 @@ class _TrialTransfer implements ProviderAccess {
     bool enabled = true,
     bool damage = false,
     bool outbox = false,
+    bool cachedOriginal = false,
     MailConnector? trialMailbox,
+    LanDirectChannel? direct,
     Future<void> Function(_TrialTransfer transfer)? issue,
   }) async {
     final prior = MessengerController.blobLeaveDelay;
@@ -81,6 +83,7 @@ class _TrialTransfer implements ProviderAccess {
       matrixCarrierEnabled: true,
       matrixNativeApi: api,
       lanAddresses: const [],
+      lanDirectChannel: direct,
       vaultStore: _TrialVault(enabled),
       mailConnector: trialMailbox,
     );
@@ -169,31 +172,38 @@ class _TrialTransfer implements ProviderAccess {
     });
     final file = message.attachment!;
     expect(file.chunkSize, 128 * 1024);
-    expect(file.chunkCount, 1);
+    expect(
+      file.chunkCount,
+      (bytes.length + file.chunkSize - 1) ~/ file.chunkSize,
+    );
     if (issue != null) return;
-    final worker = AttachmentBlockWorker();
-    try {
-      final result = await worker.encrypt(
-        key: base64Decode(file.encryptionKeyBase64),
-        nonce: Uint8List(24)..setAll(0, base64Decode(file.noncePrefixBase64)),
-        aad: Uint8List.fromList(
-          utf8.encode(
-            jsonEncode({
-              'version': 2,
-              'attachmentId': file.id,
-              'fileHashBase64': file.fileHashBase64,
-              'sizeBytes': file.sizeBytes,
-              'blockSize': file.chunkSize,
-              'index': 0,
-              'plaintextLength': bytes.length,
-            }),
+    if (cachedOriginal) {
+      api.bytes = Uint8List.fromList(bytes);
+    } else {
+      final worker = AttachmentBlockWorker();
+      try {
+        final result = await worker.encrypt(
+          key: base64Decode(file.encryptionKeyBase64),
+          nonce: Uint8List(24)..setAll(0, base64Decode(file.noncePrefixBase64)),
+          aad: Uint8List.fromList(
+            utf8.encode(
+              jsonEncode({
+                'version': 2,
+                'attachmentId': file.id,
+                'fileHashBase64': file.fileHashBase64,
+                'sizeBytes': file.sizeBytes,
+                'blockSize': file.chunkSize,
+                'index': 0,
+                'plaintextLength': bytes.length,
+              }),
+            ),
           ),
-        ),
-        plaintext: bytes,
-      );
-      api.bytes = Uint8List.fromList(result.ciphertext);
-    } finally {
-      worker.close();
+          plaintext: bytes,
+        );
+        api.bytes = Uint8List.fromList(result.ciphertext);
+      } finally {
+        worker.close();
+      }
     }
     if (damage) api.bytes.last ^= 1;
     offer = ProviderDescriptor(
@@ -942,9 +952,10 @@ void registerProviderControllerCases() {
         await f.receiver.acceptIncomingAttachment(f.id);
         await _waitForIroh(
           () =>
-              f.receiver.transferSnapshotFor(f.id)?.error?.contains(
-                'cannot arrive over the routes',
-              ) ==
+              f.receiver
+                  .transferSnapshotFor(f.id)
+                  ?.error
+                  ?.contains('cannot arrive over the routes') ==
               true,
           reason: 'an unregistered bulk policy kept a carrier-only file awake',
         );
@@ -987,30 +998,90 @@ void registerProviderControllerCases() {
       },
     );
 
+    test('LAN alone rearms a transfer with no registered bulk route', () async {
+      final receiver = _InProcessLanDirectChannel(host: '192.168.3.8');
+      final peer = _InProcessLanDirectChannel(host: '192.168.3.9');
+      addTearDown(receiver.stop);
+      addTearDown(peer.stop);
+      final f = _TrialTransfer();
+      await f.start(direct: receiver);
+      const refused = ContentRefusals({
+        TransportKind.iroh: {ContentClass.fileSmall},
+        TransportKind.conestRelay: {ContentClass.fileSmall},
+      });
+      await f.receiver.updateGlobalConnectivity(
+        f.receiver.identity!.connectivity.copyWith(contentRefusals: refused),
+      );
+      await f.receiver.acceptIncomingAttachment(f.id);
+      await _waitForIroh(
+        () =>
+            f.receiver
+                .transferSnapshotFor(f.id)
+                ?.error
+                ?.contains('cannot arrive over the routes') ==
+            true,
+      );
+      final port = (await receiver.start())!;
+      final remote = (await peer.start())!;
+      var requests = 0;
+      peer.onEnvelope = (envelope) async {
+        if (envelope.kind != 'attachment_chunk_request') return;
+        requests++;
+        await peer.putAttachmentBlock(
+          host: receiver.host,
+          port: port,
+          block: LanAttachmentBlock(
+            attachmentId: f.id,
+            index: 0,
+            hash: Uint8List.fromList(hashes.sha256.convert(f.bytes).bytes),
+            ciphertext: f.api.bytes,
+          ),
+        );
+      };
+      f.receiver.cachePeerLanDirectHintForTesting(f.senderId, {
+        'senderLanDirectPort': remote,
+        'senderLanAddresses': [peer.host],
+        'senderLanBinaryVersion': 1,
+      });
+      await _waitForIroh(() => f.receiver.attachmentAvailableLocally(f.id));
+      expect(f.receiver.attachmentBytesFor(f.id), f.bytes);
+      expect(requests, 1);
+      expect(receiver.acceptedBlocks, 1);
+      expect(f.admissions, 0);
+      expect(f.api.downloads, 1, reason: 'Only the initial cache fill');
+      expect(f.requests, 0);
+    });
+
     test('a new Wi-Fi endpoint preserves the active provider read', () async {
       final f = _TrialTransfer();
       await f.start();
-      final release = Completer<void>();
-      addTearDown(() {
-        if (!release.isCompleted) release.complete();
-      });
-      f.api.downloadGate = release.future;
       final sources = f.receiver.blockSourcesForTesting(f.id)!;
       expect(f.stage(), isNotNull);
-      final accept = f.receiver.acceptIncomingAttachment(f.id);
-      await _waitForIroh(() => f.api.downloads == 1);
-      final turn = sources.requestTurn(0, source);
-      expect(turn, isNotNull);
-      f.receiver.cachePeerLanDirectHintForTesting(f.senderId, {
-        'senderLanDirectPort': 7531,
-        'senderLanAddresses': ['192.168.3.8'],
-        'senderLanBinaryVersion': 1,
-      });
-      expect(f.receiver.peerLanDirectEndpointForTesting(f.senderId)?.port, 7531);
-      expect(sources.requestTurn(0, source), same(turn));
-      expect(sources.inFlightOn(source), 1);
-      release.complete();
-      await accept;
+      Object? before;
+      Object? after;
+      var active = 0;
+      // The private cache is already populated. Inject the change during
+      // authorization of this scheduler read, after it acquired its turn.
+      f.onRead = () {
+        before = sources.requestTurn(0, source);
+        if (before == null) return;
+        f.onRead = null;
+        f.receiver.cachePeerLanDirectHintForTesting(f.senderId, {
+          'senderLanDirectPort': 7531,
+          'senderLanAddresses': ['192.168.3.8'],
+          'senderLanBinaryVersion': 1,
+        });
+        after = sources.requestTurn(0, source);
+        active = sources.inFlightOn(source);
+      };
+      await f.receiver.acceptIncomingAttachment(f.id);
+      await _waitForIroh(() => before != null);
+      expect(
+        f.receiver.peerLanDirectEndpointForTesting(f.senderId)?.port,
+        7531,
+      );
+      expect(after, same(before));
+      expect(active, 1);
       await _waitForIroh(() => f.receiver.attachmentAvailableLocally(f.id));
       expect(f.receiver.attachmentBytesFor(f.id), f.bytes);
       expect(sources.deliveredBy(source), 1);

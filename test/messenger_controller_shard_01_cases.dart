@@ -1478,6 +1478,83 @@ void registerMessengerControllerShard01() {
     },
   );
 
+  test('lifecycle flush retries a failed debounced draft', () async {
+    final vault = _MemoryVaultStore();
+    final controller = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+      vaultStore: vault,
+    );
+    addTearDown(controller.dispose);
+    await controller.flushPendingChanges();
+    vault.failSaves = true;
+    final draft = controller.setConversationDraft(
+      ConversationKind.direct, 'peer', 'retry at suspension',
+    );
+    await expectLater(
+      draft.timeout(const Duration(seconds: 5)),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect((await vault.load()).conversations.map((c) => c.draft),
+        isNot(contains('retry at suspension')));
+    vault.failSaves = false;
+    await controller.flushPendingChanges();
+    expect((await vault.load()).conversations.map((c) => c.draft),
+        contains('retry at suspension'));
+  });
+
+  test('a pending draft retires when another identity is restored', () async {
+    final vault = _MemoryVaultStore();
+    final replacement = _MemoryVaultStore();
+    final controller = await _createController(
+      relayClient: _FakeRelayClient(), displayName: 'Alice', vaultStore: vault,
+    );
+    final other = await _createController(
+      relayClient: _FakeRelayClient(), displayName: 'Bob', vaultStore: replacement,
+    );
+    addTearDown(controller.dispose);
+    addTearDown(other.dispose);
+    await controller.flushPendingChanges();
+    await other.flushPendingChanges();
+    final settled = expectLater(
+      controller.setConversationDraft(
+        ConversationKind.direct, 'old-peer', 'old profile draft',
+      ).timeout(const Duration(seconds: 3)),
+      throwsStateError,
+    );
+    await vault.save(await replacement.load());
+    await controller.initialize(requireUnlock: true);
+    await settled;
+    expect(controller.identity!.deviceId, other.identity!.deviceId);
+    await controller.flushPendingChanges();
+    final stored = await vault.load();
+    expect(stored.identity!.deviceId, other.identity!.deviceId);
+    expect(stored.conversations.map((c) => c.draft),
+        isNot(contains('old profile draft')));
+  });
+
+  test('reset settles every caller awaiting a discarded draft', () async {
+    final vault = _MemoryVaultStore();
+    final controller = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+      vaultStore: vault,
+    );
+    addTearDown(controller.dispose);
+    await controller.flushPendingChanges();
+    final draft = controller.setConversationDraft(
+      ConversationKind.direct, 'peer', 'discard with the old identity',
+    );
+    final settled = expectLater(
+      draft.timeout(const Duration(seconds: 3)),
+      throwsStateError,
+    );
+    await controller.resetIdentity();
+    await settled;
+    expect((await vault.load()).identity, isNull);
+    expect((await vault.load()).conversations, isEmpty);
+  });
+
   test('an update retries a failed draft write even after its timer is gone', () async {
     final vault = _MemoryVaultStore();
     final controller = await _createController(

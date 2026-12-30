@@ -449,6 +449,110 @@ void _groupAccountsControllerTests() {
     );
 
     test(
+      'M29 parked group messages resume on flight release and keep LAN ingress',
+      () async {
+        // Capture the real wire rows without also delivering them through
+        // background polling or an independent history catch-up.
+        var captureOnly = false;
+        final relay = _FakeRelayClient(
+          shouldBlackholeStore: (_, _, _, _, row) =>
+              captureOnly &&
+              (row.kind == 'group_message' || row.kind == 'group_history'),
+        );
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+        );
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        final group = await alice.createGroup(
+          title: 'Competing routes',
+          members: alice.contacts,
+        );
+        await bob.pollNow();
+        captureOnly = true;
+        final id = group.groupId;
+        Future<RelayEnvelope> capture(String body) async {
+          await bob.sendGroupMessage(groupId: id, body: body);
+          final sent = bob
+              .messagesForGroup(id)
+              .singleWhere((m) => m.body == body);
+          bool matches(RelayEnvelope e) =>
+              e.messageId == sent.id &&
+              e.kind == 'group_message' &&
+              e.recipientDeviceId == alice.identity!.deviceId;
+          await _waitForIroh(() => relay.storedEnvelopes.any(matches));
+          return relay.storedEnvelopes.firstWhere(matches);
+        }
+
+        final first = await capture('already arriving');
+        final entered = Completer<void>();
+        final release = Completer<void>();
+        alice.beforeGroupPublicationForTesting = () async {
+          alice.beforeGroupPublicationForTesting = null;
+          entered.complete();
+          await release.future;
+        };
+        final publishing = alice.processEnvelopesForTesting([
+          first,
+        ], failOnProcessingError: true);
+        await entered.future.timeout(const Duration(seconds: 5));
+        try {
+          expect(alice.parkSiblingEnvelopeForTesting(first), isTrue);
+          alice.replaySiblingParkedForTesting(id);
+          await alice.settleSiblingReplaysForTesting();
+          expect(alice.parkedSiblingEnvelopesForTesting, hasLength(1));
+        } finally {
+          release.complete();
+        }
+        await publishing;
+        await alice.settleSiblingReplaysForTesting();
+        expect(alice.parkedSiblingEnvelopesForTesting, isEmpty);
+        expect(
+          alice.messagesForGroup(id).where((m) => m.id == first.messageId),
+          hasLength(1),
+        );
+
+        final failed = await capture('interrupted');
+        final lan = await capture('independent');
+        expect(alice.messagesForGroup(id).map((m) => m.id), [first.messageId]);
+        alice.beforeGroupPublicationForTesting = () async {
+          alice.beforeGroupPublicationForTesting = null;
+          throw StateError('Publication interrupted');
+        };
+        expect(alice.parkSiblingEnvelopeForTesting(failed), isTrue);
+        expect(
+          alice.parkSiblingEnvelopeForTesting(lan, lanIngress: true),
+          isTrue,
+        );
+        final copy = HeldEnvelope.fromJson(
+          alice.parkedSiblingEnvelopesForTesting.last.toJson(),
+        );
+        expect(copy.lanIngress, isTrue);
+        expect(
+          alice.parkedSiblingEnvelopesForTesting.first.envelopeJson,
+          contains(failed.messageId),
+        );
+        alice.replaySiblingParkedForTesting(id);
+        await alice.settleSiblingReplaysForTesting();
+        expect(alice.beforeGroupPublicationForTesting, isNull);
+        expect(
+          alice.parkedSiblingEnvelopesForTesting.single.envelopeJson,
+          contains(failed.messageId),
+        );
+        final received = alice
+            .messagesForGroup(id)
+            .singleWhere((m) => m.id == lan.messageId);
+        expect(received.route, MessageRoute.lanDirect);
+      },
+    );
+
+    test(
       'M29 startup replays admitted parked frames after reopening the vault',
       timeout: const Timeout(Duration(minutes: 3)),
       () async {
@@ -973,6 +1077,104 @@ void _groupAccountsControllerTests() {
         expect(find(dave, 'doomed'), isNull);
       },
     );
+
+    for (final legacyEndpoint in [false, true]) {
+      test(
+        'M29 an interrupted group invitation resumes from the vault only for its original pairing legacyEndpoint=$legacyEndpoint',
+        timeout: const Timeout(Duration(minutes: 3)),
+        () async {
+          final t = await joinedPhone(ownerWrites: false);
+          final id = t.groupId;
+          final vault = _MemoryVaultStore();
+          final dave = await _createController(
+            relayClient: t.relay,
+            vaultStore: vault,
+            displayName: 'Dave',
+            transportRegistryFactory: t.network.registry,
+          );
+          addTearDown(dave.dispose);
+          await _pairControllers(t.alice, dave);
+          final recipient = dave.identity!.deviceId;
+          final issuer = t.alice.identity!.deviceId;
+          final requests = <String>{};
+          var hold = true;
+          bool intercept(RelayEnvelope envelope) {
+            if (envelope.conversationId != id) return false;
+            // Membership retries cannot provide a second invitation.
+            if (envelope.kind == 'group_membership' &&
+                envelope.recipientDeviceId == recipient &&
+                requests.isNotEmpty) {
+              return true;
+            }
+            if (envelope.kind != 'group_history' ||
+                envelope.senderDeviceId != recipient ||
+                envelope.recipientDeviceId != issuer) {
+              return false;
+            }
+            requests.add(envelope.messageId);
+            return hold;
+          }
+
+          t.network.holdEnvelope = (envelope) async => intercept(envelope);
+          t.relay.shouldFailStore = (_, _, _, _, envelope) => intercept(envelope);
+          await t.alice.addGroupMembers(
+            groupId: id,
+            members: [
+              t.alice.contacts.firstWhere((peer) => peer.deviceId == recipient),
+            ],
+          );
+          await dave.pollNow();
+          await _waitForIroh(() => requests.isNotEmpty);
+          expect(dave.groups, isEmpty);
+          await dave.flushPendingChanges();
+          final checkpoint = VaultSnapshot.fromJson(
+            jsonDecode(jsonEncode(vault._snapshot.toJson()))
+                as Map<String, dynamic>,
+          );
+          final pull = checkpoint.pendingGroupPulls.single;
+          expect(pull['group'], id);
+          expect(pull['issuer'], issuer);
+          expect(pull['ownerIroh'], t.alice.identity!.irohEndpointId);
+          final interrupted = requests.length;
+
+          vault._snapshot = checkpoint.copyWith(
+            pendingGroupPulls: [
+              {...pull, 'pairing': 'another pairing'},
+            ],
+          );
+          await dave.initialize();
+          await dave.saveForUpdate();
+          expect(dave.groups, isEmpty);
+          expect(vault._snapshot.pendingGroupPulls, isEmpty);
+          expect(requests, hasLength(interrupted));
+
+          vault._snapshot = legacyEndpoint
+              ? checkpoint.copyWith(pendingGroupPulls: [
+                  Map<String,dynamic>.of(pull)..remove('ownerIroh'),
+                ])
+              : checkpoint;
+          hold = false;
+          await dave.initialize();
+          for (var i = 0; i < 180 && dave.groups.isEmpty; i++) {
+            await dave.pollNow();
+            await t.alice.pollNow();
+            await Future<void>.delayed(const Duration(milliseconds: 60));
+          }
+          expect(requests.length, greaterThan(interrupted));
+          final admitted = await dave.currentSignedGroupForTesting(id);
+          expect(admitted, isNotNull, reason:
+              'Invitation recovery did not produce signed membership. '
+              'groups=${dave.groups.length} '
+              'pending=${vault._snapshot.pendingGroupPulls.length} '
+              'log=${dave.recentDebugLog.join(" | ")}');
+          expect(admitted!.hasActiveMember(recipient), isTrue);
+          expect(admitted.ownerDeviceId, issuer);
+          expect(dave.groups.single.title, t.alice.groups.single.title);
+          await dave.saveForUpdate();
+          expect(vault._snapshot.pendingGroupPulls, isEmpty);
+        },
+      );
+    }
 
     test(
       'admin edits of a group with an account member stay signed: adding, '
@@ -3143,6 +3345,8 @@ void _groupAccountsControllerTests() {
       'missing',
       'changed keys',
       'revoked',
+      'profile refresh',
+      'profile refresh then reset',
       'denied',
       'save fails',
       'late revocation',
@@ -3249,43 +3453,99 @@ void _groupAccountsControllerTests() {
         expect(current().memberDeviceIds, isNot(contains(phone)));
         if (scenario == 'changed keys' ||
             scenario == 'revoked' ||
+            scenario.startsWith('profile refresh') ||
             scenario == 'late revocation') {
           final keys = AccountKeys(
             publicKeyBase64: bob.accountKeyPublicBase64!,
             privateKeyBase64: bob.accountKeyPrivateBase64!,
           );
           final old = t.bob.accountDevices!;
-          if (scenario == 'revoked') await t.bob.revokeAccountDevice(phone);
-          final replacement = scenario == 'revoked'
-              ? t.bob.accountDevices!
-              : await AccountDeviceList.issue(
-                  account: keys,
-                  accountId: bob.accountId,
-                  version: old.version + 1,
-                  devices: [
-                    for (final cert in old.devices)
-                      if (cert.deviceId == phone && scenario == 'changed keys')
-                        await impostorCert(
-                          keys,
-                          bob.accountId,
-                          phone,
-                          linkedAt: clock(),
-                        )
-                      else
-                        cert,
-                  ],
-                  revoked: {if (scenario == 'changed keys') 'retired': clock()},
-                  issuedAt: clock(),
-                );
+          // This case isolates the promotion clock. An actual contact
+          // profile publication racing signing is exercised below.
+          final revoked = scenario == 'revoked' || scenario.startsWith('profile refresh');
+          final replacement = await AccountDeviceList.issue(
+            account: keys,
+            accountId: bob.accountId,
+            version: old.version + 1,
+            devices: [
+              for (final cert in old.devices)
+                if (!revoked || cert.deviceId != phone)
+                  if (cert.deviceId == phone && scenario == 'changed keys')
+                    await impostorCert(
+                      keys,
+                      bob.accountId,
+                      phone,
+                      linkedAt: clock(),
+                    )
+                  else
+                    cert,
+            ],
+            revoked: {
+              if (scenario == 'changed keys') 'retired': clock(),
+              if (revoked) phone: clock(),
+            },
+            issuedAt: clock(),
+          );
           await owner.handleGroupDevicesForTesting(id, bob.deviceId, {
             'lists': [replacement.toJson()],
           });
-          expect(
-            current().hasActiveMember(phone),
-            scenario == 'late revocation',
-          );
+          expect(current().hasActiveMember(phone), scenario == 'late revocation');
         }
         now = approvedAt.add(const Duration(hours: 24));
+        if (scenario.startsWith('profile refresh')) {
+          await owner.flushPendingChanges();
+          final before = (await owner.currentSignedGroupForTesting(id))!;
+          final revision = current().profileRevision;
+          final started = vault.writeStarted = Completer<void>();
+          final release = vault.releaseWrite = Completer<void>();
+          owner.setOwnerWriterDelayForTesting(const Duration(milliseconds: 50));
+          final refused = expectLater(
+            owner.runOwnerWriterForTesting(id),
+            throwsStateError,
+          );
+          try {
+            await started.future.timeout(const Duration(seconds: 5));
+            await t.bob.updateDisplayName('Bob after profile refresh');
+            await t.bob.updateShareIdentifyingCarriersWithGroups(
+              t.bob.identity!.connectivity.shareIdentifyingCarriersWithGroups,
+            );
+            await _waitForIroh(
+              () => current().profileRevision > revision,
+              reason:
+                  'The profile refresh did not interrupt the held publication.',
+            );
+            // Recovery must proceed from the local journal without another
+            // inbound announcement accidentally scheduling the next attempt.
+            final recipient = owner.identity!.deviceId;
+            t.network.holdEnvelope = (envelope) async =>
+                envelope.recipientDeviceId == recipient;
+            t.relay.shouldFailStore = (_, _, _, target, _) =>
+                target == recipient;
+          } finally {
+            release.complete();
+          }
+          await refused;
+          if (scenario.endsWith('then reset')) {
+            await owner.resetIdentity();
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+            expect(vault._snapshot.identity, isNull);
+            expect(vault._snapshot.groups, isEmpty);
+            return;
+          }
+          expect(current().hasActiveMember(phone), isFalse);
+          await _waitForIroh(
+            () => current().membershipVersion > before.membershipVersion,
+            reason: 'The automatic writer did not retry the superseded record.',
+          );
+          final accepted = (await owner.currentSignedGroupForTesting(id))!;
+          expect(accepted.hasActiveMember(phone), isFalse);
+          expect(accepted.roleFor(phone), isNull);
+          expect(
+            accepted.memberAccounts.single.listVersion,
+            greaterThan(before.memberAccounts.single.listVersion),
+          );
+          return;
+        }
         if (scenario == 'late revocation') {
           await owner.flushPendingChanges();
           final started = vault.writeStarted = Completer<void>();

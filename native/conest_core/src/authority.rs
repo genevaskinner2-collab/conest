@@ -299,6 +299,28 @@ pub fn notice_requires_pull(words: &[u64]) -> Option<bool> {
     Some(needed)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SiblingReplay {
+    Discard,
+    Park,
+    Wait,
+    Dispatch,
+}
+
+/// A membership update can make a parked envelope eligible but never
+/// grants a second simultaneous publication of the same message.
+pub fn sibling_replay(member: bool, removed: bool, aligned: bool, busy: bool) -> SiblingReplay {
+    if removed || !aligned {
+        SiblingReplay::Discard
+    } else if !member {
+        SiblingReplay::Park
+    } else if busy {
+        SiblingReplay::Wait
+    } else {
+        SiblingReplay::Dispatch
+    }
+}
+
 /// One ordinal and the encoded byte length fit in a single word.
 /// Neither identities nor envelope content enter this command.
 pub const PENDING_LIMIT: usize = 1 << 15;
@@ -793,6 +815,16 @@ mod tests {
         assert_eq!(inventory_requests(&full), Some(0));
         full.push(a + 33);
         assert_eq!(inventory_requests(&full), None);
+    }
+
+    #[test]
+    fn sibling_publication_respects_flight_and_admission() {
+        use SiblingReplay::*;
+        assert_eq!(sibling_replay(true, false, true, false), Dispatch);
+        assert_eq!(sibling_replay(true, false, true, true), Wait);
+        assert_eq!(sibling_replay(false, false, true, true), Park);
+        assert_eq!(sibling_replay(true, true, true, true), Discard);
+        assert_eq!(sibling_replay(false, false, false, false), Discard);
     }
 
     #[test]

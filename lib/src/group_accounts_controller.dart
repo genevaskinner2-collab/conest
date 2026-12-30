@@ -1,5 +1,9 @@
 part of 'messenger_controller.dart';
 
+final class _GroupPublicationChanged extends StateError {
+  _GroupPublicationChanged() : super('The group changed meanwhile; try again.');
+}
+
 // Use values only. Neither live group lists nor local private keys belong in
 // a review that a caller may hold while the account changes.
 typedef _GroupDeviceBinding = ({
@@ -62,6 +66,7 @@ final class _GroupJoin {
   final Object session;
   final GroupHistoryCoordinator history;
   bool needsPull = false;
+  bool recovering = false;
   bool resumeRequested = false;
 }
 
@@ -110,6 +115,18 @@ final class _GroupAnnouncement {
     version = group.membershipVersion;
     listed = member;
     pending = true;
+  }
+}
+
+/// Wake an eligible sibling row when its other transport releases the ID.
+/// Remember only the identifiers. The vault owns the only pending payload.
+final class _SiblingReplay {
+  final waiting = <String, Set<String>>{};
+  final requested = <String>{};
+
+  void clear() {
+    waiting.clear();
+    requested.clear();
   }
 }
 
@@ -410,7 +427,7 @@ extension GroupAccountsController on MessengerController {
 
   /// Keep whole frames in admission order. An envelope outside the per-item
   /// limit cannot displace an earlier one, even under a different group.
-  bool _parkSiblingEnvelope(RelayEnvelope envelope) {
+  bool _parkSiblingEnvelope(RelayEnvelope envelope, {bool lanIngress = false}) {
     final encoded = jsonEncode(envelope.toJson());
     if (encoded.length > GroupAdmissionQueue.envelopeBytes) return false;
     final size = utf8.encode(encoded).length;
@@ -421,6 +438,7 @@ extension GroupAccountsController on MessengerController {
       conversationId: envelope.conversationId,
       envelopeJson: encoded,
       receivedAt: now,
+      lanIngress: lanIngress,
     );
     _parkedBytes[latest] = size;
     _snapshot = _snapshot.copyWith(
@@ -434,8 +452,10 @@ extension GroupAccountsController on MessengerController {
       _isUnknownSibling(envelope);
 
   @visibleForTesting
-  bool parkSiblingEnvelopeForTesting(RelayEnvelope envelope) =>
-      _parkSiblingEnvelope(envelope);
+  bool parkSiblingEnvelopeForTesting(
+    RelayEnvelope envelope, {
+    bool lanIngress = false,
+  }) => _parkSiblingEnvelope(envelope, lanIngress: lanIngress);
 
   @visibleForTesting
   List<HeldEnvelope> get parkedSiblingEnvelopesForTesting =>
@@ -559,64 +579,121 @@ extension GroupAccountsController on MessengerController {
           held.values.where((p) => p.accountId == profile.accountId).length <
               _maxAnnouncesPerAccount);
 
-  /// A group's devices changed: parked envelopes whose sender is a member
-  /// now are read again (one run at a time per group).
-  void _replaySiblingParked(String groupId, {bool again = true}) {
+  void _resumeSiblingAfterFlight(String id) {
+    final waiting = _siblingReplay.waiting.remove(id);
+    if (waiting == null) return;
+    for (final groupId in waiting) {
+      _replaySiblingParked(groupId);
+    }
+  }
+
+  /// Replay only after the sender has joined the current membership.
+  /// Coalesce arrivals during dispatch and wake contention on release.
+  void _replaySiblingParked(String groupId) {
     final session = _contactApprovalOwner;
-    if (_disposed || session == null || !_replayingSiblings.add(groupId)) {
+    if (_disposed || session == null) return;
+    if (!_replayingSiblings.add(groupId)) {
+      _siblingReplay.requested.add(groupId);
       return;
     }
     bool current() => !_disposed && identical(session, _contactApprovalOwner);
-    bool eligible(HeldEnvelope entry) {
-      final group = _groupById(groupId);
-      final me = identity;
-      return group != null &&
-          me != null &&
-          group.localRemovedAt == null &&
-          !group.isDissolved &&
-          group.hasActiveMember(me.deviceId) &&
-          group.hasActiveMember(entry.senderDeviceId);
-    }
-
-    final now = _now().toUtc();
-    final due = <HeldEnvelope>[];
-    final retired = Set<HeldEnvelope>.identity();
-    final pending = _snapshot.parkedSiblingEnvelopes;
-    for (final entry in pending) {
-      if (now.difference(entry.receivedAt) >= _siblingParkLifetime) {
-        retired.add(entry);
-      } else if (entry.conversationId == groupId && eligible(entry)) {
-        due.add(entry);
+    void waitFor(String id) {
+      if (_inFlightEnvelopeIds.contains(id)) {
+        (_siblingReplay.waiting[id] ??= {}).add(groupId);
+      } else {
+        // The competing dispatch already released its ID during the await.
+        _siblingReplay.requested.add(groupId);
       }
     }
-    if (due.isEmpty && retired.isEmpty) {
-      _replayingSiblings.remove(groupId);
-      return;
-    }
+
     // A concurrent save must still see unprocessed frames. Only retire the
     // exact objects completed here, never a copy re-parked in the meantime.
     unawaited(() async {
       try {
-        for (final entry in due) {
+        final retired = Set<HeldEnvelope>.identity();
+        final pending = _snapshot.parkedSiblingEnvelopes;
+        var source = pending;
+        final cutoff = _now().toUtc().subtract(_siblingParkLifetime);
+        Set<HeldEnvelope>? live;
+        for (final entry in pending) {
           if (!current()) return;
-          final live = _snapshot.parkedSiblingEnvelopes;
-          if (!eligible(entry) ||
-              (!identical(live, pending) && !live.contains(entry))) {
-            continue;
-          }
-          late final RelayEnvelope envelope;
-          try {
-            envelope = RelayEnvelope.fromJson(
-              jsonDecode(entry.envelopeJson) as Map<String, dynamic>,
-            );
-          } catch (_) {
+          if (!entry.receivedAt.isAfter(cutoff)) {
             retired.add(entry);
             continue;
           }
-          final result = await _processEnvelopeBatch([
-            envelope,
-          ], failOnProcessingError: false);
-          if (!result.contended) retired.add(entry);
+          if (entry.conversationId != groupId) continue;
+          if (!identical(source, _snapshot.parkedSiblingEnvelopes)) {
+            source = _snapshot.parkedSiblingEnvelopes;
+            live = Set<HeldEnvelope>.identity()..addAll(source);
+          }
+          if (live != null && !live.contains(entry)) continue;
+          final group = _groupById(groupId);
+          final me = identity;
+          if (group == null || me == null) continue;
+          final canRead =
+              group.hasActiveMember(me.deviceId) &&
+              group.hasActiveMember(entry.senderDeviceId);
+          final removed =
+              group.localRemovedAt != null ||
+              group.isDissolved ||
+              group.removedDeviceIds.contains(entry.senderDeviceId);
+          RelayEnvelope? envelope;
+          if (canRead && !removed) {
+            try {
+              envelope = RelayEnvelope.fromJson(
+                jsonDecode(entry.envelopeJson) as Map<String, dynamic>,
+              );
+            } catch (_) {
+              retired.add(entry);
+              continue;
+            }
+          }
+          final action = GroupAdmissionQueue.replay(
+            member: canRead,
+            removed: removed,
+            aligned:
+                envelope == null ||
+                (envelope.senderDeviceId == entry.senderDeviceId &&
+                    envelope.recipientDeviceId == me.deviceId &&
+                    envelope.conversationId == groupId &&
+                    _siblingGatedKinds.contains(envelope.kind)),
+            busy:
+                envelope != null &&
+                _inFlightEnvelopeIds.contains(envelope.messageId),
+          );
+          switch (action) {
+            case SiblingReplayAction.discard:
+              retired.add(entry);
+              continue;
+            case SiblingReplayAction.park:
+              continue;
+            case SiblingReplayAction.wait:
+              waitFor(envelope!.messageId);
+              continue;
+            case SiblingReplayAction.dispatch:
+              break;
+          }
+          if (envelope == null || !current()) continue;
+          try {
+            final result = await _processEnvelopeBatch(
+              [envelope],
+              ingressKind: entry.lanIngress
+                  ? PeerRouteKind.lan
+                  : PeerRouteKind.relay,
+              route: entry.lanIngress ? MessageRoute.lanDirect : null,
+              failOnProcessingError: true,
+            );
+            if (!current()) return;
+            if (result.contended) {
+              waitFor(envelope.messageId);
+            } else {
+              retired.add(entry);
+            }
+          } catch (_) {
+            // A failed publication or nested save retains the durable row.
+            // Independent messages in this group still get their turns.
+            continue;
+          }
         }
         if (!current() || retired.isEmpty) return;
         _snapshot = _snapshot.copyWith(
@@ -631,8 +708,9 @@ extension GroupAccountsController on MessengerController {
       } finally {
         if (current()) {
           _replayingSiblings.remove(groupId);
-          // Another list may have arrived during dispatch or the save.
-          if (again) _replaySiblingParked(groupId, again: false);
+          if (_siblingReplay.requested.remove(groupId)) {
+            _replaySiblingParked(groupId);
+          }
         }
       }
     }());
@@ -923,12 +1001,11 @@ extension GroupAccountsController on MessengerController {
 
   // ---- Joining a group that already has account members ----------------
 
-  static const int _maxPendingJoins = 8;
+  static const int _maxPendingJoins = GroupPullDescriptor.limit;
   static const Duration _pendingJoinLifetime = Duration(hours: 24);
 
-  /// The stored group, or the invitation of one still being joined (never
-  /// stored, never shown: only used to reach the sender and pull its
-  /// signed history).
+  /// An unfinished invitation is only a way to ask its original sender
+  /// for signed history. It never appears in the stored or visible roster.
   GroupRecord? _groupOrPending(String groupId) {
     final stored = _groupById(groupId);
     if (stored != null) return stored;
@@ -998,6 +1075,8 @@ extension GroupAccountsController on MessengerController {
         !_pendingJoins.containsKey(id)) {
       _dropJoin(_pendingJoins.values.first);
     }
+    final replaced = _pendingJoins[id];
+    if (replaced != null) _dropJoin(replaced);
     _pendingJoins[id] = join;
     history.hintOwner(id, owner!);
     GroupMembershipImport? result;
@@ -1030,9 +1109,142 @@ extension GroupAccountsController on MessengerController {
         result == GroupMembershipImport.duplicate) {
       return _finishPendingJoin(join, direct: true);
     }
+    // The incoming message may be marked seen after this call. Store the
+    // pending proof and exact bindings first, so an interrupted request
+    // never depends on the inviter repeating the original envelope.
+    final pull = GroupPullDescriptor.read(<String, dynamic>{
+      'v': 1,
+      'group': id,
+      'version': incoming.membershipVersion,
+      'at': join.at.microsecondsSinceEpoch,
+      'proof': join.proofId,
+      'root': ?join.root,
+      'owner': owner.deviceId,
+      'ownerAccount': owner.accountId,
+      'ownerKey': owner.publicKeyBase64,
+      'ownerSigning': owner.signingPublicKeyBase64,
+      'ownerIroh': ?owner.irohEndpointId,
+      'issuer': sender.deviceId,
+      'issuerAccount': sender.accountId,
+      'issuerKey': sender.publicKeyBase64,
+      'issuerSigning': ?sender.signingPublicKeyBase64,
+      'pairing': ?sender.pairingRequestId,
+      'recipient': mine.deviceId,
+      'recipientAccount': mine.accountId,
+      'recipientKey': mine.publicKeyBase64,
+      'recipientSigning': ?mine.signingPublicKeyBase64,
+      'recipientAccountKey': ?join.accountKey,
+    });
+    if (pull == null) {
+      _dropJoin(join);
+      return false;
+    }
+    _snapshot = _snapshot.copyWith(
+      pendingGroupPulls: [..._snapshot.pendingGroupPulls, pull],
+    );
+    try {
+      await _saveSnapshotSilently(notify: false);
+    } catch (_) {
+      _dropJoin(join);
+      rethrow;
+    }
+    if (!_joinCurrent(join)) {
+      _dropJoin(join);
+      return false;
+    }
     join.needsPull = true;
     _startJoin(join);
     return false;
+  }
+
+  /// Restore only the route to the original issuer. All addresses are
+  /// looked up again. No peer, group title or policy comes from this row.
+  void _restoreGroupPulls() {
+    final session = _contactApprovalOwner;
+    final me = identity;
+    final rows = _snapshot.pendingGroupPulls;
+    if (session == null || me == null || rows.isEmpty) return;
+    final retained = <Map<String, dynamic>>[];
+    final mine = _groupProfileForIdentity(me);
+    for (final row in GroupPullDescriptor.decode(rows)) {
+      final id = row['group'] as String;
+      final sender = _contactByDeviceId(row['issuer'] as String);
+      if (_groupById(id) != null ||
+          sender == null ||
+          sender.accountId != row['issuerAccount'] ||
+          sender.publicKeyBase64 != row['issuerKey'] ||
+          sender.signingPublicKeyBase64 != row['issuerSigning'] ||
+          sender.pairingRequestId != row['pairing'] ||
+          row['recipient'] != mine.deviceId ||
+          row['recipientAccount'] != mine.accountId ||
+          row['recipientKey'] != mine.publicKeyBase64 ||
+          row['recipientSigning'] != mine.signingPublicKeyBase64 ||
+          row['recipientAccountKey'] != me.accountKeyPublicBase64) {
+        continue;
+      }
+      final at = DateTime.fromMicrosecondsSinceEpoch(
+        row['at'] as int,
+        isUtc: true,
+      );
+      final age = _now().toUtc().difference(at);
+      if (age.isNegative || age > _pendingJoinLifetime) continue;
+      final knownOwner = _contactByDeviceId(row['owner'] as String);
+      // Older descriptors omitted this pinned identity component. Only a
+      // contact with the same original account and keys can supply it.
+      final previousEndpoint = knownOwner != null &&
+              knownOwner.accountId == row['ownerAccount'] &&
+              knownOwner.publicKeyBase64 == row['ownerKey'] &&
+              knownOwner.signingPublicKeyBase64 == row['ownerSigning']
+          ? knownOwner.irohEndpointId
+          : null;
+      final owner = GroupMemberProfile(
+        accountId: row['ownerAccount'] as String,
+        deviceId: row['owner'] as String,
+        displayName: '',
+        bio: '',
+        relayCapable: false,
+        publicKeyBase64: row['ownerKey'] as String,
+        signingPublicKeyBase64: row['ownerSigning'] as String,
+        irohEndpointId: row['ownerIroh'] as String? ?? previousEndpoint,
+        routeHints: const [],
+      );
+      final history = _groupHistory;
+      final join =
+          _GroupJoin(
+              group: GroupRecord(
+                groupId: id,
+                title: '',
+                ownerDeviceId: owner.deviceId,
+                adminDeviceIds: const [],
+                memberDeviceIds: [sender.deviceId, mine.deviceId],
+                removedDeviceIds: const [],
+                suppressedDeviceIds: [
+                  if (owner.deviceId != sender.deviceId) owner.deviceId,
+                ],
+                memberProfiles: [_groupProfileForContact(sender), mine],
+                membershipVersion: row['version'] as int,
+                createdAt: at,
+                updatedAt: at,
+              ),
+              sender: sender,
+              at: at,
+              proofId: row['proof'] as String,
+              root: row['root'] as String?,
+              recipient: mine,
+              accountKey: me.accountKeyPublicBase64,
+              session: session,
+              history: history,
+            )
+            ..needsPull = true
+            ..recovering = true;
+      if (!_joinAuthorized(join)) continue;
+      retained.add(row);
+      _pendingJoins[id] = join;
+      history.hintOwner(id, owner);
+    }
+    if (retained.length != rows.length) {
+      _snapshot = _snapshot.copyWith(pendingGroupPulls: retained);
+    }
   }
 
   bool _joinAuthorized(_GroupJoin join) {
@@ -1077,6 +1289,14 @@ extension GroupAccountsController on MessengerController {
     if (!identical(_pendingJoins[id], join)) return;
     _pendingJoins.remove(id);
     join.history.dropOwnerHint(id);
+    if (_snapshot.pendingGroupPulls.any((row) => row['group'] == id)) {
+      _snapshot = _snapshot.copyWith(
+        pendingGroupPulls: [
+          for (final row in _snapshot.pendingGroupPulls)
+            if (row['group'] != id) row,
+        ],
+      );
+    }
   }
 
   /// A route change closes the old wire, even when the carrier had already
@@ -1111,12 +1331,22 @@ extension GroupAccountsController on MessengerController {
     final id = join.group.groupId;
     if (!_joinCurrent(join) ||
         _joining.containsKey(id) ||
-        _networkCostClass == NetworkCostClass.offline) {
+        (!join.recovering && _networkCostClass == NetworkCostClass.offline)) {
       return;
     }
     join.resumeRequested = false;
     _joining[id] = join;
     try {
+      if (join.recovering) {
+        // The journal may already contain the complete verified chain
+        // after a crash between its last append and the vault publication.
+        await _finishPendingJoin(join, probe: true);
+        join.recovering = false;
+        if (!_joinCurrent(join) ||
+            _networkCostClass == NetworkCostClass.offline) {
+          return;
+        }
+      }
       await join.history.pullMembership(
         id,
         join.sender.deviceId,
@@ -1147,6 +1377,7 @@ extension GroupAccountsController on MessengerController {
   Future<bool> _finishPendingJoin(
     _GroupJoin join, {
     bool direct = false,
+    bool probe = false,
   }) async {
     final id = join.group.groupId;
     if (!_joinCurrent(join)) return false;
@@ -1195,6 +1426,7 @@ extension GroupAccountsController on MessengerController {
       },
     );
     if (stored == null) {
+      if (probe) return false;
       final current = _joinCurrent(join);
       _dropJoin(join);
       return immediate && current;
@@ -2256,6 +2488,8 @@ extension GroupAccountsController on MessengerController {
   /// Re-arms the writers after a start or a change of mode: the 24 hour
   /// wake for new devices of admin accounts comes from the stored times.
   void _rearmOwnerWriters({required bool online}) {
+    _restoreGroupPulls();
+    if (online) _resumePendingJoins();
     final parked = {
       for (final entry in _snapshot.parkedSiblingEnvelopes)
         entry.conversationId,
@@ -2785,10 +3019,15 @@ extension GroupAccountsController on MessengerController {
     }
 
     _persistPinnedLists();
-    final stored = await _commitGroupChange(
-      next,
-      validateDecision: checkDecision,
-    );
+    final GroupRecord stored;
+    try {
+      stored = await _commitGroupChange(next, validateDecision: checkDecision);
+    } on _GroupPublicationChanged {
+      // A profile publication may invalidate this attempt after the planner
+      // ran. Keep the refusal and debounce a fresh decision on the new state.
+      if (sameOwner()) _scheduleOwnerWriter(groupId);
+      rethrow;
+    }
     if (!sameOwner()) return;
     _lastOwnerRecordAt[groupId] = now;
     for (final entry in folds.entries) {
@@ -2946,9 +3185,11 @@ extension GroupAccountsController on MessengerController {
             owner == null ||
             !identical(owner, _contactApprovalOwner) ||
             !identical(history, _groupHistoryService) ||
-            before == null ||
-            !identical(before, _groupById(candidate.groupId))) {
+            before == null) {
           throw StateError('The group changed meanwhile; try again.');
+        }
+        if (!identical(before, _groupById(candidate.groupId))) {
+          throw _GroupPublicationChanged();
         }
       }
 
@@ -3657,6 +3898,7 @@ extension GroupAccountsController on MessengerController {
     _announcedFor.clear();
     _clearPendingJoins();
     _replayingSiblings.clear();
+    _siblingReplay.clear();
     _siblingAnnounceAt.clear();
   }
 }

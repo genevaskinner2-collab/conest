@@ -4,6 +4,7 @@
 /// is reused across two locations with different source timestamps.
 pub const BUILD_ID: Option<&str> = option_env!("CONEST_BUILD_ID");
 
+pub mod accounting;
 pub mod adaptation;
 pub mod authority;
 pub mod block_schedule;

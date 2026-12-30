@@ -1503,3 +1503,296 @@ fn ingress_keeps_tied_arrivals_and_moves_only_setup_ahead_of_the_batch() {
         Some(0x22_b570_a284_9163)
     );
 }
+
+/// Select validation for one inbound envelope. This is a shape check only.
+/// No route, identity or message becomes trusted by passing this check.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Inbound {
+    Drop,
+    Lobby,
+    Link,
+    Exchange,
+    Pair,
+    Session,
+}
+
+pub fn inbound(protocol: i64, age_micros: i64, flags: u32) -> Inbound {
+    use Inbound::*;
+    const DAY: i64 = 86_400_000_000;
+    const LOBBY: u32 = 1;
+    const LINK: u32 = 2;
+    const EXCHANGE: u32 = 4;
+    const ADDRESSED: u32 = 8;
+    const LINK_OPEN: u32 = 16;
+    const PAIR_KIND: u32 = 32;
+    const SESSION_KIND: u32 = 64;
+    const SESSION_READY: u32 = 128;
+    const SESSION_TYPE: u32 = 256;
+    const PAYLOAD: u32 = 512;
+    const NONCE: u32 = 1024;
+    const ENCRYPTED: u32 = 2048;
+    const MAC: u32 = 4096;
+    if flags >= 8192 || !(-DAY..=30 * DAY).contains(&age_micros) {
+        return Drop;
+    }
+    let kind = flags & (LOBBY | LINK | EXCHANGE);
+    if kind == LOBBY {
+        // The reserved mailbox has a separate owner and LAN policy.
+        return if protocol == 1 { Lobby } else { Drop };
+    }
+    if kind.count_ones() > 1 || flags & ADDRESSED == 0 {
+        return Drop;
+    }
+    let fields = flags & (PAYLOAD | NONCE | ENCRYPTED | MAC);
+    let session = SESSION_KIND | SESSION_READY | SESSION_TYPE;
+    match protocol {
+        1 if kind == LINK && flags & LINK_OPEN != 0 && fields & PAYLOAD != 0 => Link,
+        1 if kind == EXCHANGE && fields & PAYLOAD != 0 => Exchange,
+        2 if flags & PAIR_KIND != 0 && fields == NONCE | ENCRYPTED | MAC => Pair,
+        3 if flags & session == session && fields == ENCRYPTED => Session,
+        _ => Drop,
+    }
+}
+
+#[test]
+fn envelope_shape_requires_addressing_live_handlers_and_complete_fields() {
+    use Inbound::*;
+    const DAY: i64 = 86_400_000_000;
+    assert_eq!(inbound(1, 0, 1), Lobby);
+    assert_eq!(inbound(2, 0, 1), Drop);
+    assert_eq!(inbound(1, 0, 2 | 8 | 16 | 512), Link);
+    assert_eq!(inbound(1, 0, 2 | 8 | 512), Drop);
+    assert_eq!(inbound(1, 0, 4 | 8 | 512), Exchange);
+    let pair = 8 | 32 | 1024 | 2048 | 4096;
+    let session = 8 | 64 | 128 | 256 | 2048;
+    assert_eq!(inbound(2, -DAY, pair), Pair);
+    assert_eq!(inbound(2, -DAY - 1, pair), Drop);
+    assert_eq!(inbound(3, 30 * DAY, session), Session);
+    assert_eq!(inbound(3, 30 * DAY + 1, session), Drop);
+    for bit in [8, 32, 512, 1024, 2048, 4096, 8192] {
+        assert_eq!(inbound(2, 0, pair ^ bit), Drop);
+    }
+    for bit in [8, 64, 128, 256, 512, 1024, 2048, 4096, 8192] {
+        assert_eq!(inbound(3, 0, session ^ bit), Drop);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CallPlan {
+    Ignore,
+    Send,
+    Disabled,
+    NoMedia,
+    Refresh,
+    Busy,
+    Receive,
+    Answer,
+    Finish,
+    Acknowledge,
+}
+
+/// Signal admission, before publication and again at outbound handoff.
+/// Terminal controls and busy replies can outlive the local call. A queued
+/// invitation must still belong to the same outgoing ringing session.
+pub fn call_plan(action: u8, flags: u16, age_micros: i64) -> CallPlan {
+    use CallPlan::*;
+    const OUTBOUND: u16 = 1;
+    const AUTHORIZED: u16 = 2;
+    const ACTIVE: u16 = 4;
+    const ENABLED: u16 = 8;
+    const MEDIA: u16 = 16;
+    const CAPABLE: u16 = 32;
+    const FOREGROUND_ALLOWED: u16 = 64;
+    const ORIGINATOR: u16 = 128;
+    const RINGING: u16 = 256;
+    if flags >= 512 || flags & AUTHORIZED == 0 || !(1..=8).contains(&action) {
+        return Ignore;
+    }
+    let outbound = flags & OUTBOUND != 0;
+    let active = flags & ACTIVE != 0;
+    let originator = flags & ORIGINATOR != 0;
+    if action == 1 {
+        if outbound && !(active && originator && flags & RINGING != 0) {
+            return Ignore;
+        }
+        if flags & ENABLED == 0 {
+            return Disabled;
+        }
+        if flags & MEDIA == 0 {
+            return NoMedia;
+        }
+        if flags & CAPABLE == 0 {
+            return Refresh;
+        }
+        if outbound {
+            return if (-5_000_000..=45_000_000).contains(&age_micros) {
+                Send
+            } else {
+                Ignore
+            };
+        }
+        if flags & FOREGROUND_ALLOWED == 0 {
+            return Busy;
+        }
+        if !(-5_000_000..=45_000_000).contains(&age_micros) {
+            return Acknowledge;
+        }
+        return Receive;
+    }
+    let terminal = (3..=6).contains(&action);
+    if outbound {
+        return if terminal || (active && (action != 2 || !originator)) {
+            Send
+        } else {
+            Ignore
+        };
+    }
+    match (active, action) {
+        (false, _) => Ignore,
+        (true, 2) => Answer,
+        (true, 3..=6) => Finish,
+        _ => Acknowledge,
+    }
+}
+
+#[test]
+fn calls_keep_remote_acceptance_local_ringing_and_terminal_sends_distinct() {
+    use CallPlan::*;
+    assert_eq!(call_plan(1, 510, 45_000_000), Receive);
+    assert_eq!(call_plan(1, 510, 45_000_001), Acknowledge);
+    assert_eq!(call_plan(1, 510, -5_000_001), Acknowledge);
+    assert_eq!(call_plan(1, 510 ^ 64, 0), Busy);
+    assert_eq!(call_plan(1, 510 ^ 32, 0), Refresh);
+    assert_eq!(call_plan(1, 510 ^ 16, 0), NoMedia);
+    assert_eq!(call_plan(1, 510 ^ 8, 0), Disabled);
+    for bit in [2, 4, 128, 256] {
+        assert_eq!(call_plan(1, 511 ^ bit, 0), Ignore);
+    }
+    assert_eq!(call_plan(1, 511, 0), Send);
+    assert_eq!(call_plan(2, 6, 0), Answer);
+    assert_eq!(call_plan(2, 7, 0), Send);
+    assert_eq!(call_plan(2, 7 | 128, 0), Ignore);
+    for action in 3..=6 {
+        assert_eq!(call_plan(action, 3, 0), Send);
+        assert_eq!(call_plan(action, 2, 0), Ignore);
+        assert_eq!(call_plan(action, 6, 0), Finish);
+    }
+    assert_eq!(call_plan(7, 3, 0), Ignore);
+    assert_eq!(call_plan(8, 6, 0), Acknowledge);
+    assert_eq!(call_plan(9, 511, 0), Ignore);
+}
+
+/// Finish an inbound batch. Only the last overlapping handler flushes the
+/// UI. Parking a transfer still requires a write, since the relay caller
+/// skips its ordinary pre-acknowledgment write for telemetry-only batches.
+pub fn batch_actions(flags: u16) -> Option<u8> {
+    const LIVE: u16 = 1;
+    const LAST: u16 = 2;
+    const DIRTY: u16 = 4;
+    const REVISION: u16 = 8;
+    const PARKED: u16 = 16;
+    const DURABLE: u16 = 32;
+    const CALLER_SAVES: u16 = 64;
+    const STRICT: u16 = 128;
+    const FAILED: u16 = 256;
+    if flags >= 512 {
+        return None;
+    }
+    if flags & LIVE == 0 {
+        return Some(16); // Retain the lease, never write the replacement profile.
+    }
+    let publish = flags & (LAST | DIRTY) == LAST | DIRTY;
+    let refresh = publish && flags & REVISION != 0;
+    let save = flags & PARKED != 0 && flags & (DURABLE | CALLER_SAVES) != DURABLE | CALLER_SAVES;
+    let fail = flags & (STRICT | FAILED) == STRICT | FAILED;
+    Some(
+        u8::from(publish)
+            | (u8::from(refresh) << 1)
+            | (u8::from(save) << 2)
+            | (u8::from(fail) << 3),
+    )
+}
+
+#[test]
+fn batches_preserve_parked_writes_and_release_only_current_notifications() {
+    assert_eq!(batch_actions(0), Some(16));
+    assert_eq!(batch_actions(510), Some(16));
+    assert_eq!(batch_actions(1 | 4 | 8), Some(0));
+    assert_eq!(batch_actions(1 | 2 | 4), Some(1));
+    assert_eq!(batch_actions(1 | 2 | 4 | 8), Some(3));
+    assert_eq!(batch_actions(1 | 16 | 64), Some(4));
+    assert_eq!(batch_actions(1 | 16 | 32), Some(4));
+    assert_eq!(batch_actions(1 | 16 | 32 | 64), Some(0));
+    assert_eq!(batch_actions(1 | 16 | 128 | 256), Some(12));
+    assert_eq!(batch_actions(512), None);
+}
+
+/// Deferred writes share the first timer. An ordinary explicit save takes
+/// the pending callers with it, but a vetoable contact decision never does.
+/// Completion tickets describe writes, never captured snapshots. A later
+/// lifecycle retry serializes the current profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SaveAction {
+    Retired,
+    Join,
+    Schedule,
+    Write,
+    Drain,
+    Wait,
+    Publish,
+    Retry,
+}
+
+pub fn save_action(
+    event: u8,
+    flags: u8,
+    ticket: u64,
+    published: u64,
+    failed: u64,
+) -> Option<SaveAction> {
+    use SaveAction::*;
+    const LIVE: u8 = 1;
+    const PENDING: u8 = 2;
+    const EXTERNAL_CHANGES: u8 = 4;
+    const SUCCESS: u8 = 8;
+    const CLAIMED: u8 = 16;
+    const STAGED: u8 = 32;
+    if flags >= 64 || event > 4 || (event == 4 && ticket == 0) {
+        return None;
+    }
+    if flags & LIVE == 0 {
+        return Some(Retired);
+    }
+    let pending = flags & PENDING != 0;
+    Some(match event {
+        0 if pending => Join,
+        0 => Schedule,
+        1 if pending => Drain,
+        1 | 2 => Write,
+        3 if pending => Drain,
+        3 if flags & EXTERNAL_CHANGES != 0 || failed > published => Write,
+        3 => Wait,
+        4 if flags & STAGED != 0 || ticket <= published => Wait,
+        4 if flags & SUCCESS != 0 => Publish,
+        4 if flags & CLAIMED != 0 && ticket > failed => Retry,
+        _ => Wait,
+    })
+}
+
+#[test]
+fn lifecycle_retries_failed_deferred_edits_only_until_a_covering_write() {
+    use SaveAction::*;
+    assert_eq!(save_action(0, 1, 0, 0, 0), Some(Schedule));
+    assert_eq!(save_action(0, 3, 0, 0, 0), Some(Join));
+    assert_eq!(save_action(1, 3, 0, 0, 0), Some(Drain));
+    assert_eq!(save_action(2, 3, 0, 0, 0), Some(Write));
+    assert_eq!(save_action(3, 3, 0, 0, 0), Some(Drain));
+    assert_eq!(save_action(4, 17, 1, 0, 0), Some(Retry));
+    assert_eq!(save_action(4, 17, 1, 2, 0), Some(Wait));
+    assert_eq!(save_action(4, 9, 2, 0, 1), Some(Publish));
+    assert_eq!(save_action(4, 41, 2, 0, 1), Some(Wait));
+    assert_eq!(save_action(3, 1, 0, 0, 1), Some(Write));
+    assert_eq!(save_action(3, 1, 0, 2, 1), Some(Wait));
+    assert_eq!(save_action(4, 24, 2, 0, 1), Some(Retired));
+    assert_eq!(save_action(4, 1, 0, 0, 0), None);
+}

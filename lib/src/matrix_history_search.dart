@@ -73,9 +73,9 @@ final class MatrixHistorySearch {
         previous != null &&
         identical(timeline, previous.timeline) &&
         previous.query == text &&
-        previous._limit == limit &&
+        previous._limit <= limit &&
         previous._revision == result._revision;
-    if (reuse && previous.upToDate) return previous;
+    if (reuse && previous._limit == limit && previous.upToDate) return previous;
 
     final budget = Stopwatch()..start();
     final engine = ConversationSearch(text.split(RegExp(r'\s+')));
@@ -131,7 +131,12 @@ final class MatrixHistorySearch {
           if (result.more) break;
           result._hits.add(hit);
         }
-        if (!await range(previous._first - 1, result._first)) return null;
+        // A full page stopped at its first unseen match. Resume just past
+        // that event, even if sync extended either end in the meantime.
+        final scannedThrough = previous.more
+            ? previous._hits.last.position
+            : previous._first;
+        if (!await range(scannedThrough - 1, result._first)) return null;
       } else if (!await range(result._last, result._first)) {
         return null;
       }

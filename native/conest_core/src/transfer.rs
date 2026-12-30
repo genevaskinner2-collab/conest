@@ -44,6 +44,74 @@ pub fn inbound_window(block: u32) -> u8 {
     }
 }
 
+/// Retained account objects use the deployed direct-mail geometry and
+/// carry exactly one authenticated ciphertext, including its 16-byte tag.
+/// A provider cannot turn a direct-only attachment into a retained file.
+pub fn retained_piece_bytes(size: u64, block: u64, count: u64, index: u64) -> Option<u64> {
+    if size == 0
+        || size > MAILBOX_LIMIT
+        || block != u64::from(ATTACHMENT_BLOCK_SIZE)
+        || count != size.div_ceil(block)
+        || index >= count
+    {
+        return None;
+    }
+    Some((size - index * block).min(block) + 16)
+}
+
+#[test]
+fn retained_ranges_are_a_complete_bounded_partition() {
+    let block = u64::from(ATTACHMENT_BLOCK_SIZE);
+    for size in [1, block, block + 1, 16 * block - 1, MAILBOX_LIMIT] {
+        let count = size.div_ceil(block);
+        assert_eq!(
+            (0..count)
+                .map(|i| retained_piece_bytes(size, block, count, i).unwrap() - 16)
+                .sum::<u64>(),
+            size
+        );
+        assert_eq!(retained_piece_bytes(size, block, count, count), None);
+        assert_eq!(retained_piece_bytes(size, block, count + 1, 0), None);
+        assert_eq!(retained_piece_bytes(size, 0, count, 0), None);
+    }
+    assert_eq!(retained_piece_bytes(MAILBOX_LIMIT + 1, block, 241, 0), None);
+    assert_eq!(retained_piece_bytes(u64::MAX, block, 1, 0), None);
+}
+
+/// A receiver waiting for a source can resume on the independent LAN
+/// channel or on a registered adapter. Capability and permission must
+/// describe the same adapter. No address or identity crosses this check.
+pub fn has_file_source(
+    registered: u64,
+    bulk: u64,
+    permitted: u64,
+    lan_running: bool,
+    lan_fresh: bool,
+    lan_permitted: bool,
+) -> bool {
+    registered & bulk & permitted != 0 || lan_running && lan_fresh && lan_permitted
+}
+
+#[test]
+fn stale_direct_endpoints_and_disjoint_carriers_cannot_resume_a_file() {
+    for flags in 0..8 {
+        let check = |registry, bulk, permitted| {
+            has_file_source(
+                registry,
+                bulk,
+                permitted,
+                flags & 1 != 0,
+                flags & 2 != 0,
+                flags & 4 != 0,
+            )
+        };
+        assert_eq!(check(0, 0, 0), flags == 7);
+        assert_eq!(check(3, 5, 6), flags == 7);
+        assert!(check(3, 5, 7));
+        assert!(check(1 << 62, 1 << 62, 1 << 62));
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 #[repr(i64)]
 pub enum Offer {

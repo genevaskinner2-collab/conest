@@ -35,7 +35,9 @@ class NostrChatMessage {
     final id = json['id'];
     final author = json['author'];
     final text = json['text'];
-    final at = DateTime.tryParse(json['at'] as String? ?? '');
+    final timestamp = json['at'];
+    if (timestamp is! String) return null;
+    final at = DateTime.tryParse(timestamp);
     if (id is! String || author is! String || text is! String || at == null) {
       return null;
     }
@@ -100,18 +102,34 @@ class NostrChat {
   static NostrChat? fromJson(Object? json) {
     if (json is! Map<String, dynamic>) return null;
     final people = json['people'];
-    if (people is! List || people.isEmpty) return null;
+    if (people is! List ||
+        people.isEmpty ||
+        people.length > NostrChats.maxPeople) {
+      return null;
+    }
+    // Dropping a bad participant could restore a group under another chat's
+    // key. Reject the entire identity instead of guessing its recipients.
+    final members = <String>{};
+    for (final person in people) {
+      if (person is! String ||
+          person.trim().isEmpty ||
+          person.contains(',') ||
+          !members.add(person)) {
+        return null;
+      }
+    }
+    final rows = json['messages'];
+    final messages = <NostrChatMessage>[
+      if (rows is List)
+        for (final row in rows) ?NostrChatMessage.fromJson(row),
+    ];
+    final subject = json['subject'];
+    final unread = json['unread'];
     return NostrChat(
-      people: [
-        for (final person in people)
-          if (person is String) person,
-      ]..sort(),
-      subject: json['subject'] as String?,
-      messages: [
-        for (final message in json['messages'] as List? ?? const [])
-          ?NostrChatMessage.fromJson(message),
-      ],
-      unread: json['unread'] as int? ?? 0,
+      people: members.toList()..sort(),
+      subject: subject is String ? subject : null,
+      messages: messages,
+      unread: unread is int ? unread.clamp(0, messages.length) : 0,
       kept: json['kept'] == true,
     );
   }
@@ -289,6 +307,40 @@ class NostrChats {
     final names = json['names'];
     final deleted = json['deleted'];
     final hints = json['hints'];
+    final rows = json['chats'];
+    final restored = <String, NostrChat>{};
+    final partial = <String>{};
+    if (rows is List) {
+      for (final row in rows) {
+        if (row is! Map<String, dynamic>) continue;
+        final chat = NostrChat.fromJson(row);
+        if (chat == null) continue;
+        final key = chat.key;
+        final messages = row['messages'];
+        final unread = row['unread'];
+        final damaged =
+            messages is! List ||
+            messages.length != chat.messages.length ||
+            (unread != null && (unread is! int || unread != chat.unread)) ||
+            (row['subject'] != null && row['subject'] is! String) ||
+            (row['kept'] != null && row['kept'] is! bool);
+
+        // A recovered row is a fallback. Never merge histories or revive
+        // earlier messages when a later intact row is intentionally empty.
+        if (damaged) {
+          final prior = restored[key];
+          if (prior != null &&
+              (!partial.contains(key) ||
+                  prior.messages.length > chat.messages.length)) {
+            continue;
+          }
+          partial.add(key);
+        } else {
+          partial.remove(key);
+        }
+        restored[key] = chat;
+      }
+    }
     return NostrChats(
       hints: {
         if (hints is Map<String, dynamic>)
@@ -305,10 +357,7 @@ class NostrChats {
             if (DateTime.tryParse(value is String ? value : '') case final at?)
               key: at.toUtc(),
       },
-      chats: {
-        for (final chat in json['chats'] as List? ?? const [])
-          if (NostrChat.fromJson(chat) case NostrChat parsed) parsed.key: parsed,
-      },
+      chats: restored,
       names: {
         if (names is Map<String, dynamic>)
           for (final MapEntry(:key, :value) in names.entries)

@@ -7629,4 +7629,34 @@ class AppLocalizationsAr extends AppLocalizations {
   @override
   String get telegramAlbumUnconfirmed =>
       'ربما أُرسلت بعض الصور. تحقّق من المحادثة قبل إعادة الإرسال.';
+
+  @override
+  String get telegramOpenExternal => 'هل تريد فتح هذا الملف في تطبيق آخر؟';
+
+  @override
+  String get telegramFilterUnread => 'غير مقروءة';
+
+  @override
+  String get telegramFilterChannels => 'القنوات';
+
+  @override
+  String get telegramFilterDrafts => 'المسودات';
+
+  @override
+  String get matrixCopyAction => 'استخدام نسخة من Matrix';
+
+  @override
+  String get matrixCopyInfo =>
+      'اختر ملفًا سبق تنزيله في Matrix. يتحقق منه Conest على هذا الجهاز وقد ينزّل الأجزاء الناقصة من مصادر أخرى مسموح بها.';
+
+  @override
+  String get matrixCopyEmpty =>
+      'لم يُعثر على ملف مطابق في محادثات Matrix المحمّلة على هذا الجهاز.';
+
+  @override
+  String get matrixCopyUnavailable =>
+      'تعذّر التحقق من هذه النسخة. اختر ملفًا آخر أو استخدم التنزيل العادي.';
+
+  @override
+  String get matrixCopyConfirm => 'التحقق والتنزيل';
 }

@@ -72,6 +72,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 # Bluetooth mesh (WinRT).
 windows = { version = "0.62.2", features = ["Devices_Bluetooth", "Devices_Bluetooth_Advertisement", "Devices_Bluetooth_GenericAttributeProfile", "Devices_Enumeration", "Devices_Radios", "Foundation_Collections", "Storage_Streams", "Win32_System_WinRT"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22.4"
 

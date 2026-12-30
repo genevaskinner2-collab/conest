@@ -103,6 +103,39 @@ void main() {
     },
   );
 
+  test('linked reservations retire once with their exact source turn', () {
+    final set = BlockSourceSet(primary: _sender, blockBytes: _block)
+      ..add(_laptop);
+    final released = <Object>[];
+    Object bind(int index, BlockSource peer) {
+      set.begin(index, peer, hedge: set.hasRequest(index));
+      final turn = set.requestTurn(index, peer)!;
+      expect(set.bindPeerRetirement(index, peer, turn, () => released.add(turn)), isTrue);
+      expect(set.bindPeerRetirement(index, peer, turn, () => fail('duplicate')), isFalse);
+      return turn;
+    }
+
+    final primary = bind(0, _sender);
+    final backup = bind(0, _laptop);
+    expect(set.cancelRequest(0, _sender, primary), isFalse);
+    expect(released, [primary]);
+    final retry = bind(0, _sender);
+    expect(set.bindPeerRetirement(0, _sender, primary, () => fail('stale')), isFalse);
+    expect(set.cancelRequest(0, _sender, primary), isFalse);
+    set.delivered(0, _sender);
+    expect(released, [primary, backup, retry]);
+    final failed = bind(1, _laptop);
+    set.failed(1, _laptop);
+    final reconciled = bind(2, _sender);
+    set.reconcile({});
+    final unplugged = bind(3, _laptop);
+    set.peerRouteChanged(_laptop.id);
+    final expired = bind(4, _sender);
+    set.timedOut();
+    set.resetRoutes();
+    expect(released, [primary, backup, retry, failed, reconciled, unplugged, expired]);
+  });
+
   test('a cable replug retires only that peer and preserves live hedges', () {
     const relay = BlockSource.relayBlob('server');
     final sources = BlockSourceSet(primary: _sender, blockBytes: _block)
@@ -141,6 +174,29 @@ void main() {
 
   group('BlockSourceSet', () {
     for (final native in [true, false]) {
+      test('selected local pieces fill only their own read slots $native', () {
+        const copy = BlockSource.retained('local');
+        final set =
+            BlockSourceSet(
+                primary: _sender,
+                blockBytes: _block,
+                windowPerSource: 4,
+                useNativePlanner: native,
+              )
+              ..begin(0, _sender)
+              ..add(copy)
+              ..retainWithin(2, localCache: copy);
+        final choose = set.planWindow();
+        for (var index = 1; index <= 2; index++) {
+          expect(choose(index), copy);
+          set.begin(index, copy);
+        }
+        expect(choose(3), isNull);
+        expect(set.inFlightOn(_sender), 1);
+        set.remove(copy);
+        expect(choose(3), _sender);
+      });
+
       test(
         'path limit follows live peer leases and leaves direct sources alone $native',
         () {

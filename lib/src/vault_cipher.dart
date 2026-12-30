@@ -28,6 +28,10 @@ class VaultCipher {
         utf8.encode('conest.saved.local.v2/$owner/$profile/set'),
       );
 
+  /// Accounting checkpoints cannot be substituted for vaults or Saved sets.
+  VaultCipher forSyncAccounting(String owner) =>
+      VaultCipher._(_native, utf8.encode('conest.sync.accounting.v1/$owner'));
+
   // Reuse the bounded ChaCha20-Poly1305 primitive with this vault's AAD.
   // Larger snapshots use the original unchunked algorithm. A native error
   // is final: never retry a failed authentication with another backend.
