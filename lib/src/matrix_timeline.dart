@@ -428,6 +428,7 @@ class MatrixTimeline {
       _events[eventId] = _HiddenEvent(position);
       _discardEdits(eventId);
       if (redacted ||
+          relType != 'm.annotation' ||
           target is! String ||
           _pendingRedactions.contains(target)) {
         return;

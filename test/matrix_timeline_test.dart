@@ -1267,6 +1267,31 @@ void main() {
       expect(timeline.reactionEventId('m', 'yes', '@b:x'), isNull);
     }
 
+    test('a non-annotation cannot become a reaction toggle target', () {
+      final thread = reaction('thread', 'm', 'yes');
+      thread['content']['m.relates_to']['rel_type'] = 'm.thread';
+      final timeline = MatrixTimeline()..appendAll([original, thread]);
+      expectRemoved(timeline);
+
+      timeline.appendAll([annotation]);
+      expect(timeline.reactionEventId('m', 'yes', '@b:x'), 'r');
+      timeline.appendAll([removal]);
+      expectRemoved(timeline);
+    });
+
+    test('history does not park reactions missing the annotation type', () {
+      final missing = reaction('missing', 'm', 'yes');
+      missing['content']['m.relates_to'].remove('rel_type');
+      final invalid = reaction('invalid', 'm', 'yes');
+      invalid['content']['m.relates_to']['rel_type'] = null;
+      final timeline = MatrixTimeline()
+        ..prependPage([missing, invalid, annotation])
+        ..prependPage([original]);
+      expect(timeline.reactionEventId('m', 'yes', '@b:x'), 'r');
+      timeline.appendAll([removal]);
+      expectRemoved(timeline);
+    });
+
     test('newest-first history does not restore a removed reaction', () {
       final timeline = MatrixTimeline()
         ..prependPage([removal, annotation, original])
