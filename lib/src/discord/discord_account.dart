@@ -173,6 +173,18 @@ final class DiscordAccount {
   DiscordFavorites? _favorites;
   DiscordFavorites? get favorites => _favorites;
   DiscordSignInError? _error;
+  DiscordPostTarget? _destination;
+  DiscordPostTarget? get _postTarget => _destination;
+  set _postTarget(DiscordPostTarget? target) {
+    if (!identical(_destination, target)) _sentPosts = const [];
+    _destination = target;
+  }
+
+  List<DiscordPostReceipt> _sentPosts = const [];
+  List<DiscordPostReceipt> get sentChannelPosts =>
+      postTarget == null ? const [] : _sentPosts;
+  DiscordPostingError? _postingError;
+  Object? _choice;
   DiscordPictureRequest? _picture;
   final _clock = Stopwatch()..start();
   Duration _pictureRetry = Duration.zero;
@@ -277,6 +289,9 @@ final class DiscordAccount {
     _expiredUser = null;
     _directory = null;
     _favorites = null;
+    _postTarget = null;
+    _postingError = null;
+    _choice = null;
     _readConnections = false;
     _busy = false;
     _error = null;
@@ -642,6 +657,8 @@ final class DiscordAccount {
       _readConnections = includeConnections;
       _directory = data;
       _favorites = favorites;
+      _postTarget = null;
+      _postingError = null;
       previous?.close();
     } catch (error) {
       if (current()) _error = _reason(error);
@@ -661,6 +678,167 @@ final class DiscordAccount {
   Future<void> refresh(DiscordDirectory current) async {
     if (!identical(_directory, current)) return;
     await _run((client) => client.refresh(current.userId));
+  }
+
+  DiscordChannelGateway? get _posting {
+    final active = _active;
+    return active is DiscordChannelAccess
+        ? (active as DiscordChannelAccess).posting
+        : null;
+  }
+
+  bool get canPostToChannel =>
+      !_disposed && _directory != null && canConnect() && _posting != null;
+  DiscordPostTarget? get postTarget => canPostToChannel ? _postTarget : null;
+  DiscordPostingError? get postingError => _postingError;
+
+  bool _postCurrent(
+    Object owner,
+    DiscordDirectory current,
+    DiscordPostTarget? target,
+  ) =>
+      canPostToChannel &&
+      identical(owner, incarnation) &&
+      identical(current, _directory) &&
+      identical(target, _postTarget) &&
+      (target == null || target.server(current) != null);
+
+  Future<void> chooseChannel(
+    Object owner,
+    DiscordDirectory current,
+    Object choice,
+    DiscordBrowser open,
+  ) async {
+    if (_busy || retryAt != null || !_postCurrent(owner, current, null)) return;
+    _choice = choice;
+    try {
+      await _run((_) async {
+        if (!identical(_choice, choice)) return;
+        final target = await _posting!.choose(current, open);
+        if (!identical(_choice, choice) ||
+            !_postCurrent(owner, current, null)) {
+          return;
+        }
+        if (target.server(current) == null) throw DiscordPostingError.consent;
+        _postTarget = target;
+      });
+    } finally {
+      if (identical(_choice, choice)) _choice = null;
+    }
+  }
+
+  void cancelChannelChoice(Object choice) {
+    if (!identical(_choice, choice)) return;
+    _choice = null;
+    _posting?.cancelChoice();
+  }
+
+  Future<String?> sendChannelText(
+    Object owner,
+    DiscordDirectory current,
+    DiscordPostTarget target,
+    String text,
+  ) async {
+    if (!_postCurrent(owner, current, target) ||
+        text.trim().isEmpty ||
+        text.length > 2000) {
+      return null;
+    }
+    final message = await _run((_) async {
+      final receipt = await _posting!.send(current, target, text);
+      if (_postCurrent(owner, current, target)) _recordPost(receipt);
+      return receipt.id;
+    });
+    return _postCurrent(owner, current, target) ? message : null;
+  }
+
+  // The native session owns the bounded receipt window. Never project
+  // message bodies from the channel or persist this text in a saved login.
+  void _recordPost(DiscordPostReceipt receipt) {
+    _sentPosts = List.unmodifiable([
+      if (receipt.revision != null) receipt,
+      for (final entry in _sentPosts)
+        if (entry.id != receipt.id && entry.id != receipt.expired) entry,
+    ]);
+  }
+
+  Future<bool> editChannelPost(
+    Object owner,
+    DiscordDirectory current,
+    DiscordPostTarget target,
+    DiscordPostReceipt post,
+    String text,
+  ) => _changeChannelPost(owner, current, target, post, text);
+
+  Future<bool> deleteChannelPost(
+    Object owner,
+    DiscordDirectory current,
+    DiscordPostTarget target,
+    DiscordPostReceipt post,
+  ) => _changeChannelPost(owner, current, target, post, null);
+
+  Future<bool> _changeChannelPost(
+    Object owner,
+    DiscordDirectory current,
+    DiscordPostTarget target,
+    DiscordPostReceipt post,
+    String? replacement,
+  ) async {
+    bool active() =>
+        _postCurrent(owner, current, target) && _sentPosts.contains(post);
+    if (!active() ||
+        post.revision == null ||
+        replacement != null &&
+            (replacement == post.text ||
+                replacement.trim().isEmpty ||
+                replacement.length > 2000)) {
+      return false;
+    }
+    void forget() {
+      _sentPosts = List.unmodifiable(
+        _sentPosts.where((item) => !identical(item, post)),
+      );
+    }
+
+    return await _run((_) async {
+          if (!active()) return false;
+          try {
+            if (replacement == null) {
+              await _posting!.deletePost(current, target, post);
+              if (!active()) return false;
+              forget();
+            } else {
+              final receipt = await _posting!.editPost(
+                current,
+                target,
+                post,
+                replacement,
+              );
+              if (!active() || receipt.id != post.id) return false;
+              _recordPost(receipt);
+            }
+            return true;
+          } on DiscordPostingError catch (issue) {
+            if (issue == DiscordPostingError.postChanged && active()) forget();
+            rethrow;
+          }
+        }) ??
+        false;
+  }
+
+  Future<bool> removeChannel(
+    Object owner,
+    DiscordDirectory current,
+    DiscordPostTarget target,
+  ) async {
+    if (!_postCurrent(owner, current, target)) return false;
+    return await _run((_) async {
+          await _posting!.remove(current, target);
+          if (!_postCurrent(owner, current, target)) return false;
+          _postTarget = null;
+          return true;
+        }) ??
+        false;
   }
 
   bool get canReviewAccess =>
@@ -835,6 +1013,7 @@ final class DiscordAccount {
     bool current() => !_disposed && identical(owner, _selection);
     _busy = true;
     _error = null;
+    _postingError = null;
     try {
       changed();
       if (!current() || !canConnect()) return null;
@@ -865,9 +1044,16 @@ final class DiscordAccount {
         }
         _clearOpening();
         _expiredUser = null;
+        if (_postTarget?.server(value) == null) _postTarget = null;
         _directory = value;
       }
       return value;
+    } on DiscordPostingError catch (issue) {
+      if (current()) {
+        _postingError = issue;
+        if (issue == DiscordPostingError.changed) _postTarget = null;
+      }
+      return null;
     } catch (error) {
       if (!current()) return null;
       final reason = _reason(error);

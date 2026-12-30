@@ -75,7 +75,11 @@ class TdRouter {
     void Function()? onLost,
   }) {
     _clients[clientId] = handler;
-    if (onLost != null) _lost[clientId] = onLost;
+    if (onLost == null) {
+      _lost.remove(clientId);
+    } else {
+      _lost[clientId] = onLost;
+    }
   }
 
   void unregister(int clientId) {
@@ -309,7 +313,11 @@ class NativeTdEngine implements TdEngine {
         'td_create_client_id',
       )() {
     _SharedTdReader.router.register(_clientId, _onObject, onLost: _onLost);
-    // Keep TDLib's own log (it can hold identifiers) off stderr.
+  }
+
+  // td_create_client_id itself can log identifiers. Require TDLib's
+  // acknowledgement before allocating the first client or its reader.
+  static bool _silence(DynamicLibrary library) {
     final execute = library.lookupFunction<_ExecuteNative, _ExecuteNative>(
       'td_execute',
     );
@@ -318,7 +326,12 @@ class NativeTdEngine implements TdEngine {
       'new_verbosity_level': 0,
     }).toNativeUtf8();
     try {
-      execute(request);
+      final result = execute(request);
+      if (result == nullptr) return false;
+      final answer = jsonDecode(result.toDartString());
+      return answer is Map && answer['@type'] == 'ok';
+    } on FormatException {
+      return false;
     } finally {
       malloc.free(request);
     }
@@ -353,7 +366,9 @@ class NativeTdEngine implements TdEngine {
   static NativeTdEngine? tryCreate() {
     for (final candidate in tdjsonLibraryCandidates()) {
       final library = _load(candidate);
-      if (library != null) return NativeTdEngine._(candidate, library);
+      if (library != null && _silence(library)) {
+        return NativeTdEngine._(candidate, library);
+      }
     }
     return null;
   }
@@ -389,8 +404,10 @@ class NativeTdEngine implements TdEngine {
 
   void _onObject(Map<String, dynamic> object) {
     final extra = object['@extra'];
-    if (extra is String && _pending.containsKey(extra)) {
-      _pending.remove(extra)!.complete(object);
+    if (extra != null) {
+      // An answer remains an answer after its future has timed out. Never
+      // pass a retired request's payload to the unsolicited update stream.
+      if (extra is String) _pending.remove(extra)?.complete(object);
       return;
     }
     if (object['@type'] == 'updateAuthorizationState' &&

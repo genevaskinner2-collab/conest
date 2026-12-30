@@ -351,8 +351,21 @@ extension GroupAccountsController on MessengerController {
   /// What the last resolution of [groupId] found: devices ignored as
   /// unverified, devices waiting for approval, accounts without a usable
   /// device. For the group info screens.
-  GroupResolution? groupAccountStatus(String groupId) =>
-      _groupResolutions[groupId];
+  GroupResolution? groupAccountStatus(String groupId) {
+    final cached = _groupResolutions[groupId];
+    if (cached == null) return null;
+    final conflict =
+        _groupHistoryService?.loadedMembershipConflict(groupId) ?? false;
+    if (cached.membershipConflict == conflict) return cached;
+    return _groupResolutions[groupId] = cached.withMembershipConflict(conflict);
+  }
+
+  // Two signed branches can leave the displayed roster unchanged. Publish
+  // that status transition without rebuilding on every repeated proof.
+  void _publishMembershipConflict(String groupId) {
+    final previous = _groupResolutions[groupId];
+    if (!identical(previous, groupAccountStatus(groupId))) notifyListeners();
+  }
 
   // An account id is a name anyone can claim. A contact with this id
   // and a different account key is not the account in this group.
@@ -2060,9 +2073,40 @@ extension GroupAccountsController on MessengerController {
     });
   }
 
+  // A local display edit replaces the identity object. A fresh operation
+  // can still run for that same installation and signed account list.
+  bool _sameGroupWriterSession(
+    IdentityRecord me,
+    Object generation,
+    Object session,
+    GroupHistoryCoordinator history,
+  ) {
+    if (!identical(session, _contactApprovalOwner) ||
+        !identical(history, _groupHistoryService)) {
+      return false;
+    }
+    final live = _accountOperationOwner(me, generation);
+    return live != null &&
+        identical(me.accountDeviceList, live.accountDeviceList);
+  }
+
+  bool _samePublishedMembership(GroupRecord group) {
+    final fresh = _groupById(group.groupId);
+    return fresh != null &&
+        fresh.localRemovedAt == null &&
+        !fresh.isDissolved &&
+        fresh.createdAt == group.createdAt &&
+        fresh.membershipVersion == group.membershipVersion &&
+        GroupMembershipHistory.sameMembership(
+          group.signedView,
+          fresh.signedView,
+        );
+  }
+
   Future<void> _runDeputy(String groupId) async {
     final me = _snapshot.identity;
     final session = _contactApprovalOwner;
+    final generation = _contactApprovalGeneration;
     final group = _groupById(groupId);
     if (_disposed ||
         session == null ||
@@ -2084,16 +2128,35 @@ extension GroupAccountsController on MessengerController {
         identical(history, _groupHistoryService) &&
         identical(view, _deviceListViews[groupId]) &&
         view.epoch == epoch;
+    // A profile edit replaces the local identity or displayed group even
+    // when the account and its signed list are unchanged. Retire this
+    // attempt and schedule a new election, never reuse the old decision.
+    void retryAfterPublication() {
+      if (!_sameGroupWriterSession(me, generation, session, history) ||
+          !identical(view, _deviceListViews[groupId]) ||
+          view.epoch != epoch ||
+          !_samePublishedMembership(group)) {
+        return;
+      }
+      _scheduleDeputy(groupId);
+    }
+
     final claim = await history.deputyClaim(groupId);
-    if (claim == null ||
-        !sameClaim() ||
-        !identical(group, _groupById(groupId))) {
+    if (claim == null) return;
+    if (!sameClaim() || !identical(group, _groupById(groupId))) {
+      retryAfterPublication();
       return;
     }
     // A profile announcement can change locally displayed capabilities.
     // Elect from the signed projection, exactly as the validator will.
     final head = claim.authority;
     final signed = head.group;
+    if (!claim.resolving && signed.membershipVersion > group.membershipVersion) {
+      // The prior attempt may already have reached the journal when a
+      // profile refresh interrupted publication to the local group list.
+      await _adoptMembershipHead(groupId);
+      return;
+    }
     final entry = signed.memberAccounts
         .where((e) => e.accountId == me.accountId)
         .firstOrNull;
@@ -2137,20 +2200,28 @@ extension GroupAccountsController on MessengerController {
       updatedAt: _now().toUtc(),
     );
     void validateDecision(String id) {
+      if (!identical(me, identity) || !identical(group, _groupById(groupId))) {
+        throw _GroupPublicationChanged();
+      }
       if (id != head.id ||
           !sameClaim() ||
-          !identical(group, _groupById(groupId)) ||
           !identical(current, view.current(me.accountId))) {
         throw StateError('The group changed meanwhile; try again.');
       }
     }
 
     _persistPinnedLists();
-    final stored = await _commitGroupChange(
-      next,
-      validateDecision: validateDecision,
-      deputy: claim,
-    );
+    final GroupRecord stored;
+    try {
+      stored = await _commitGroupChange(
+        next,
+        validateDecision: validateDecision,
+        deputy: claim,
+      );
+    } on _GroupPublicationChanged {
+      retryAfterPublication();
+      rethrow;
+    }
     _persistPinnedLists();
     await _persist('Updated the devices of ${next.title}.');
     if (!sameClaim() || !identical(_groupById(groupId), stored)) return;
@@ -2464,6 +2535,7 @@ extension GroupAccountsController on MessengerController {
     final me = _snapshot.identity;
     final group = _groupById(groupId);
     if (_disposed || me == null || group == null) return;
+    if (after == null) _publishMembershipConflict(groupId);
     if (group.ownerDeviceId != me.deviceId) {
       // A late head can change a blocked election without changing our
       // account list. Reconsider it on membership and list events only.
@@ -2658,6 +2730,40 @@ extension GroupAccountsController on MessengerController {
       return;
     }
     final history = _groupHistory;
+    final generation = _contactApprovalGeneration;
+    try {
+      await _writeOwnerRecord(
+        group: group,
+        me: me,
+        session: session,
+        history: history,
+        beforePendingRead: beforePendingRead,
+      );
+    } finally {
+      // Publication can interrupt the first journal read, an automatic
+      // merge or the final pin write. Never resume the abandoned proposal.
+      // A signed record already in the journal wins over another attempt.
+      if ((!identical(me, identity) ||
+              !identical(group, _groupById(groupId))) &&
+          _sameGroupWriterSession(me, generation, session, history) &&
+          _samePublishedMembership(group)) {
+        await _adoptMembershipHead(groupId);
+        if (_sameGroupWriterSession(me, generation, session, history) &&
+            _samePublishedMembership(group)) {
+          _scheduleOwnerWriter(groupId);
+        }
+      }
+    }
+  }
+
+  Future<void> _writeOwnerRecord({
+    required GroupRecord group,
+    required IdentityRecord me,
+    required Object session,
+    required GroupHistoryCoordinator history,
+    Future<void> Function()? beforePendingRead,
+  }) async {
+    final groupId = group.groupId;
     bool sameOwner() =>
         !_disposed &&
         identical(session, _contactApprovalOwner) &&
@@ -2681,6 +2787,7 @@ extension GroupAccountsController on MessengerController {
     // every owner record.
     final conflict = await history.hasConflict(groupId);
     if (!sameGroup()) return;
+    _publishMembershipConflict(groupId);
     if (conflict) {
       if (_mergeDue(groupId, note: false)) {
         await _mergeFork(groupId);
@@ -3019,15 +3126,10 @@ extension GroupAccountsController on MessengerController {
     }
 
     _persistPinnedLists();
-    final GroupRecord stored;
-    try {
-      stored = await _commitGroupChange(next, validateDecision: checkDecision);
-    } on _GroupPublicationChanged {
-      // A profile publication may invalidate this attempt after the planner
-      // ran. Keep the refusal and debounce a fresh decision on the new state.
-      if (sameOwner()) _scheduleOwnerWriter(groupId);
-      rethrow;
-    }
+    final stored = await _commitGroupChange(
+      next,
+      validateDecision: checkDecision,
+    );
     if (!sameOwner()) return;
     _lastOwnerRecordAt[groupId] = now;
     for (final entry in folds.entries) {
@@ -3733,11 +3835,9 @@ extension GroupAccountsController on MessengerController {
       return;
     }
     final history = _groupHistory;
+    final generation = _contactApprovalGeneration;
     bool sameOwner() =>
-        !_disposed &&
-        identical(session, _contactApprovalOwner) &&
-        identical(history, _groupHistoryService) &&
-        identical(me, identity);
+        _sameGroupWriterSession(me, generation, session, history);
 
     final originalGrant = await history.departureAuthority(
       id,
@@ -3809,6 +3909,7 @@ extension GroupAccountsController on MessengerController {
           membershipVersion: signed.membershipVersion + 1,
           updatedAt: at,
         );
+        final signingOwner = identity;
         final stored = await _commitGroupChange(
           next,
           // A concurrent leave can remove the final account. This leave
@@ -3817,6 +3918,7 @@ extension GroupAccountsController on MessengerController {
           validateDecision: (parent) {
             if (parent != head ||
                 !sameOwner() ||
+                !identical(signingOwner, identity) ||
                 !identical(live, _groupById(id)) ||
                 !identical(view, _deviceListViews[id]) ||
                 view.epoch != epoch) {

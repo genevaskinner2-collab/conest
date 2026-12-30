@@ -2,9 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../app_locales.dart';
 import '../messenger_controller.dart';
-import '../network_errors.dart';
 import '../telegram/telegram_carrier.dart';
 import '../transport_models.dart';
+import 'bot_carrier_form.dart';
 import 'carrier_switch.dart';
 
 /// The Telegram bot carrier in Settings → Connectivity: the token of a bot
@@ -18,61 +18,32 @@ class TelegramCarrierPanel extends StatefulWidget {
   State<TelegramCarrierPanel> createState() => _TelegramCarrierPanelState();
 }
 
-class _TelegramCarrierPanelState extends State<TelegramCarrierPanel> {
-  final _token = TextEditingController();
-  bool _busy = false;
-  bool _editing = false;
-  String? _error;
+class _TelegramCarrierPanelState extends BotCarrierForm<TelegramCarrierPanel> {
+  @override
+  MessengerController get controller => widget.controller;
 
   @override
-  void initState() {
-    super.initState();
-    widget.controller.addListener(_changed);
+  Object? get botBinding {
+    final bot = controller.telegramBotConfig;
+    return (bot?.token, bot?.botId, bot?.username);
   }
 
   @override
-  void dispose() {
-    widget.controller.removeListener(_changed);
-    _token.dispose();
-    super.dispose();
+  Future<void> saveBot(String token) async {
+    await controller.enableTelegramCarrier(token);
   }
 
-  void _changed() {
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _run(Future<void> Function() action) async {
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      await action();
-    } catch (error) {
-      if (mounted) setState(() => _error = describeActionError(error));
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _setUp() async {
-    await widget.controller.enableTelegramCarrier(_token.text);
-    if (mounted) {
-      setState(() {
-        _editing = false;
-        _token.clear();
-      });
-    }
-  }
+  @override
+  Future<void> removeBot() => controller.disableTelegramCarrier();
 
   @override
   Widget build(BuildContext context) {
     final l10n = l10nOf(context);
-    final controller = widget.controller;
+    final actions = botActions;
     final config = controller.telegramBotConfig;
     final channel = controller.telegramChannel;
     final theme = Theme.of(context);
-    final form = config == null || _editing;
+    final form = config == null || editing;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -83,10 +54,10 @@ class _TelegramCarrierPanelState extends State<TelegramCarrierPanel> {
           title: 'Telegram',
           subtitle: l10n.telegramCarrierSubtitle,
           configured: config != null,
-          busy: _busy,
-          run: _run,
-          onSetUp: _setUp,
-          onRemove: controller.disableTelegramCarrier,
+          busy: busy,
+          run: actions.run,
+          onSetUp: actions.setup,
+          onRemove: actions.remove,
         ),
         if (config != null)
           ListTile(
@@ -107,17 +78,12 @@ class _TelegramCarrierPanelState extends State<TelegramCarrierPanel> {
                 ? null
                 : Text(channel!.lastError!, maxLines: 3),
           ),
-        if (config != null && !_editing)
+        if (config != null && !editing)
           Align(
             alignment: AlignmentDirectional.centerStart,
             child: TextButton.icon(
               key: const ValueKey('telegram-change-bot'),
-              onPressed: _busy
-                  ? null
-                  : () => setState(() {
-                      _editing = true;
-                      _error = null;
-                    }),
+              onPressed: busy ? null : actions.edit,
               icon: const Icon(Icons.edit_outlined),
               label: Text(l10n.telegramChangeBot),
             ),
@@ -127,8 +93,8 @@ class _TelegramCarrierPanelState extends State<TelegramCarrierPanel> {
           const SizedBox(height: 8),
           TextField(
             key: const ValueKey('telegram-token-field'),
-            controller: _token,
-            enabled: !_busy,
+            controller: tokenController,
+            enabled: !busy,
             obscureText: true,
             autocorrect: false,
             enableSuggestions: false,
@@ -137,29 +103,27 @@ class _TelegramCarrierPanelState extends State<TelegramCarrierPanel> {
               isDense: true,
             ),
           ),
-          if (_editing)
+          if (editing)
             Padding(
               padding: const EdgeInsets.only(top: 8),
               child: Row(
                 children: [
                   FilledButton(
                     key: const ValueKey('telegram-save-bot'),
-                    onPressed: _busy ? null : () => _run(_setUp),
+                    onPressed: busy ? null : actions.save,
                     child: Text(l10n.actionSave),
                   ),
                   const SizedBox(width: 8),
                   TextButton(
-                    onPressed: _busy
-                        ? null
-                        : () => setState(() => _editing = false),
+                    onPressed: busy ? null : actions.cancel,
                     child: Text(l10n.actionCancel),
                   ),
                 ],
               ),
             ),
         ],
-        if (_error != null)
-          Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
+        if (error case final message?)
+          Text(message, style: TextStyle(color: theme.colorScheme.error)),
       ],
     );
   }

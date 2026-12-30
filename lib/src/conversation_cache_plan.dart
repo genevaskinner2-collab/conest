@@ -2,6 +2,8 @@ import 'dart:ffi';
 
 import 'native_library.dart' show conestNativeLibraryCandidates;
 
+export 'conversation_cache_candidates.dart';
+
 enum CacheRetention { keep, evict, pinned, archived, active, partial }
 
 typedef _Native = Int32 Function(Uint8, Int64, Int64, Int64, Int64);

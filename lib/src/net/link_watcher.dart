@@ -24,6 +24,8 @@ enum LinkEventSource {
   manual,
 }
 
+enum _PendingChange { fallback, requested }
+
 /// Turns every kind of "the links may have changed" into one debounced call
 /// of [onChanged], with no polling where the platform has events.
 ///
@@ -51,7 +53,7 @@ class LinkWatcher {
   Timer? _debounceTimer;
   Timer? _fallbackTimer;
   Object? _running;
-  bool _rerun = false;
+  _PendingChange? _pending;
   bool _disposed = false;
   bool _eventsWorking = false;
   bool _foreground = false;
@@ -64,16 +66,17 @@ class LinkWatcher {
 
   void note(LinkEventSource source) {
     if (_disposed) return;
+    if (_enabled != false) _pending = _PendingChange.requested;
     if (source == LinkEventSource.androidUsbState ||
         source == LinkEventSource.androidTether) {
       _eventsWorking = true;
       _syncFallback();
     }
-    if (_enabled == false) return;
-    if (_running != null) {
-      _rerun = true;
-      return;
-    }
+    _schedule();
+  }
+
+  void _schedule() {
+    if (_pending == null || _running != null) return;
     // The first event of a burst starts the wait; the rest join it.
     _debounceTimer ??= Timer(debounce, _fire);
   }
@@ -98,10 +101,14 @@ class LinkWatcher {
   /// A reset retires even an in-flight listing. A new profile can list
   /// immediately without waiting for the old platform call to finish.
   void cancelPending() {
+    _cancelWake();
+    _running = null;
+  }
+
+  void _cancelWake() {
     _debounceTimer?.cancel();
     _debounceTimer = null;
-    _running = null;
-    _rerun = false;
+    _pending = null;
   }
 
   void _syncFallback() {
@@ -115,17 +122,23 @@ class LinkWatcher {
     if (!wanted) {
       _fallbackTimer?.cancel();
       _fallbackTimer = null;
+      // Leaving the page or foreground can race a tick during debounce
+      // or while another listing is running. Keep a real event in either
+      // burst, and never retire the in-flight listing for this reason.
+      if (_pending == _PendingChange.fallback) _cancelWake();
     } else {
-      _fallbackTimer ??= Timer.periodic(
-        fallbackInterval,
-        (_) => note(LinkEventSource.manual),
-      );
+      _fallbackTimer ??= Timer.periodic(fallbackInterval, (timer) {
+        if (!identical(_fallbackTimer, timer)) return;
+        _pending ??= _PendingChange.fallback;
+        _schedule();
+      });
     }
   }
 
   void _fire() {
     _debounceTimer = null;
-    if (_disposed || _enabled == false) return;
+    if (_disposed || _enabled == false || _pending == null) return;
+    _pending = null;
     unawaited(_run());
   }
 
@@ -136,11 +149,9 @@ class LinkWatcher {
     } catch (error) {
       if (identical(turn, _running)) _onError?.call(error);
     }
-    if (!identical(turn, _running)) return;
-    _running = null;
-    if (_rerun && !_disposed) {
-      _rerun = false;
-      _debounceTimer ??= Timer(debounce, _fire);
+    if (identical(turn, _running)) {
+      _running = null;
+      _schedule();
     }
   }
 

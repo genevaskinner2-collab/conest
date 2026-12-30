@@ -18,6 +18,7 @@ import 'conversation_flights.dart';
 import 'conversation_inbound.dart';
 import 'conversation_json.dart';
 import 'conversation_saves.dart';
+import 'conversation_cache_plan.dart';
 import 'conversation_search.dart' show searchTimeline;
 import 'crypto_service.dart';
 import 'history_core.dart';
@@ -212,6 +213,8 @@ import 'transfer/file_providers/provider.dart';
 import 'transfer/file_providers/provider_coordinator.dart';
 import 'transfer/file_providers/provider_session.dart';
 import 'transfer/file_providers/provider_submission.dart';
+import 'transfer/file_providers/xmpp_slot_owner.dart';
+import 'transfer/file_providers/xmpp_slot_request.dart';
 import 'transfer/gateway_election.dart';
 import 'sync/hybrid_clock.dart';
 import 'sync/settings_core.dart';
@@ -255,6 +258,9 @@ part 'conversation_contact_lifecycle.dart';
 part 'conversation_contact_settings.dart';
 part 'conversation_profile_broadcast.dart';
 part 'conversation_delivery.dart';
+part 'bot_carrier_controller.dart';
+part 'telegram/telegram_carrier_controller.dart';
+part 'discord/discord_carrier_controller.dart';
 part 'conversation_mark_read.dart';
 part 'conversation_history_write.dart';
 part 'conversation_restore.dart';
@@ -302,6 +308,7 @@ part 'transfer/file_providers/matrix_cache_controller.dart';
 part 'transfer/file_providers/matrix_reuse.dart';
 part 'transfer/file_providers/retained_email_cleanup.dart';
 part 'transfer/file_providers/retained_email_scheduler.dart';
+part 'transfer/file_providers/retained_xmpp.dart';
 part 'transfer/file_providers/group_recipient.dart';
 part 'history_recovery.dart';
 part 'own_contact_repair.dart';
@@ -830,6 +837,9 @@ class MessengerController extends ChangeNotifier {
         if (_recoveringRelaySpools.isNotEmpty && !_blobUploadAllowed) {
           _stopRelayRecoveries();
         }
+        if (_vaultStore.enableProviderReservationTrial && !_blobUploadAllowed) {
+          _reviewRetainedPermissions(detached: TransportKind.xmpp);
+        }
         _wakeBlobWaiters();
         _refreshOwnInboundPolicy();
         unawaited(syncColdMode().catchError((Object _) {}));
@@ -998,6 +1008,8 @@ class MessengerController extends ChangeNotifier {
       _retireLanRefresh();
     }
     if (!conestActive) {
+      _retireTelegramBotSetup();
+      _retireDiscordBotSetup();
       _suspendFileRoutes();
       _suspendOwnServing();
       _fastNetworkTurn = Object();
@@ -6378,10 +6390,17 @@ class MessengerController extends ChangeNotifier {
     _receiptQueue.diagnostics = null;
   }
 
+  static String _receiptQueueKey(String peer, String chat, {required bool groupFile}) =>
+      jsonEncode([groupFile, peer, chat]);
+
   void _observeReceipt(PendingAckDelivery entry, {bool preexisting = false}) {
     final trace = _receiptDiagnostics;
     if (trace == null || entry.kind.carriesEnvelope) return;
-    final queue = '${entry.targetDeviceId}|${entry.conversationId}';
+    final groupFile = entry.kind == PendingAckKind.delivered &&
+        _groupFileSessions[entry.acknowledgedMessageId]?.event.groupId == entry.conversationId;
+    final queue = _receiptQueueKey(
+      entry.targetDeviceId, entry.conversationId, groupFile: groupFile,
+    );
     trace.registerQueue(queue, entry.targetDeviceId, entry.conversationId);
     trace.enqueue(
       _receiptKey(entry),
@@ -7029,58 +7048,18 @@ class MessengerController extends ChangeNotifier {
   /// The running Telegram bot connection, for its state in settings.
   TelegramCarrierChannel? get telegramChannel => _telegramChannel;
   TelegramCarrierChannel? _telegramChannel;
+  Object _telegramCarrierSettingsTurn = Object();
 
   /// Reaches contacts through the bot with [token] (made with @BotFather).
   /// Returns the bot's username.
-  Future<String> enableTelegramCarrier(String token) async {
-    _requireIdentity();
-    if (!_carrierAllowed(TransportKind.telegram)) {
-      throw StateError('Turn on Online and Telegram in Connectivity first.');
-    }
-    final config = await checkTelegramBot(token, _telegramNetwork);
-    await unregisterCarrierTransport(TransportKind.telegram);
-    _snapshot = _snapshot.copyWith(
-      carrierAccounts: {
-        ..._snapshot.carrierAccounts,
-        TransportKind.telegram.name: config.toJson(),
-      },
-    );
-    await _persist('Telegram bot carrier set up as @${config.username}.');
-    await _startTelegramCarrier();
-    return config.username;
-  }
+  Future<String> enableTelegramCarrier(String token) =>
+      _enableTelegramBot(token);
 
   /// Stops the Telegram bot carrier and forgets the bot token here.
-  Future<void> disableTelegramCarrier() async {
-    await unregisterCarrierTransport(TransportKind.telegram);
-    _telegramChannel = null;
-    _snapshot = _snapshot.copyWith(
-      carrierAccounts: {..._snapshot.carrierAccounts}
-        ..remove(TransportKind.telegram.name),
-    );
-    await _persist('Telegram bot carrier removed.');
-  }
+  Future<void> disableTelegramCarrier() => _disableTelegramBot();
 
-  Future<void> _startTelegramCarrier({bool advertise = true}) async {
-    final config = telegramBotConfig;
-    if (config == null || _snapshot.identity == null || !conestActive) return;
-    final adapter =
-        _carrierTransports[TransportKind.telegram] ??
-        createTelegramCarrierAdapter(sealer: carrierSealer, now: _now);
-    final channel = TelegramCarrierChannel(
-      config: config,
-      api: _telegramNetwork.botApi(config.token),
-      onRateLimited: (wait) =>
-          _noteServerSlowDown(TransportKind.telegram, wait),
-      onFrame: adapter.receiveFrame,
-      onStatusChanged: notifyListeners,
-      log: (line) => appendDebugLog(line),
-    );
-    await adapter.detach();
-    adapter.attach(channel);
-    _telegramChannel = channel;
-    await registerCarrierTransport(adapter, advertise: advertise);
-  }
+  Future<void> _startTelegramCarrier({bool advertise = true}) =>
+      _openTelegramBot(advertise: advertise);
 
   // Discord bot carrier (M31): a bot the user made, whose token is kept in
   // the vault. The carrier never uses a user account token.
@@ -7093,63 +7072,18 @@ class MessengerController extends ChangeNotifier {
   /// The running Discord bot connection, for its state in settings.
   DiscordCarrierChannel? get discordChannel => _discordChannel;
   DiscordCarrierChannel? _discordChannel;
+  Object _discordCarrierSettingsTurn = Object();
 
   /// Reaches contacts through the bot with [token], in the private channel
   /// [channelId] that the contacts' bots can also see. Returns the address.
-  Future<String> enableDiscordCarrier(String token, String channelId) async {
-    _requireIdentity();
-    if (!_carrierAllowed(TransportKind.discord)) {
-      throw StateError('Turn on Online and Discord in Connectivity first.');
-    }
-    final config = await checkDiscordBot(token, channelId, _discordNetwork);
-    await unregisterCarrierTransport(TransportKind.discord);
-    _snapshot = _snapshot.copyWith(
-      carrierAccounts: {
-        ..._snapshot.carrierAccounts,
-        TransportKind.discord.name: config.toJson(),
-      },
-    );
-    await _persist('Discord bot carrier set up.');
-    await _startDiscordCarrier();
-    return config.address;
-  }
+  Future<String> enableDiscordCarrier(String token, String channelId) =>
+      _enableDiscordBot(token, channelId);
 
   /// Stops the Discord bot carrier and forgets the bot token here.
-  Future<void> disableDiscordCarrier() async {
-    await unregisterCarrierTransport(TransportKind.discord);
-    _discordChannel = null;
-    _snapshot = _snapshot.copyWith(
-      carrierAccounts: {..._snapshot.carrierAccounts}
-        ..remove(TransportKind.discord.name),
-    );
-    await _persist('Discord bot carrier removed.');
-  }
+  Future<void> disableDiscordCarrier() => _disableDiscordBot();
 
-  Future<void> _startDiscordCarrier({bool advertise = true}) async {
-    final config = discordBotConfig;
-    if (config == null || _snapshot.identity == null || !conestActive) return;
-    final adapter =
-        _carrierTransports[TransportKind.discord] ??
-        createDiscordCarrierAdapter(sealer: carrierSealer, now: _now);
-    final channel = DiscordCarrierChannel(
-      config: config,
-      api: _discordNetwork.api(config.token, DiscordAuth.bot),
-      onRateLimited: (wait) => _noteServerSlowDown(TransportKind.discord, wait),
-      pollInterval: _discordNetwork.pollInterval,
-      slowdown: () =>
-          (_appInForeground ? 1 : 3) *
-          (_energyPolicy.modeFor(_networkCostClass) == EnergyMode.saver
-              ? 2
-              : 1),
-      onFrame: adapter.receiveFrame,
-      onStatusChanged: notifyListeners,
-      log: (line) => appendDebugLog(line),
-    );
-    await adapter.detach();
-    adapter.attach(channel);
-    _discordChannel = channel;
-    await registerCarrierTransport(adapter, advertise: advertise);
-  }
+  Future<void> _startDiscordCarrier({bool advertise = true}) =>
+      _startDiscordBot(advertise: advertise);
 
   // OAuth grants, dormant chat data and bot settings have separate keys.
   // Restoring a vault alone never starts a personal OAuth session.
@@ -10707,6 +10641,7 @@ class MessengerController extends ChangeNotifier {
   /// received while it is off.
   Future<void> _detachCarrier(TransportKind kind, {bool Function()? stillCurrent}) async {
     if (kind == TransportKind.deltaChat) _retireMailAttempts();
+    if (kind == TransportKind.xmpp) _reviewRetainedPermissions(detached: kind);
     final carrier = _carrierTransports[kind];
     if (carrier == null) return;
     final registry = _transportRegistry;
@@ -13417,6 +13352,8 @@ class MessengerController extends ChangeNotifier {
       _listenerIntent = Object();
     }
     _snapshot = _snapshot.copyWith(identity: me.copyWith(connectivity: prefs));
+    if (!_carrierAllowed(TransportKind.telegram)) _retireTelegramBotSetup();
+    if (!_carrierAllowed(TransportKind.discord)) _retireDiscordBotSetup();
     _reviewRetainedPermissions();
     _reviewCablePermissions();
     if (!_automaticEmailAllowed) _automaticChatmail = null;
@@ -19754,7 +19691,7 @@ class MessengerController extends ChangeNotifier {
   /// at once: 1, 2, 4, 8, then 10 s.
   @visibleForTesting
   static Duration instantEmptyPollWait(int count) =>
-      Duration(seconds: min(10, 1 << min(max(count, 1) - 1, 4)));
+      RelayPollBackoff.waitForCount(count);
 
   /// How often a subscription was cut off for being slow, by route.
   final SubscriptionBackoff _subscriptionBackoff = SubscriptionBackoff();
@@ -21705,6 +21642,15 @@ class MessengerController extends ChangeNotifier {
         _handleAttachmentProgress(contact, payload);
         return;
       case 'attachment_blobs':
+        if (_vaultStore.enableProviderReservationTrial &&
+            payload.length == 1 &&
+            payload['retainedXmppV1'] is Map<String, dynamic>) {
+          _stageRetainedXmpp(
+            contact,
+            payload['retainedXmppV1'] as Map<String, dynamic>,
+          );
+          return;
+        }
         await _handleAttachmentBlobs(contact, payload);
         return;
     }
@@ -22252,6 +22198,9 @@ class MessengerController extends ChangeNotifier {
 
   void _resetBlockRoutes() {
     _blockNetwork = Object();
+    if (_vaultStore.enableProviderReservationTrial) {
+      _reviewRetainedPermissions(detached: TransportKind.xmpp);
+    }
     _stopRelayRecoveries();
     for (final striper in _blockStripers.values) {
       striper.resetRoutes(retirePending: true);
@@ -25894,7 +25843,9 @@ class MessengerController extends ChangeNotifier {
     // A previous text receipt can be held by the carrier. Keep one
     // coalesced worker for file completions under the same queue limits.
     // Retry workers still share the normal in-flight and policy checks.
-    final queueKey = jsonEncode([groupFile, targetDeviceId, conversationId]);
+    final queueKey = _receiptQueueKey(
+      targetDeviceId, conversationId, groupFile: groupFile,
+    );
     _receiptDiagnostics?.registerQueue(
       queueKey,
       targetDeviceId,
@@ -31997,13 +31948,14 @@ class MessengerController extends ChangeNotifier {
     var queued = false;
     for (final (entry, acceptedAt) in recent) {
       if (acceptedAt.isBefore(cutoff)) continue;
-      _enqueuePendingAckDelivery(
+      if (_enqueueReplayedControl(
         entry.copyWith(
           attempts: 1,
           lastAttemptedAt: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         ),
-      );
-      queued = true;
+      )) {
+        queued = true;
+      }
     }
     if (queued) unawaited(_retryPendingAckDeliveries(force: true));
   }
@@ -35130,11 +35082,20 @@ class MessengerController extends ChangeNotifier {
   }
 
   /// What syncing with own devices may use now.
-  SyncPermission get _historySyncPermission =>
-      ownDeviceSyncPolicy.permitFor(SyncTraffic.bulk, _syncConditions);
+  SyncPermission get _historySyncPermission {
+    final conditions = _syncConditions;
+    final permission = ownDeviceSyncPolicy.permitFor(SyncTraffic.bulk, conditions);
+    if (!permission.allowed || !conditions.metered || !_meteredHistoryHeld()) {
+      return permission;
+    }
+    return SyncPermission(
+      allowed: false,
+      speed: permission.speed,
+      limit: SyncLimit.historyAccounting,
+    );
+  }
 
-  SyncPermission get ownDeviceSyncPermission =>
-      ownDeviceSyncPolicy.permit(_syncConditions);
+  SyncPermission get ownDeviceSyncPermission => _historySyncPermission;
 
   SyncPermission get _fileSyncPermission =>
       ownDeviceSyncPolicy.permitFor(SyncTraffic.files, _syncConditions);
@@ -35584,9 +35545,8 @@ class MessengerController extends ChangeNotifier {
       // A device long out of touch gets it when the user confirms it (its
       // read marks and history come then too), not a queue meanwhile.
       if (isOwnDeviceUnconfirmed(device)) continue;
-      _makeRoomForReceived(device.deviceId, plaintext.length);
       final envelopeId = _randomId('sync');
-      _enqueuePendingAckDelivery(
+      _enqueueReceived(
         PendingAckDelivery(
           targetDeviceId: device.deviceId,
           acknowledgedMessageId: envelopeId,
@@ -35636,36 +35596,6 @@ class MessengerController extends ChangeNotifier {
   @visibleForTesting
   static int maxQueuedReceived = 200;
   static const int _maxQueuedReceivedChars = 4 * 1024 * 1024;
-
-  /// Room for a new message of [chars] to pass on to [deviceId]: the oldest
-  /// ones queued for it go first.
-  void _makeRoomForReceived(String deviceId, int chars) {
-    final queued = [
-      for (final entry in _snapshot.pendingAckDeliveries)
-        if (entry.targetDeviceId == deviceId &&
-            entry.kind == PendingAckKind.accountSync &&
-            (entry.payload?.plaintext.contains('"type":"rx"') ?? false))
-          entry,
-    ];
-    var count = queued.length;
-    var total = queued.fold<int>(
-      0,
-      (sum, entry) => sum + (entry.payload?.plaintext.length ?? 0),
-    );
-    for (final entry in queued) {
-      if (count < maxQueuedReceived &&
-          total + chars <= _maxQueuedReceivedChars) {
-        break;
-      }
-      _clearPendingAckDelivery(
-        targetDeviceId: entry.targetDeviceId,
-        acknowledgedMessageId: entry.acknowledgedMessageId,
-        kind: entry.kind,
-      );
-      count--;
-      total -= entry.payload?.plaintext.length ?? 0;
-    }
-  }
 
   /// Messages from contacts that came here, to tell this account's other
   /// devices (so they need not pass them on): sent together, shortly.
@@ -36328,9 +36258,7 @@ class MessengerController extends ChangeNotifier {
     if (me == null || group == null || !group.hasActiveMember(me.deviceId)) {
       return;
     }
-    final message = _groupConversation(
-      groupId,
-    ).messages.where((candidate) => candidate.id == messageId).firstOrNull;
+    final message = _groupMessageById(groupId, messageId);
     if (message == null ||
         message.attachment != null ||
         message.groupFile != null ||
@@ -39190,7 +39118,7 @@ class _OutboundAttachmentState with _AttachmentPause {
     return completer.future;
   }
 
-  ProviderSubmission? retainedSubmission;
+  RetainedSubmission? retainedSubmission;
   RetainedEmailAttachment? retainedTrial;
 
   void retireRetainedMail() {

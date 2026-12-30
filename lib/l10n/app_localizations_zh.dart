@@ -7182,4 +7182,27 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get matrixCopyConfirm => '验证并下载';
+
+  @override
+  String get groupMembershipConflict => '群成员变更发生冲突，已暂停设备审批。';
+
+  @override
+  String get xmppCopyUpload => '提供 XMPP 副本';
+
+  @override
+  String get xmppCopyDownload => '通过 XMPP 下载';
+
+  @override
+  String get xmppCopyUploadInfo =>
+      '将加密副本上传到此 XMPP 服务，并向接收者发送私密链接。该服务可能保留副本，Conest 无法将其删除。';
+
+  @override
+  String get xmppCopyDownloadInfo =>
+      '从 XMPP 文件服务下载此加密副本。该服务可以看到您的连接时间。Conest 会在保存前验证文件。';
+
+  @override
+  String get xmppCopyUnavailable => '无法确认 XMPP 副本。仍可使用常规传输。';
+
+  @override
+  String get devicesSyncHistoryAccounting => '自动历史同步正在等待验证流量额度。您可以使用不计费的网络。';
 }

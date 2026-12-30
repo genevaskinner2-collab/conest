@@ -2,13 +2,13 @@ import 'package:flutter/material.dart';
 
 import '../app_locales.dart';
 import '../messenger_controller.dart';
-import '../network_errors.dart';
 import '../discord/discord_carrier.dart';
 import '../transport_models.dart';
+import 'bot_carrier_form.dart';
 import 'carrier_switch.dart';
 
 /// The Discord bot carrier in Settings → Connectivity: the token of a bot
-/// the user made with @BotFather, and its state.
+/// created in the Discord developer portal, and its state.
 class DiscordCarrierPanel extends StatefulWidget {
   const DiscordCarrierPanel({super.key, required this.controller});
 
@@ -18,64 +18,43 @@ class DiscordCarrierPanel extends StatefulWidget {
   State<DiscordCarrierPanel> createState() => _DiscordCarrierPanelState();
 }
 
-class _DiscordCarrierPanelState extends State<DiscordCarrierPanel> {
-  final _token = TextEditingController();
+class _DiscordCarrierPanelState extends BotCarrierForm<DiscordCarrierPanel> {
   final _channel = TextEditingController();
-  bool _busy = false;
-  bool _editing = false;
-  String? _error;
 
   @override
-  void initState() {
-    super.initState();
-    widget.controller.addListener(_changed);
+  MessengerController get controller => widget.controller;
+
+  @override
+  Object? get botBinding {
+    final bot = controller.discordBotConfig;
+    return (bot?.token, bot?.botId, bot?.username, bot?.channelId);
   }
+
+  @override
+  Future<void> saveBot(String token) async {
+    await controller.enableDiscordCarrier(token, _channel.text);
+  }
+
+  @override
+  Future<void> removeBot() => controller.disableDiscordCarrier();
+
+  @override
+  void clearBotFields() => _channel.clear();
 
   @override
   void dispose() {
-    widget.controller.removeListener(_changed);
-    _token.dispose();
     _channel.dispose();
     super.dispose();
-  }
-
-  void _changed() {
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _run(Future<void> Function() action) async {
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      await action();
-    } catch (error) {
-      if (mounted) setState(() => _error = describeActionError(error));
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _setUp() async {
-    await widget.controller.enableDiscordCarrier(_token.text, _channel.text);
-    if (mounted) {
-      setState(() {
-        _editing = false;
-        _token.clear();
-        _channel.clear();
-      });
-    }
   }
 
   @override
   Widget build(BuildContext context) {
     final l10n = l10nOf(context);
-    final controller = widget.controller;
+    final actions = botActions;
     final config = controller.discordBotConfig;
     final channel = controller.discordChannel;
     final theme = Theme.of(context);
-    final form = config == null || _editing;
+    final form = config == null || editing;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -86,10 +65,10 @@ class _DiscordCarrierPanelState extends State<DiscordCarrierPanel> {
           title: 'Discord',
           subtitle: l10n.discordCarrierSubtitle,
           configured: config != null,
-          busy: _busy,
-          run: _run,
-          onSetUp: _setUp,
-          onRemove: controller.disableDiscordCarrier,
+          busy: busy,
+          run: actions.run,
+          onSetUp: actions.setup,
+          onRemove: actions.remove,
         ),
         if (config != null)
           ListTile(
@@ -112,17 +91,12 @@ class _DiscordCarrierPanelState extends State<DiscordCarrierPanel> {
                 ? null
                 : Text(channel!.lastError!, maxLines: 3),
           ),
-        if (config != null && !_editing)
+        if (config != null && !editing)
           Align(
             alignment: AlignmentDirectional.centerStart,
             child: TextButton.icon(
               key: const ValueKey('discord-change-bot'),
-              onPressed: _busy
-                  ? null
-                  : () => setState(() {
-                      _editing = true;
-                      _error = null;
-                    }),
+              onPressed: busy ? null : actions.edit,
               icon: const Icon(Icons.edit_outlined),
               label: Text(l10n.discordChangeBot),
             ),
@@ -132,11 +106,12 @@ class _DiscordCarrierPanelState extends State<DiscordCarrierPanel> {
           const SizedBox(height: 8),
           TextField(
             key: const ValueKey('discord-token-field'),
-            controller: _token,
-            enabled: !_busy,
+            controller: tokenController,
+            enabled: !busy,
             obscureText: true,
             autocorrect: false,
             enableSuggestions: false,
+            enableIMEPersonalizedLearning: false,
             decoration: InputDecoration(
               labelText: l10n.discordBotTokenField,
               isDense: true,
@@ -145,36 +120,37 @@ class _DiscordCarrierPanelState extends State<DiscordCarrierPanel> {
           TextField(
             key: const ValueKey('discord-channel-field'),
             controller: _channel,
-            enabled: !_busy,
+            enabled: !busy,
             autocorrect: false,
+            enableSuggestions: false,
+            enableIMEPersonalizedLearning: false,
             decoration: InputDecoration(
               labelText: l10n.discordChannelField,
               isDense: true,
             ),
           ),
-          if (_editing)
+          if (editing)
             Padding(
               padding: const EdgeInsets.only(top: 8),
               child: Row(
                 children: [
                   FilledButton(
                     key: const ValueKey('discord-save-bot'),
-                    onPressed: _busy ? null : () => _run(_setUp),
+                    onPressed: busy ? null : actions.save,
                     child: Text(l10n.actionSave),
                   ),
                   const SizedBox(width: 8),
                   TextButton(
-                    onPressed: _busy
-                        ? null
-                        : () => setState(() => _editing = false),
+                    key: const ValueKey('discord-cancel-bot'),
+                    onPressed: busy ? null : actions.cancel,
                     child: Text(l10n.actionCancel),
                   ),
                 ],
               ),
             ),
         ],
-        if (_error != null)
-          Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
+        if (error case final message?)
+          Text(message, style: TextStyle(color: theme.colorScheme.error)),
       ],
     );
   }

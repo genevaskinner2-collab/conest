@@ -4,6 +4,136 @@ import 'package:conest/src/transfer/own_device_sync_policy.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('received queue admits within both limits or leaves all rows alone', () {
+    final mode = Platform.environment['CONEST_SYNC_RECEIVED_NATIVE'];
+    if (mode != null) expect(SyncOutbox.nativeReceived, mode == '1');
+    const sizes = [1, 1, 4, 2];
+    int? keep({
+      int slots = 5,
+      int limit = 9,
+      int incoming = 1,
+      bool replay = false,
+    }) => SyncOutbox.keepReceived(
+      count: sizes.length,
+      incoming: incoming,
+      capacity: slots,
+      characters: limit,
+      lengthAt: (i) => sizes[i],
+      replay: replay,
+    );
+    expect(keep(), 4);
+    expect(keep(slots: 2), 1);
+    expect(keep(slots: 1), 0);
+    expect(keep(slots: 0), isNull);
+    expect(keep(limit: 0), isNull);
+    expect(keep(incoming: 0), isNull);
+    expect(keep(incoming: 10), isNull);
+    expect(keep(incoming: 9), 0);
+    expect(keep(limit: 7), 2);
+    expect(keep(limit: 6), 1);
+    expect(keep(limit: 3), 1);
+    expect(keep(replay: true), 4);
+    expect(keep(slots: 4, replay: true), isNull);
+    expect(keep(limit: 8, replay: true), isNull);
+  });
+
+  test('received queue only reads a bounded suffix of a restored backlog', () {
+    const count = 10000000;
+    const limit = 4 * 1024 * 1024;
+    int? keep(int size) => SyncOutbox.keepReceived(
+      count: count,
+      incoming: size,
+      capacity: 200,
+      characters: limit,
+      lengthAt: (i) {
+        expect(i, inInclusiveRange(count - 200, count - 1));
+        return size;
+      },
+    );
+    expect(keep(1), 199);
+    expect(keep(64 * 1024), 63);
+    expect(keep(64 * 1024 + 1), 62);
+    expect(keep(limit), 0);
+    expect(keep(limit + 1), isNull);
+    expect(
+      SyncOutbox.keepReceived(
+        count: 0,
+        incoming: limit,
+        capacity: 200,
+        characters: limit,
+        lengthAt: (_) => fail('empty queue'),
+      ),
+      0,
+    );
+  });
+
+  test('retirement reserves one slot without ranking another peer', () {
+    final mode = Platform.environment['CONEST_SYNC_RETIRE_NATIVE'];
+    if (mode != null) expect(SyncOutbox.nativeRetire, mode == '1');
+    final priorities = {1: 2, 3: 0, 5: 1, 7: 0, 9: 0};
+    final times = {1: 0, 3: 10, 5: 2, 7: 5, 9: 5};
+    final positions = priorities.keys.toList();
+    List<int> remove(int capacity) => SyncOutbox.retire(
+      positions,
+      capacity,
+      priority: (i) => priorities[i]!,
+      createdAt: (i) => times[i]!,
+    );
+    expect(remove(6), isEmpty);
+    expect(remove(5), [7]);
+    expect(remove(4), unorderedEquals([7, 9]));
+    expect(remove(2), unorderedEquals([3, 5, 7, 9]));
+    expect(remove(1), unorderedEquals(positions));
+    expect(positions, [1, 3, 5, 7, 9]);
+    expect(() => remove(0), throwsRangeError);
+    expect(
+      SyncOutbox.retire(
+        [1000],
+        500,
+        priority: (_) => fail('unnecessary decoding'),
+        createdAt: (_) => fail('unnecessary timestamp read'),
+      ),
+      isEmpty,
+    );
+  });
+
+  test('queue age handles opposite DateTime extremes without overflow', () {
+    const extreme = 8640000000000000000;
+    const times = [extreme, 0, -extreme, extreme - 1, -extreme + 1];
+    expect(
+      SyncOutbox.retire(
+        [0, 1, 2, 3, 4],
+        3,
+        priority: (_) => 2,
+        createdAt: (i) => times[i],
+      ),
+      unorderedEquals([2, 4, 1]),
+    );
+  });
+
+  test('oversized restored queues preserve exact priority and ties', () {
+    int rank(int i) => (i * 13 + 19) % 3;
+    int time(int i) => (i * 193) % 53 - 23;
+    for (final n in [499, 500, 501, 1024, 1025, 1549, 10003]) {
+      final positions = List.generate(n, (k) => 4 * k + 1);
+      final expected = positions.toList()
+        ..sort((a, b) {
+          final order = rank(a).compareTo(rank(b));
+          if (order != 0) return order;
+          final age = time(a).compareTo(time(b));
+          return age == 0 ? a.compareTo(b) : age;
+        });
+      final victims = SyncOutbox.retire(
+        positions,
+        500,
+        priority: rank,
+        createdAt: time,
+      );
+      expect(victims.length, n - 499);
+      expect(victims.toSet(), expected.take(n - 499).toSet());
+    }
+  });
+
   test('a queue key only supersedes a matching singleton on that peer', () {
     final mode = Platform.environment['CONEST_SYNC_SLOT_NATIVE'];
     if (mode != null) expect(SyncOutbox.nativeSlot, mode == '1');

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:conest/l10n/app_localizations.dart';
 import 'package:conest/src/discord/discord_account.dart';
 import 'package:conest/src/discord/discord_client.dart';
@@ -94,6 +96,94 @@ class _Connection extends Fake
 
   @override
   void close() {}
+}
+
+class _Channel extends _Connection
+    implements DiscordChannelAccess, DiscordChannelGateway {
+  @override
+  DiscordChannelGateway get posting => this;
+  final chosen = const DiscordPostTarget(
+    owner: '42',
+    guild: '53',
+    channel: '71',
+    hook: '61',
+    name: 'Announcements',
+  );
+  int prompts = 0;
+  int cancelled = 0;
+  bool lateResponse = false;
+  int removed = 0;
+  Completer<DiscordPostTarget>? pending;
+  Completer<String>? sending;
+  final posts = <String>[];
+  final edits = <(String, String)>[];
+  final deletions = <String>[];
+  int revision = 0;
+  bool postControls = false;
+  Completer<void>? editing;
+  DiscordPostingError? issue;
+  @override
+  Future<DiscordPostTarget> choose(
+    DiscordDirectory current,
+    DiscordBrowser open,
+  ) async {
+    prompts++;
+    await open(Uri.https('discord.com', '/oauth2/authorize'));
+    return pending?.future ?? Future.value(chosen);
+  }
+
+  @override
+  void cancelChoice() {
+    cancelled++;
+    if (!lateResponse) pending?.completeError(DiscordSignInError.cancelled);
+  }
+
+  @override
+  Future<DiscordPostReceipt> send(
+    DiscordDirectory current,
+    DiscordPostTarget target,
+    String text,
+  ) async {
+    posts.add(text);
+    if (issue case final error?) throw error;
+    final id = await (sending?.future ?? Future.value('${87 + posts.length}'));
+    return DiscordPostReceipt(
+      id,
+      text,
+      revision: postControls ? ++revision : null,
+    );
+  }
+
+  @override
+  Future<DiscordPostReceipt> editPost(
+    DiscordDirectory current,
+    DiscordPostTarget target,
+    DiscordPostReceipt original,
+    String text,
+  ) async {
+    edits.add((original.id, text));
+    if (issue case final error?) throw error;
+    await editing?.future;
+    return DiscordPostReceipt(original.id, text, revision: ++revision);
+  }
+
+  @override
+  Future<void> deletePost(
+    DiscordDirectory current,
+    DiscordPostTarget target,
+    DiscordPostReceipt original,
+  ) async {
+    deletions.add(original.id);
+    if (issue case final error?) throw error;
+  }
+
+  @override
+  Future<void> remove(
+    DiscordDirectory current,
+    DiscordPostTarget target,
+  ) async {
+    removed++;
+  }
 }
 
 class _Invites extends _Connection implements DiscordInviteReader {
@@ -264,6 +354,356 @@ class _Notifications extends ChangeNotifier {
 }
 
 void main() {
+  Finder control(String action) =>
+      find.byKey(ValueKey('discord-channel-$action'));
+  Future<_Controller> channelScreen(WidgetTester tester, _Channel api) async {
+    final controller = _Controller(null, () => api);
+    final accounts = controller.discord.accounts;
+    addTearDown(accounts.dispose);
+    addTearDown(controller.changes.dispose);
+    final account = accounts.current;
+    await account.connect(
+      clientId: '100000000000000001',
+      owner: account.selection,
+      acceptedRisk: true,
+      open: (_) async => throw StateError('unexpected login'),
+    );
+    await tester.pumpWidget(
+      const MaterialApp(home: Scaffold(body: Text('Landing'))),
+    );
+    DiscordChatSource(
+      controller,
+    ).chats().single.open(tester.element(find.text('Landing')));
+    await tester.pumpAndSettle();
+    await tester.tap(control('posting'));
+    await tester.pumpAndSettle();
+    expect(api.prompts, 0);
+    expect(control('text'), findsNothing);
+    expect(find.textContaining('Approving creates a webhook'), findsOneWidget);
+    expect(api.posts, isEmpty);
+    return controller;
+  }
+
+  Future<void> tapAction(WidgetTester tester, String action) async {
+    final finder = control(action);
+    await tester.ensureVisible(finder);
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+  }
+
+  Future<_Controller> posted(WidgetTester tester, _Channel api) async {
+    api.postControls = true;
+    final controller = await channelScreen(tester, api);
+    await tapAction(tester, 'choose');
+    await tester.enterText(control('text'), 'first post');
+    await tester.pump();
+    await tapAction(tester, 'send');
+    await tapAction(tester, 'recent');
+    expect(api.posts, ['first post']);
+    return controller;
+  }
+
+  testWidgets(
+    'edited webhook posts keep unsent drafts and require a new confirmation to delete',
+    (tester) async {
+      final api = _Channel();
+      final controller = await posted(tester, api);
+      final account = controller.discord.oauth;
+      final original = account.sentChannelPosts.single;
+      await tester.enterText(control('text'), 'separate draft');
+      await tester.pump();
+      await tapAction(tester, 'edit-88');
+      final editor = control('edit-text');
+      expect(tester.widget<TextField>(editor).controller!.text, 'first post');
+      final confirm = control('post-confirm');
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+      await tester.enterText(editor, 'revised');
+      await tester.pump();
+      final stale = tester.widget<FilledButton>(confirm).onPressed!;
+      await tapAction(tester, 'post-cancel');
+      await tapAction(tester, 'recent');
+      await tapAction(tester, 'edit-88');
+      await tester.enterText(editor, 'revised');
+      await tester.pump();
+      stale();
+      expect(api.edits, isEmpty);
+      final reply = api.editing = Completer<void>();
+      final submit = tester.widget<FilledButton>(confirm).onPressed!;
+      submit();
+      submit();
+      await tester.pump();
+      expect(api.edits, [('88', 'revised')]);
+      reply.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Post updated.'), findsOneWidget);
+      expect(account.sentChannelPosts.single.text, 'revised');
+      expect(
+        tester.widget<TextField>(control('text')).controller!.text,
+        'separate draft',
+      );
+      expect(
+        await account.deleteChannelPost(
+          account.incarnation!,
+          account.directory!,
+          account.postTarget!,
+          original,
+        ),
+        isFalse,
+      );
+      await tapAction(tester, 'recent');
+      await tapAction(tester, 'delete-88');
+      expect(api.deletions, isEmpty);
+      expect(find.text('Delete this post from Discord?'), findsOneWidget);
+      await tapAction(tester, 'post-confirm');
+      expect(api.deletions, ['88']);
+      expect(find.text('Post deleted.'), findsOneWidget);
+      expect(account.sentChannelPosts, isEmpty);
+      expect(control('recent'), findsNothing);
+      expect(account.postTarget, same(api.chosen));
+      expect(api.removed, 0);
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'webhook changes never retry on no acknowledgement and retire stale messages only',
+    (tester) async {
+      final api = _Channel();
+      final controller = await posted(tester, api);
+      final account = controller.discord.oauth;
+      await tapAction(tester, 'edit-88');
+      await tester.enterText(control('edit-text'), 'edit in progress');
+      await tester.pump();
+      api.issue = DiscordPostingError.unconfirmed;
+      await tapAction(tester, 'post-confirm');
+      await tester.pump(const Duration(minutes: 1));
+      expect(api.edits, [('88', 'edit in progress')]);
+      expect(account.sentChannelPosts.single.text, 'first post');
+      expect(
+        tester.widget<TextField>(control('edit-text')).controller!.text,
+        'edit in progress',
+      );
+      api.issue = DiscordPostingError.postChanged;
+      await tapAction(tester, 'post-confirm');
+      expect(find.textContaining('That post changed'), findsOneWidget);
+      expect(account.sentChannelPosts, isEmpty);
+      expect(account.postTarget, same(api.chosen));
+      expect(account.directory?.userId, '42');
+      expect(control('edit-text'), findsNothing);
+      expect(api.edits, hasLength(2));
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'a retained webhook delete confirmation cannot follow a login switch',
+    (tester) async {
+      final api = _Channel();
+      final controller = await posted(tester, api);
+      final accounts = controller.discord.accounts;
+      final account = accounts.current;
+      final owner = account.incarnation!;
+      final destination = account.postTarget!;
+      final original = account.sentChannelPosts.single;
+      final directory = account.directory!;
+      await tapAction(tester, 'delete-88');
+      final confirm = tester
+          .widget<FilledButton>(control('post-confirm'))
+          .onPressed!;
+      accounts.add(account.selection);
+      expect(account.sentChannelPosts, isEmpty);
+      accounts.select(accounts.current.selection, directory);
+      confirm();
+      await tester.pumpAndSettle();
+      expect(
+        await account.deleteChannelPost(
+          owner,
+          directory,
+          destination,
+          original,
+        ),
+        isFalse,
+      );
+      expect(api.deletions, isEmpty);
+      expect(account.sentChannelPosts.single, same(original));
+      expect(find.text('first post'), findsNothing);
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'channel posting requires consent then a separate explicit send and removal',
+    (tester) async {
+      final api = _Channel();
+      final controller = await channelScreen(tester, api);
+      await tester.tap(control('choose'));
+      await tester.pumpAndSettle();
+      expect(api.prompts, 1);
+      expect(controller.opened, hasLength(1));
+      expect(api.posts, isEmpty);
+      expect(find.text('Channel ID · 71'), findsOneWidget);
+      expect(find.textContaining('webhook · Announcements'), findsOneWidget);
+      expect(find.text('Acacia'), findsOneWidget);
+      final field = control('text');
+      final send = control('send');
+      expect(tester.widget<FilledButton>(send).onPressed, isNull);
+      await tester.enterText(field, '🗺' * 1001);
+      await tester.pump();
+      expect(tester.widget<FilledButton>(send).onPressed, isNull);
+      await tester.enterText(field, 'previous text');
+      await tester.pump();
+      final stale = tester.widget<FilledButton>(send).onPressed!;
+      await tester.enterText(field, '  hello @everyone  ');
+      await tester.pump();
+      stale();
+      expect(api.posts, isEmpty);
+      api.sending = Completer<String>();
+      final submit = tester.widget<FilledButton>(send).onPressed!;
+      submit();
+      submit();
+      await tester.pump();
+      expect(api.posts, ['  hello @everyone  ']);
+      api.sending!.complete('88');
+      await tester.pumpAndSettle();
+      expect(find.text('Discord confirmed post 88.'), findsOneWidget);
+      // Older native bridges provide the message ID without edit access.
+      expect(control('recent'), findsNothing);
+      expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+      submit();
+      expect(api.posts, hasLength(1));
+      await tester.ensureVisible(control('remove'));
+      await tester.tap(control('remove'));
+      await tester.pumpAndSettle();
+      expect(api.removed, 0);
+      final remove = control('remove-confirm');
+      await tester.ensureVisible(remove);
+      await tester.tap(remove);
+      await tester.pumpAndSettle();
+      expect(api.removed, 1);
+      expect(find.text('Webhook removed from Discord.'), findsOneWidget);
+      expect(control('text'), findsNothing);
+      expect(controller.discord.oauth.directory, isNotNull);
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'channel consent cancellation leaves the directory signed in',
+    (tester) async {
+      final api = _Channel()..pending = Completer<DiscordPostTarget>();
+      final controller = await channelScreen(tester, api);
+      await tester.tap(control('choose'));
+      await tester.pump();
+      await tester.tap(control('cancel'));
+      await tester.pumpAndSettle();
+      expect(api.cancelled, 1);
+      expect(controller.discord.oauth.directory?.userId, '42');
+      expect(controller.discord.oauth.postTarget, isNull);
+      expect(api.posts, isEmpty);
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(find.text('Acacia'), findsOneWidget);
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'a channel approval arriving after the composer closes never activates',
+    (tester) async {
+      final api = _Channel()
+        ..lateResponse = true
+        ..pending = Completer<DiscordPostTarget>();
+      final controller = await channelScreen(tester, api);
+      await tester.tap(control('choose'));
+      await tester.pump();
+      await tester.tap(find.byType(BackButton));
+      await tester.pump();
+      expect(api.cancelled, 1);
+      api.pending!.complete(api.chosen);
+      await tester.pumpAndSettle();
+      final account = controller.discord.oauth;
+      expect(account.directory?.userId, '42');
+      expect(account.busy, isFalse);
+      expect(account.postTarget, isNull);
+      expect(api.posts, isEmpty);
+      expect(api.removed, 0);
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'unconfirmed channel posts keep drafts until a destination changes',
+    (tester) async {
+      final api = _Channel()..issue = DiscordPostingError.unconfirmed;
+      final controller = await channelScreen(tester, api);
+      await tester.tap(control('choose'));
+      await tester.pumpAndSettle();
+      await tester.enterText(control('text'), 'private draft');
+      await tester.pump();
+      await tester.tap(control('send'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('Check the channel in Discord'),
+        findsOneWidget,
+      );
+      expect(
+        tester.widget<TextField>(control('text')).controller!.text,
+        'private draft',
+      );
+      await tester.pump(const Duration(minutes: 1));
+      expect(api.posts, ['private draft']);
+      api.issue = DiscordPostingError.changed;
+      await tester.tap(control('send'));
+      await tester.pumpAndSettle();
+      expect(api.posts, hasLength(2));
+      expect(find.textContaining('no longer available'), findsOneWidget);
+      expect(find.text('private draft'), findsNothing);
+      expect(controller.discord.oauth.postTarget, isNull);
+      expect(controller.discord.oauth.directory, isNotNull);
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'an old channel send and removal cannot follow a parked account round trip',
+    (tester) async {
+      final api = _Channel();
+      final controller = await channelScreen(tester, api);
+      await tester.tap(control('choose'));
+      await tester.pumpAndSettle();
+      final accounts = controller.discord.accounts;
+      final account = accounts.current;
+      final owner = account.selection;
+      final directory = account.directory!;
+      final target = account.postTarget!;
+      await tester.enterText(control('text'), 'stale');
+      await tester.pump();
+      final oldSend = tester.widget<FilledButton>(control('send')).onPressed!;
+      await tester.tap(control('remove'));
+      await tester.pumpAndSettle();
+      final oldRemove = tester
+          .widget<FilledButton>(control('remove-confirm'))
+          .onPressed!;
+      accounts.add(owner);
+      accounts.select(accounts.current.selection, directory);
+      oldSend();
+      oldRemove();
+      await tester.pumpAndSettle();
+      oldSend();
+      oldRemove();
+      expect(
+        await account.sendChannelText(owner, directory, target, 'old'),
+        isNull,
+      );
+      expect(await account.removeChannel(owner, directory, target), isFalse);
+      expect(api.removed, 0);
+      expect(api.posts, isEmpty);
+      expect(find.text('stale'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+    skip: !DiscordDirectory.available,
+  );
+
   testWidgets(
     'changing saved Discord permissions still requires the risk acknowledgement',
     (tester) async {

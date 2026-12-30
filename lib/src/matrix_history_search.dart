@@ -7,6 +7,23 @@ final class MatrixHistoryMatch {
   MatrixHistoryMatch._(this.item, this.position)
     : revision = item.contentRevision;
 
+  /// Anchor an already visible reply or its target without searching the
+  /// room, requesting a page, or accepting a row from an older timeline.
+  static MatrixHistoryMatch? loaded(
+    MatrixTimeline timeline,
+    MatrixTimelineItem item,
+  ) {
+    final position = timeline.positionOf(item.eventId);
+    if (position == null ||
+        position < timeline.oldestPosition ||
+        position > timeline.newestPosition ||
+        !identical(timeline.atPosition(position), item) ||
+        !_searchable(item)) {
+      return null;
+    }
+    return MatrixHistoryMatch._(item, position);
+  }
+
   final MatrixTimelineItem item;
   final int position;
   final int revision;
@@ -35,16 +52,40 @@ bool _searchable(MatrixTimelineItem row) => switch (row.kind) {
   _ => true,
 };
 
+/// Browse local messages and attachment metadata without opening media.
+enum MatrixHistoryFilter {
+  all(null),
+  pinned(null),
+  files(MatrixItemKind.file),
+  photos(MatrixItemKind.image),
+  videos(MatrixItemKind.video),
+  audio(MatrixItemKind.audio);
+
+  const MatrixHistoryFilter(this.kind);
+  final MatrixItemKind? kind;
+
+  bool accepts(MatrixTimelineItem item) => kind == null
+      ? _searchable(item)
+      : item.kind == kind && item.media != null;
+}
+
 /// Newest first. Reuse an unchanged scan when sync extends the room or
 /// another page of history arrives. A corrected message forces a fresh pass.
 final class MatrixHistorySearch {
-  MatrixHistorySearch._(this.timeline, this.query, this._limit)
-    : _first = timeline.oldestPosition,
+  MatrixHistorySearch._(
+    this.timeline,
+    this.query,
+    this.filter,
+    this._limit,
+    this._pins,
+  ) : _first = timeline.oldestPosition,
       _last = timeline.newestPosition,
       _revision = timeline.searchRevision;
 
   final MatrixTimeline timeline;
   final String query;
+  final MatrixHistoryFilter filter;
+  final Set<String>? _pins;
   final int _limit;
   final int _first;
   final int _last;
@@ -53,8 +94,15 @@ final class MatrixHistorySearch {
   final _hits = <MatrixHistoryMatch>[];
   Iterable<MatrixHistoryMatch> get hits => _hits.take(_limit);
   bool get more => _hits.length > _limit;
+  int get length => more ? _limit : _hits.length;
+  MatrixHistoryMatch operator [](int index) {
+    RangeError.checkValidIndex(index, this, 'index', length);
+    return _hits[index];
+  }
+
+  bool get contentCurrent => _revision == timeline.searchRevision;
   bool get upToDate =>
-      _revision == timeline.searchRevision &&
+      contentCurrent &&
       _first == timeline.oldestPosition &&
       _last == timeline.newestPosition;
 
@@ -64,26 +112,43 @@ final class MatrixHistorySearch {
     required bool Function() current,
     required Future<void> Function() yieldFrame,
     MatrixHistorySearch? previous,
+    MatrixHistoryFilter filter = MatrixHistoryFilter.all,
+    Set<String>? pinnedEventIds,
     int limit = 80,
   }) async {
     final text = query.trim().toLowerCase();
-    if (text.isEmpty || !current() || limit <= 0) return null;
-    final result = MatrixHistorySearch._(timeline, text, limit);
+    final pins = filter == MatrixHistoryFilter.pinned ? pinnedEventIds : null;
+    if ((text.isEmpty && filter == MatrixHistoryFilter.all) ||
+        (filter == MatrixHistoryFilter.pinned && pins == null) ||
+        !current() ||
+        limit <= 0) {
+      return null;
+    }
+    final result = MatrixHistorySearch._(timeline, text, filter, limit, pins);
     final reuse =
         previous != null &&
         identical(timeline, previous.timeline) &&
         previous.query == text &&
+        previous.filter == filter &&
+        identical(previous._pins, pins) &&
         previous._limit <= limit &&
         previous._revision == result._revision;
     if (reuse && previous._limit == limit && previous.upToDate) return previous;
 
     final budget = Stopwatch()..start();
-    final engine = ConversationSearch(text.split(RegExp(r'\s+')));
+    final engine = text.isEmpty
+        ? null
+        : ConversationSearch(text.split(RegExp(r'\s+')));
     final positions = <int>[];
+    // The SDK supplies a bounded snapshot of event IDs. Resolve those
+    // against the local index, even for a room with years of loaded pages.
+    final pinned = pins == null
+        ? null
+        : (<int>[for (final id in pins) ?timeline.positionOf(id)]..sort());
 
     void flush() {
       if (positions.isEmpty) return;
-      var mask = engine.take();
+      var mask = engine!.take();
       for (var i = 0; mask != 0 && !result.more; i++, mask >>= 1) {
         final position = positions[i];
         if (mask.isEven || result._hits.lastOrNull?.position == position) {
@@ -98,18 +163,27 @@ final class MatrixHistorySearch {
 
     void add(String? value, int position) {
       if (value == null || value.isEmpty || result.more) return;
-      engine.add(value);
+      engine!.add(value);
       positions.add(position);
       if (engine.full) flush();
     }
 
     Future<bool> range(int start, int end) async {
-      for (var i = start; i >= end && !result.more; i--) {
+      final newest = pinned == null ? start : pinned.length - 1;
+      final oldest = pinned == null ? end : 0;
+      for (var row = newest; row >= oldest && !result.more; row--) {
+        final i = pinned?[row] ?? row;
+        if (i > start) continue;
+        if (i < end) break;
         final item = timeline.atPosition(i);
-        if (_searchable(item)) {
-          add(item.body, i);
-          if (item.fileName != item.body) add(item.fileName, i);
-          add(item.sender, i);
+        if (filter.accepts(item)) {
+          if (engine == null) {
+            result._hits.add(MatrixHistoryMatch._(item, i));
+          } else {
+            add(item.body, i);
+            if (item.fileName != item.body) add(item.fileName, i);
+            add(item.sender, i);
+          }
         }
         if (budget.elapsedMicroseconds >= 2000) {
           flush();
@@ -144,7 +218,7 @@ final class MatrixHistorySearch {
           ? result
           : null;
     } finally {
-      engine.dispose();
+      engine?.dispose();
     }
   }
 }

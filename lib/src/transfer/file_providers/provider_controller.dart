@@ -113,15 +113,25 @@ extension RetainedProviderController on MessengerController {
   ({String scope, String mailbox, ChatMessage message})? _retainedMail(
     String messageId,
     ProviderDescriptor descriptor,
+  ) => _retainedDirect(messageId, descriptor, TransportKind.deltaChat);
+
+  ({String scope, String mailbox, ChatMessage message})? _retainedDirect(
+    String messageId,
+    ProviderDescriptor descriptor,
+    TransportKind kind,
   ) {
-    const kind = TransportKind.deltaChat;
     final me = identity;
+    final provider = switch (kind) {
+      TransportKind.deltaChat => 'email',
+      TransportKind.xmpp => 'xmpp',
+      _ => null,
+    };
     if (!_vaultStore.enableProviderReservationTrial ||
         _disposed ||
         _contactApprovalOwner == null ||
         _historyClosing ||
         me == null ||
-        descriptor.providerId != 'email' ||
+        descriptor.providerId != provider ||
         descriptor.groupId != null ||
         descriptor.expiresAtMs <= _now().millisecondsSinceEpoch ||
         messageId.isEmpty) {
@@ -641,6 +651,10 @@ extension RetainedProviderController on MessengerController {
     }
     if (!_vaultStore.enableProviderReservationTrial) return;
     _reviewMatrixCacheSelections(detached: detached);
+    if (!matrixRefreshed &&
+        (detached == null || detached == TransportKind.xmpp)) {
+      _reviewXmppCopies(retire: detached == TransportKind.xmpp);
+    }
     final target = peerId == null ? null : _contactByDeviceId(peerId);
     bool withdrawn(String id, TransportKind kind, int size) {
       if (peerId != null && id != peerId) return false;
@@ -712,6 +726,7 @@ extension RetainedProviderController on MessengerController {
   void _retireRetainedProviders([_InboundAttachmentState? paused]) {
     if (!_vaultStore.enableProviderReservationTrial) return;
     _cancelMatrixCacheSelections(paused);
+    _reviewXmppCopies(retire: paused == null, paused: paused);
     _cancelRetainedVerification(paused);
     if (paused != null) {
       final offer = paused.retainedProvider;

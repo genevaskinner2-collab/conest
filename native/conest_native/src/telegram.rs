@@ -64,6 +64,45 @@ pub unsafe extern "C" fn conest_telegram_history_v1(
     }
 }
 
+/// Select the live chat window from cached IDs and raw reply slots.
+/// -1 rejects the page, zero means exhausted, otherwise the low word
+/// gives the new count, bit 16 reports eviction and bit 17 a partial page.
+///
+/// # Safety
+/// Caller provides separate aligned buffers of `rows` initialized IDs and
+/// output indices held exclusively throughout this call, or null for zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_history_page_v1(
+    input: *const i64,
+    rows: usize,
+    cached: usize,
+    requested: usize,
+    refresh: u8,
+    out: *mut u32,
+) -> i32 {
+    if refresh > 1 {
+        return -1;
+    }
+    let (ids, indices) = if rows == 0 {
+        (&[][..], &mut [][..])
+    } else {
+        if !valid(input, rows, out, MAX_ROWS) {
+            return -1;
+        }
+        // SAFETY: bounded and aligned, disjoint slices guaranteed by caller.
+        unsafe {
+            (
+                std::slice::from_raw_parts(input, rows),
+                std::slice::from_raw_parts_mut(out, rows),
+            )
+        }
+    };
+    conest_core::telegram::history_page(ids, cached, requested, refresh != 0, indices)
+        .map_or(-1, |page| {
+            packed(Some(page.window)) | (i32::from(!page.valid) << 17)
+        })
+}
+
 /// Pass -1 for a history page or the TDLib continuation for a pinned
 /// search. Returns -1 on invalid input, else next cursor with bit 53 set
 /// when the first row repeats the previous history anchor.
@@ -779,6 +818,27 @@ pub unsafe extern "C" fn conest_telegram_invites_v1(
         )
         .map_or(-1, |n| n as i32)
     }
+}
+
+/// Return an outbound envelope boundary mask, or -1 for invalid metadata.
+///
+/// # Safety
+/// Caller provides an aligned array of `rows` initialized event lengths
+/// that remains readable throughout the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_bridge_batches_v1(
+    input: *const u32,
+    rows: usize,
+    limit: usize,
+    budget: u32,
+) -> i64 {
+    use conest_core::telegram::{BRIDGE_BATCH, bridge_batches};
+    if !(1..=BRIDGE_BATCH).contains(&rows) || input.is_null() || !input.is_aligned() {
+        return -1;
+    }
+    // SAFETY: bounded length and caller-owned initialized sizes.
+    let lengths = unsafe { std::slice::from_raw_parts(input, rows) };
+    bridge_batches(lengths, limit, budget).unwrap_or(-1)
 }
 
 /// Return ordered bridge indices plus unread flags. The four leading words
@@ -1561,6 +1621,80 @@ mod tests {
                     1
                 ),
                 -1
+            );
+        }
+    }
+
+    #[test]
+    fn bridge_batch_api_rejects_bad_shapes_before_reading() {
+        let lengths = [20_u32; 50];
+        let input = lengths.as_ptr();
+        // SAFETY: only valid lengths and aligned buffers can reach a read.
+        unsafe {
+            assert_eq!(conest_telegram_bridge_batches_v1(input, 3, 3, 66), 6);
+            assert_eq!(
+                conest_telegram_bridge_batches_v1(input, 50, 1, 50),
+                (1_i64 << 50) - 1
+            );
+            assert_eq!(conest_telegram_bridge_batches_v1(input, 0, 20, 32), -1);
+            assert_eq!(conest_telegram_bridge_batches_v1(input, 51, 20, 32), -1);
+            assert_eq!(
+                conest_telegram_bridge_batches_v1(std::ptr::null(), 3, 3, 32),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_bridge_batches_v1(input.byte_add(1), 3, 3, 32),
+                -1
+            );
+        }
+    }
+
+    #[test]
+    fn live_history_packs_partial_and_rejects_bad_shapes() {
+        let ids = [8, 10, 8, 10, 9, 5];
+        let mut out = [0; 6];
+        // SAFETY: disjoint arrays. Null pointers and invalid counts reject
+        // before any dereference, except for the accepted empty page.
+        unsafe {
+            let input = ids.as_ptr();
+            let output = out.as_mut_ptr();
+            assert_eq!(
+                conest_telegram_history_page_v1(input, 6, 2, 4, 0, output),
+                (1 << 17) | 4
+            );
+            assert_eq!(out[..4], [5, 0, 4, 1]);
+            assert_eq!(
+                conest_telegram_history_page_v1(input, 3, 2, 2, 0, output),
+                0
+            );
+            assert_eq!(
+                conest_telegram_history_page_v1(input, 3, 2, 2, 1, output),
+                2
+            );
+            assert_eq!(out[..2], [2, 1]);
+            assert_eq!(
+                conest_telegram_history_page_v1(input, 6, 2, 3, 0, output),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_history_page_v1(input, 6, 2, 4, 2, output),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_history_page_v1(std::ptr::null(), 6, 2, 4, 0, output),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_history_page_v1(input, 6, 2, 4, 0, std::ptr::null_mut()),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_history_page_v1(input, 501, 400, 100, 0, output),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_history_page_v1(std::ptr::null(), 0, 0, 1, 0, std::ptr::null_mut()),
+                0
             );
         }
     }

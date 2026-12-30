@@ -228,6 +228,108 @@ pub enum QueuePriority {
     Message,
 }
 
+/// One sibling's pending events, excluding already superseded entries.
+/// Each triple holds the priority, elapsed microseconds since the earliest
+/// event, and its original ordinal. The ordinal makes equal times stable
+/// even when a restored queue is processed in several batches.
+///
+/// Partition in place so the first returned count of rows can retire.
+/// Reserving one slot for the new event leaves at most capacity - 1 rows.
+/// The caller preserves the original order of the surviving envelopes.
+pub fn retire_queue(rows: &mut [[u64; 3]], capacity: usize) -> Option<usize> {
+    if capacity == 0
+        || rows
+            .iter()
+            .any(|row| row[0] > QueuePriority::Message as u64)
+    {
+        return None;
+    }
+    let remove = rows.len().saturating_sub(capacity - 1);
+    if remove > 0 {
+        rows.select_nth_unstable(remove - 1);
+    }
+    Some(remove)
+}
+
+/// A pending received message belongs to the newest contiguous suffix of
+/// this peer's queue that fits both limits. The incoming message takes one
+/// slot. Rejection leaves every existing row untouched.
+pub fn keep_received(
+    newest_first: &[u32],
+    incoming: u32,
+    capacity: u32,
+    characters: u32,
+    replay: bool,
+) -> Option<usize> {
+    if incoming == 0 {
+        return None;
+    }
+    let slots = capacity.checked_sub(1)? as usize;
+    let mut remaining = characters.checked_sub(incoming)?;
+    let mut keep = 0;
+    for &length in newest_first.iter().take(slots) {
+        let Some(next) = remaining.checked_sub(length) else {
+            break;
+        };
+        remaining = next;
+        keep += 1;
+    }
+    // A session reset can replay older accepted controls. They may fill
+    // spare capacity but can never displace a newer pending message.
+    (!replay || keep == newest_first.len()).then_some(keep)
+}
+
+#[test]
+fn received_messages_keep_only_the_newest_contiguous_rows_after_admission() {
+    let lengths = [2, 4, 1, 1];
+    assert_eq!(keep_received(&lengths, 1, 5, 9, false), Some(4));
+    assert_eq!(keep_received(&lengths, 1, 5, 7, false), Some(2));
+    assert_eq!(keep_received(&lengths, 1, 5, 6, false), Some(1));
+    assert_eq!(keep_received(&lengths, 1, 2, 9, false), Some(1));
+    assert_eq!(keep_received(&lengths, 1, 1, 9, false), Some(0));
+    assert_eq!(keep_received(&lengths, 1, 0, 9, false), None);
+    assert_eq!(keep_received(&lengths, 10, 5, 9, false), None);
+    assert_eq!(keep_received(&lengths, 0, 5, 9, false), None);
+    assert_eq!(
+        keep_received(&[u32::MAX, 1], 1, 5, u32::MAX, false),
+        Some(0)
+    );
+    assert_eq!(keep_received(&[], 1, 1, 1, false), Some(0));
+    assert_eq!(keep_received(&lengths, 1, 5, 9, true), Some(4));
+    assert_eq!(keep_received(&lengths, 1, 4, 9, true), None);
+    assert_eq!(keep_received(&lengths, 1, 5, 8, true), None);
+}
+
+#[test]
+fn pressure_reserves_one_slot_prioritizing_messages_and_breaking_ties_by_queue_order() {
+    let mut rows = [[2, 0, 0], [0, u64::MAX, 1], [1, 0, 2], [0, 5, 3], [0, 5, 4]];
+    let original = rows;
+    assert_eq!(retire_queue(&mut rows, 0), None);
+    assert_eq!(retire_queue(&mut rows, 6), Some(0));
+    assert_eq!(rows, original);
+    assert_eq!(retire_queue(&mut rows, 5), Some(1));
+    assert_eq!(rows[0], original[3]);
+    assert_eq!(retire_queue(&mut rows, 2), Some(4));
+    assert_eq!(rows[4], original[0]);
+    assert_eq!(retire_queue(&mut rows, 1), Some(5));
+    assert_eq!(retire_queue(&mut [[3, 0, 0]], 1), None);
+    assert_eq!(retire_queue(&mut [], 1), Some(0));
+}
+
+#[test]
+fn pressure_on_an_imported_backlog_keeps_the_same_best_rows_across_batches() {
+    let mut rows: Vec<_> = (0..10_003).map(|i| [i % 3, 91 - (i % 92), i]).collect();
+    let mut retained = Vec::new();
+    for batch in rows.chunks(521) {
+        retained.extend_from_slice(batch);
+        let drop = retire_queue(&mut retained, 500).unwrap();
+        retained.drain(..drop);
+    }
+    retained.sort_unstable();
+    rows.sort_unstable();
+    assert_eq!(retained, &rows[rows.len() - 499..]);
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueueSlot {
     pub priority: QueuePriority,

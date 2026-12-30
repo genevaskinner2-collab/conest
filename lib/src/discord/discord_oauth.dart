@@ -13,6 +13,7 @@ import '../native_library.dart';
 import 'discord_directory.dart';
 
 part 'discord_http.dart';
+part 'discord_posting.dart';
 part 'discord_sessions.dart';
 
 typedef DiscordBrowser = Future<void> Function(Uri url);
@@ -42,14 +43,27 @@ bool validDiscordApplicationId(String value) =>
 /// One authorization attempt. Discord requires an exact registered redirect.
 /// Only authorization codes are accepted. No implicit grant or secret input.
 final class DiscordAuthorization {
-  DiscordAuthorization(this.applicationId, {this.includeConnections = false}) {
+  DiscordAuthorization(this.applicationId, {this.includeConnections = false})
+    : _channelPosting = false {
     if (!validDiscordApplicationId(applicationId)) {
       throw DiscordSignInError.invalid;
     }
   }
 
+  DiscordAuthorization.forChannel(this.applicationId)
+    : includeConnections = false,
+      _channelPosting = true {
+    if (!validDiscordApplicationId(applicationId)) {
+      throw DiscordSignInError.invalid;
+    }
+    if (!DiscordDirectory.features.channelPosting) {
+      throw DiscordSignInError.unavailable;
+    }
+  }
+
   static final callback = Uri.parse('http://127.0.0.1:53217/conest/discord');
   final bool includeConnections;
+  final bool _channelPosting;
   final String applicationId;
   final _state = _nonce();
   final _verifier = _nonce();
@@ -70,6 +84,7 @@ final class DiscordAuthorization {
           .encode(sha256.convert(ascii.encode(_verifier)).bytes)
           .replaceAll('=', ''),
       connections: includeConnections,
+      channelPosting: _channelPosting,
     ),
     'redirect_uri': callback.toString(),
   });
@@ -183,6 +198,7 @@ final class _OAuthConnection
         DiscordImageLifetime,
         DiscordRetryInfo,
         DiscordLoginContinuation,
+        DiscordChannelAccess,
         DiscordMembershipHistory {
   _OAuthConnection({bool Function()? allowed}) : _allowed = allowed;
 
@@ -194,6 +210,12 @@ final class _OAuthConnection
     ..connectionTimeout = const Duration(seconds: 15)
     ..userAgent = 'Conest (https://github.com/glitch-228/conest, OAuth2)');
   bool _closed = false;
+  late final _ChannelGateway _posting = _ChannelGateway(this);
+  @override
+  DiscordChannelGateway? get posting =>
+      !_closed && _http != null && DiscordDirectory.features.channelPosting
+      ? _posting
+      : null;
   HttpServer? _listener;
   Completer<String>? _waiting;
   String? _application;
@@ -312,6 +334,7 @@ final class _OAuthConnection
   void close() {
     if (_closed) return;
     _closed = true;
+    _posting.cancelChoice();
     _clock.stop();
     _access = null;
     _refresh = null;

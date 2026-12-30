@@ -19,13 +19,16 @@ extension _OwnSyncQuota on MessengerController {
     ]);
     if (_syncQuota?.owner != owner) {
       _syncQuota?.close();
-      _syncQuota = SyncQuota(owner, _snapshot.syncQuota);
+      _syncQuota = _vaultStore.openSyncQuota(owner, _snapshot.syncQuota);
       _historyService?.close();
       _historyService = HistoryService(owner, _snapshot.historyService);
     }
     _quotaIdentity = WeakReference(me);
     return _syncQuota;
   }
+
+  bool _meteredHistoryHeld() =>
+      _quotaForCurrentProfile()?.meteredHeld(_now()) == true;
 
   QuotaRate _quotaRate(bool file) {
     final conditions = _syncConditions;

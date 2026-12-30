@@ -208,15 +208,10 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
   bool get _busy => _accountBusy || _loginOperation != null;
 
   // A restored profile can be visible before the previous engine closes.
-  // Its late getMe result or list retry must not belong to this panel.
+  // Neither its sign-in prompts nor an active login belong to this panel.
   TelegramClient? _panelClient(TelegramService service) {
     final client = service.client;
-    if (client != null &&
-        client.auth == TgAuth.ready &&
-        !service.ownsClient(client)) {
-      return null;
-    }
-    return client;
+    return client != null && service.ownsClient(client) ? client : null;
   }
 
   _LoginScope _readScope() {
@@ -512,7 +507,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
       _enterPhone = false;
       _phone.clear();
       _code.clear();
-      return client.requestQrLogin();
+      return client.requestQrLogin(revision: challenge);
     }, signIn: true);
 
     return [
@@ -543,7 +538,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
             action(
               l10n.actionContinue,
               const ValueKey('telegram-phone-continue'),
-              () => client.submitPhone(_phone.text),
+              () => client.submitPhone(_phone.text, revision: challenge),
             ),
             TextButton(
               key: const ValueKey('telegram-qr-login'),
@@ -607,7 +602,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
               () {
                 final code = _code.text;
                 _code.clear();
-                return client.submitCode(code);
+                return client.submitCode(code, revision: challenge);
               },
             ),
             TextButton(
@@ -632,7 +627,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
               () {
                 final password = _password.text;
                 _password.clear();
-                return client.submitPassword(password);
+                return client.submitPassword(password, revision: challenge);
               },
             ),
           ],

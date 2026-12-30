@@ -1,10 +1,13 @@
 import 'dart:ffi';
 import 'dart:math' show min;
 
+import 'package:ffi/ffi.dart';
+
 import 'models.dart' show PendingAckDelivery, PendingAckKind;
 import 'native_library.dart' show conestNativeLibraryCandidates;
 
-export 'conversation_parked_plan.dart' show ParkedAction, parkedAction;
+export 'conversation_parked_plan.dart'
+    show ParkedAction, parkedAction, retainParked;
 export 'conversation_membership_plan.dart'
     show
         MembershipAction,
@@ -28,13 +31,58 @@ export 'conversation_retry.dart'
 
 typedef _Native = Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64);
 typedef _Select = int Function(int, int, int, int, int, int);
+typedef _OutboxNative = Int32 Function(Pointer<Uint16>, UintPtr, Uint32, Uint8);
+typedef _Outbox = int Function(Pointer<Uint16>, int, int, int);
+
+/// One synchronous observation of a scoped queue. The controller owns
+/// retry tickets, active attempts, recovery permits and diagnostics.
+typedef ReceiptPass = ({
+  bool resting,
+  bool all,
+  ({bool due, bool recovery, bool held}) Function(PendingAckDelivery) status,
+  void Function(PendingAckDelivery, bool defer) onRest,
+});
 
 /// One envelope per decision. The owner keeps the queue, live permissions,
-/// in-flight entries and retry timers. Only counts and coverage bits cross
-/// the ABI. A caller must supply eligible receipts for one peer and chat.
+/// in-flight entries and retry timers. Only flags and anonymous urgent
+/// slots cross the ABI. Supply receipts for exactly one peer and chat.
 abstract final class ReceiptCore {
   static final _native = _load();
   static bool get isNative => _native != null;
+  static final _outbox = _loadOutbox();
+  static bool get nativeOutboxAvailable => _outbox != null;
+
+  static _Outbox? _loadOutbox() {
+    const symbol = 'conest_conversation_outbox_v1';
+    for (final path in conestNativeLibraryCandidates()) {
+      final DynamicLibrary library;
+      try {
+        library = DynamicLibrary.open(path);
+      } on ArgumentError {
+        continue;
+      }
+      if (!library.providesSymbol(symbol)) return null;
+      final call = library.lookupFunction<_OutboxNative, _Outbox>(symbol);
+      final ptr = malloc<Uint16>(5);
+      try {
+        final rows = ptr.asTypedList(5);
+        rows.setAll(0, [2, 66, 4098, 4099, 18]);
+        if (call(ptr, 5, 32, 1) != 1 || rows.join() != '01000') {
+          throw StateError('Receipt priority ABI mismatch.');
+        }
+        rows.setAll(0, [2, 8, 4, 0, 18]);
+        if (call(ptr, 5, 32, 3) != 2 ||
+            rows.join() != '31122' ||
+            call(nullptr, 1, 1, 1) != -1) {
+          throw StateError('Receipt retry ABI mismatch.');
+        }
+      } finally {
+        malloc.free(ptr);
+      }
+      return call;
+    }
+    return null;
+  }
 
   static _Select? _load() {
     const symbol = 'conest_receipt_next_v1';
@@ -63,34 +111,127 @@ abstract final class ReceiptCore {
   }
 
   static List<PendingAckDelivery> next(
-    List<PendingAckDelivery> fresh, {
+    List<PendingAckDelivery> rows, {
     required Set<String> urgentKeys,
     required bool batched,
     required int batchLimit,
+    ReceiptPass? pass,
   }) {
-    if (fresh.isEmpty) return const [];
+    if (rows.isEmpty) return const [];
     RangeError.checkValueInInterval(batchLimit, 1, 0xffffffff, 'batchLimit');
-    final first = fresh.first;
-    PendingAckDelivery? firstRead;
-    Set<String>? readIds;
-    List<PendingAckDelivery>? urgent;
-    var reads = 0;
-    for (final entry in fresh) {
+    final first = rows.first;
+    final slots = <String, int>{};
+    if (urgentKeys.isNotEmpty) {
+      final prefix = '${first.targetDeviceId}|';
+      for (final key in urgentKeys) {
+        if (key.startsWith(prefix)) {
+          slots[key.substring(prefix.length)] = slots.length + 1;
+        }
+      }
+    }
+    void validate(PendingAckDelivery entry) {
       if (entry.targetDeviceId != first.targetDeviceId ||
           entry.conversationId != first.conversationId ||
           entry.kind.carriesEnvelope) {
         throw ArgumentError('Expected receipts for one peer and chat.');
       }
+    }
+
+    final call = _outbox;
+    // The active controller holds at most 64 distinct urgent IDs per
+    // peer. Legacy callers with larger key sets retain their old ordering.
+    if (call == null || slots.length > 64) {
+      rows.forEach(validate);
+      final fresh = pass == null ? rows : _eligible(rows, pass);
+      if (fresh.isEmpty || pass?.all == true) return fresh;
+      return _legacy(fresh, slots, batched, batchLimit);
+    }
+    final ptr = malloc<Uint16>(rows.length);
+    try {
+      final facts = ptr.asTypedList(rows.length);
+      for (var i = 0; i < rows.length; i++) {
+        final entry = rows[i];
+        validate(entry);
+        final status = pass?.status(entry);
+        final slot = slots.isEmpty
+            ? 0
+            : slots[entry.acknowledgedMessageId] ?? 0;
+        facts[i] =
+            (entry.kind == PendingAckKind.read ? 1 : 0) |
+            (pass == null || entry.attempts <= 1 ? 2 : 0) |
+            (status?.due == true ? 4 : 0) |
+            (status?.recovery == true ? 8 : 0) |
+            (pass != null && entry.requiresPeerUpdate ? 16 : 0) |
+            (status?.held == true ? 32 : 0) |
+            (slot << 6);
+      }
+      final flags =
+          (batched ? 1 : 0) |
+          (pass?.resting == true ? 2 : 0) |
+          (pass?.all == true ? 4 : 0);
+      final count = call(ptr, rows.length, batchLimit, flags);
+      if (count < 0 ||
+          count > rows.length ||
+          (pass?.all != true && count > (batched ? batchLimit : 1))) {
+        throw StateError('Invalid receipt batch size.');
+      }
+      final selected = <PendingAckDelivery>[];
+      for (var i = 0; i < rows.length; i++) {
+        switch (facts[i]) {
+          case 0:
+            continue;
+          case 1:
+            selected.add(rows[i]);
+          case 2 || 3 when pass != null && pass.resting:
+            pass.onRest(rows[i], facts[i] == 3);
+          default:
+            throw StateError('Invalid receipt action.');
+        }
+      }
+      if (selected.length != count) {
+        throw StateError('Inconsistent receipt selection.');
+      }
+      return selected;
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
+  // Compatibility for the count-only ABI, which needs prefiltered rows.
+  static List<PendingAckDelivery> _eligible(
+    List<PendingAckDelivery> rows,
+    ReceiptPass pass,
+  ) => rows
+      .where((entry) {
+        final status = pass.status(entry);
+        if (pass.resting && !status.due && !status.recovery) {
+          pass.onRest(entry, entry.attempts <= 1 && !entry.requiresPeerUpdate);
+        }
+        return !entry.requiresPeerUpdate &&
+            !status.held &&
+            (status.due ||
+                (pass.resting ? status.recovery : entry.attempts <= 1));
+      })
+      .toList(growable: false);
+
+  static List<PendingAckDelivery> _legacy(
+    List<PendingAckDelivery> fresh,
+    Map<String, int> slots,
+    bool batched,
+    int batchLimit,
+  ) {
+    PendingAckDelivery? firstRead;
+    Set<String>? readIds;
+    List<PendingAckDelivery>? urgent;
+    var reads = 0;
+    for (final entry in fresh) {
       if (entry.kind == PendingAckKind.read) {
         reads++;
         firstRead ??= entry;
-        if (urgentKeys.isNotEmpty) {
+        if (slots.isNotEmpty) {
           (readIds ??= {}).add(entry.acknowledgedMessageId);
         }
-      } else if (urgentKeys.isNotEmpty &&
-          urgentKeys.contains(
-            '${entry.targetDeviceId}|${entry.acknowledgedMessageId}',
-          )) {
+      } else if (slots.containsKey(entry.acknowledgedMessageId)) {
         (urgent ??= []).add(entry);
       }
     }

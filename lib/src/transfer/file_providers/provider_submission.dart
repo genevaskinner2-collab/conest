@@ -7,6 +7,12 @@ import 'email_object_io.dart';
 import 'provider.dart';
 import 'provider_coordinator.dart';
 
+/// One optional handoff attached to a live, ordinary outbound file. Retiring
+/// the file revokes the handoff even if its account or source is still busy.
+abstract interface class RetainedSubmission {
+  void cancel();
+}
+
 /// One disabled, direct-only submission of a sealed piece. The transfer owner
 /// supplies the intended recipient independently of the signed offer. Group
 /// offers need one shared upload, not a separate message for each recipient.
@@ -14,7 +20,7 @@ import 'provider_coordinator.dart';
 /// The SMTP owner must preserve its reservation across attempts and restarts.
 /// Acceptance is a provider handoff only. No result grants authority to
 /// retry, issue a delivery receipt or delete a remote copy.
-final class ProviderSubmission {
+final class ProviderSubmission implements RetainedSubmission {
   /// The trial transfer owner supplies a selected session and a handle
   /// bound to the same committed profile. No route is enabled by opening it.
   factory ProviderSubmission.vaultEmail({
@@ -72,6 +78,7 @@ final class ProviderSubmission {
       identical(_account, _smtp.incarnation) &&
       !_stop.isCompleted;
 
+  @override
   void cancel() {
     if (_stop.isCompleted) return;
     _stop.complete();

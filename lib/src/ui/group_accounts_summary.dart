@@ -61,12 +61,15 @@ class GroupAccountsSummary extends StatelessWidget {
           strings.groupAccountsHeading(group.memberAccounts.length),
           style: theme.textTheme.titleSmall,
         ),
-        Text(
-          group.confirmNewDevices
-              ? strings.groupDevicesNeedApproval
-              : strings.groupDevicesAutomatic,
-          style: theme.textTheme.bodySmall?.copyWith(color: palette.inkSoft),
-        ),
+        if (current.membershipConflict)
+          Text(strings.groupMembershipConflict, style: warning)
+        else
+          Text(
+            group.confirmNewDevices
+                ? strings.groupDevicesNeedApproval
+                : strings.groupDevicesAutomatic,
+            style: theme.textTheme.bodySmall?.copyWith(color: palette.inkSoft),
+          ),
         for (final (index, account) in group.memberAccounts.indexed) ...[
           const SizedBox(height: 8),
           _accountRow(
@@ -93,7 +96,8 @@ class GroupAccountsSummary extends StatelessWidget {
           Text(strings.groupUnverifiedDevices, style: warning),
         if (current.pendingDeviceIds.isNotEmpty) ...[
           Text(strings.groupAwaitingDevices),
-          if (source != null &&
+          if (!current.membershipConflict &&
+              source != null &&
               group.confirmNewDevices &&
               !group.isDissolved &&
               group.localRemovedAt == null &&

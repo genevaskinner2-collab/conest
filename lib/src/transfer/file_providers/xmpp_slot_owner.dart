@@ -20,6 +20,23 @@ final class XmppSlotOwner {
   String get service => _selection.service;
   int get limit => _selection.limit;
 
+  /// Only the HTTPS origin discovered independently by this account. A
+  /// remote file notice may never redirect the device to an arbitrary host.
+  String? get origin {
+    if (!isValidDomainJid(service)) return null;
+    final uri = Uri.tryParse('https://$service');
+    return uri != null &&
+            uri.host.isNotEmpty &&
+            uri.host == service.toLowerCase() &&
+            uri.userInfo.isEmpty &&
+            !uri.hasPort &&
+            !uri.hasQuery &&
+            !uri.hasFragment &&
+            uri.path.isEmpty
+        ? uri.origin
+        : null;
+  }
+
   bool ownedBy(Object owner) => identical(owner, _client) && current;
 
   /// A server may offer ordinary chat uploads without announcing a limit.

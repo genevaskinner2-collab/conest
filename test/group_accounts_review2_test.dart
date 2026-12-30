@@ -475,6 +475,195 @@ void main() {
   });
 
   group('MEDIUM: the merge keeps what every branch changed', () {
+    test('M29 disabling confirmation merges a parallel signed role change '
+        'without carrying stale approvals', () async {
+      final initial = await root();
+      final list = await bobAcc.list(1, [bob1, bob2]);
+      Future<GroupMembershipRecord> branch(
+        GroupMembershipRecord parent, {
+        bool confirm = true,
+        GroupAccountRole role = GroupAccountRole.member,
+      }) => fx.record(
+        owner: alice,
+        author: alice,
+        parents: [parent],
+        deviceOnly: [carol],
+        confirmNewDevices: confirm,
+        accounts: [
+          AccountSpec(
+            bobAcc,
+            list,
+            [bob1, bob2],
+            approved: confirm ? [bob1.id, bob2.id] : const [],
+            role: role,
+          ),
+        ],
+      );
+      final base = await branch(initial);
+      final disabled = await branch(base, confirm: false);
+      final promoted = await branch(base, role: GroupAccountRole.moderator);
+      for (final pair in [
+        [disabled, promoted],
+        [promoted, disabled],
+      ]) {
+        final history = fx.history(owner: alice);
+        for (final r in [initial, base, ...pair]) {
+          expect(await history.import(r), GroupMembershipImport.accepted);
+        }
+        final merged = await ownerMerge(history, alice);
+        final group = merged.group;
+        expect(group.confirmNewDevices, isFalse);
+        expect(group.memberAccounts.single.approvedDeviceIds, isEmpty);
+        expect(group.roleFor(bob1.id), GroupMemberRole.moderator);
+        expect(group.roleFor(bob2.id), GroupMemberRole.moderator);
+        expect(await history.import(merged), GroupMembershipImport.accepted);
+        expect(history.hasConflict, isFalse);
+      }
+    });
+
+    test('M29 enabling confirmation never approves a parallel new device '
+        'that the owner did not review', () async {
+      final initial = await root();
+      final prior = await bobAcc.list(1, [bob1]);
+      final base = await fx.record(
+        owner: alice,
+        author: alice,
+        parents: [initial],
+        accounts: [
+          AccountSpec(bobAcc, prior, [bob1]),
+        ],
+      );
+      final enabled = await fx.record(
+        owner: alice,
+        author: alice,
+        parents: [base],
+        confirmNewDevices: true,
+        accounts: [
+          AccountSpec(bobAcc, prior, [bob1], approved: [bob1.id]),
+        ],
+      );
+      final newer = await bobAcc.list(2, [bob1, bob2]);
+      final expanded = await fx.record(
+        owner: alice,
+        author: alice,
+        parents: [base],
+        accounts: [
+          AccountSpec(bobAcc, newer, [bob1, bob2]),
+        ],
+      );
+      for (final pair in [
+        [enabled, expanded],
+        [expanded, enabled],
+      ]) {
+        final history = fx.history(owner: alice);
+        for (final r in [initial, base, ...pair]) {
+          expect(await history.import(r), GroupMembershipImport.accepted);
+        }
+        expect(history.mergedHeads(), isNull);
+        expect(history.hasConflict, isTrue);
+      }
+    });
+
+    test('M29 account merge maps exclusions by device across changed slots '
+        'and keeps the independent role change', () async {
+      final initial = await root();
+      final prior = await bobAcc.list(1, [bob1, bob2]);
+      final base = await fx.record(
+        owner: alice,
+        author: alice,
+        parents: [initial],
+        confirmNewDevices: true,
+        accounts: [
+          AccountSpec(
+            bobAcc,
+            prior,
+            [bob1, bob2],
+            approved: [bob1.id, bob2.id],
+          ),
+        ],
+      );
+      final denied = await fx.record(
+        owner: alice,
+        author: alice,
+        parents: [base],
+        confirmNewDevices: true,
+        accounts: [
+          AccountSpec(
+            bobAcc,
+            await bobAcc.list(2, [bob3, bob1, bob2]),
+            [bob1, bob2],
+            approved: [bob1.id, bob2.id],
+            excluded: [bob3.id],
+            role: GroupAccountRole.moderator,
+          ),
+        ],
+      );
+      final added = await fx.record(
+        owner: alice,
+        author: alice,
+        parents: [base],
+        confirmNewDevices: true,
+        accounts: [
+          AccountSpec(
+            bobAcc,
+            await bobAcc.list(3, [bob2, bob3, bob1]),
+            [bob1, bob2, bob3],
+            approved: [bob1.id, bob2.id, bob3.id],
+          ),
+        ],
+      );
+      for (final pair in [
+        [denied, added],
+        [added, denied],
+      ]) {
+        final history = fx.history(owner: alice);
+        for (final r in [initial, base, ...pair]) {
+          expect(await history.import(r), GroupMembershipImport.accepted);
+        }
+        final merged = await ownerMerge(history, alice);
+        final account = merged.group.memberAccounts.single;
+        expect(
+          account.listDigest,
+          added.group.memberAccounts.single.listDigest,
+        );
+        expect(account.approvedDeviceIds, [bob1.id, bob2.id]);
+        expect(account.excludedDeviceIds, [bob3.id]);
+        expect(account.role, GroupAccountRole.moderator);
+        expect(merged.group.hasActiveMember(bob3.id), isFalse);
+        expect(merged.group.roleFor(bob2.id), GroupMemberRole.moderator);
+        expect(await history.import(merged), GroupMembershipImport.accepted);
+      }
+    });
+
+    for (final replaceKey in [false, true]) {
+      test('M29 leaves divergent account admissions for review, '
+          'different keys=$replaceKey', () async {
+        final initial = await root();
+        final second = replaceKey
+            ? await TestAccount.create(bobAcc.id)
+            : bobAcc;
+        Future<GroupMembershipRecord> join(
+          TestAccount account,
+          TestDevice device,
+        ) async => fx.record(
+          owner: alice,
+          author: alice,
+          parents: [initial],
+          accounts: [
+            AccountSpec(account, await account.list(1, [device]), [device]),
+          ],
+        );
+        final left = await join(bobAcc, bob1);
+        final right = await join(second, bob2);
+        final history = fx.history(owner: alice);
+        for (final r in [initial, left, right]) {
+          expect(await history.import(r), GroupMembershipImport.accepted);
+        }
+        expect(history.mergedHeads(), isNull);
+        expect(history.hasConflict, isTrue);
+      });
+    }
+
     test('additions, a role change and the title of one branch are kept with '
         'the other branch\'s additions and removal', () async {
       final frank = await TestDevice.create('frank', 'acc-frank');

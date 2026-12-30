@@ -146,6 +146,79 @@ void main() {
       ..setEnabled(true)
       ..setPageOpen(true);
 
+    for (final held in [false, true]) {
+      for (final background in [false, true]) {
+        testWidgets('${background ? "backgrounding" : "closing the page"} '
+            'withdraws a fallback during ${held ? "listing" : "debounce"}', (
+          tester,
+        ) async {
+          final gate = held ? Completer<void>() : null;
+          watcher = make(androidFallback: true, hold: gate);
+          open(watcher);
+          if (held) watcher.note(LinkEventSource.monitor);
+          await tester.pump(const Duration(milliseconds: 30100));
+          final before = held ? 1 : 0;
+          expect(changes, before);
+          if (background) {
+            watcher.setForeground(false);
+          } else {
+            watcher.setPageOpen(false);
+          }
+          expect(watcher.fallbackRunning, isFalse);
+          gate?.complete();
+          await tester.pump();
+          // Reopening immediately must not revive the abandoned tick.
+          open(watcher);
+          await tester.pump(const Duration(seconds: 30));
+          expect(changes, before);
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(changes, before + 1);
+          watcher.dispose();
+        });
+      }
+    }
+
+    for (final source in [
+      LinkEventSource.manual,
+      LinkEventSource.androidNetwork,
+      LinkEventSource.androidUsbState,
+    ]) {
+      testWidgets('a ${source.name} signal survives fallback retirement', (
+        tester,
+      ) async {
+        watcher = make(androidFallback: true);
+        open(watcher);
+        await tester.pump(const Duration(milliseconds: 30100));
+        watcher
+          ..note(source)
+          ..setPageOpen(false);
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(changes, 1, reason: 'joined the first event of the burst');
+        await tester.pump(const Duration(minutes: 1));
+        expect(changes, 1);
+        watcher.dispose();
+      });
+    }
+
+    testWidgets('a queued real listing wins over a later fallback tick', (
+      tester,
+    ) async {
+      final gate = Completer<void>();
+      watcher = make(androidFallback: true, hold: gate);
+      open(watcher);
+      watcher.note(LinkEventSource.monitor);
+      await tester.pump(const Duration(seconds: 1));
+      expect(changes, 1);
+      watcher.note(LinkEventSource.connectivity);
+      await tester.pump(const Duration(seconds: 30));
+      watcher.setForeground(false);
+      gate.complete();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(changes, 2);
+      watcher.dispose();
+    });
+
     testWidgets('does not run off Android, or with the page closed', (
       tester,
     ) async {

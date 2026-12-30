@@ -18,13 +18,15 @@ class _HeldHistory extends FakeTdEngine {
   _HeldHistory() : super(loggedIn: true);
   final held = <_Page>[];
   _Page? _next;
-  _Page pause(List<Map<String, dynamic>> rows) {
+  int? _before;
+  _Page pause(List<Map<String, dynamic>> rows, {int? before}) {
     final page = (
       rows: rows,
       started: Completer<void>(),
       release: Completer<void>(),
     );
     held.add(page);
+    _before = before;
     _next = page;
     return page;
   }
@@ -34,7 +36,11 @@ class _HeldHistory extends FakeTdEngine {
     Map<String, Object?> request, {
     Duration timeout = const Duration(seconds: 60),
   }) async {
-    final page = request['@type'] == 'getChatHistory' ? _next : null;
+    final page =
+        request['@type'] == 'getChatHistory' &&
+            (_before == null || request['from_message_id'] == _before)
+        ? _next
+        : null;
     if (page != null) _next = null;
     final result = await super.send(request, timeout: timeout);
     if (page == null) return result;
@@ -112,6 +118,41 @@ void main() {
       hasLength(2),
     );
   });
+
+  for (final continuation in [false, true]) {
+    test(
+      'M30 unread lookup keeps download progress, continuation=$continuation',
+      () async {
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 10,
+          'last_read_inbox_message_id': continuation ? 50 : 100,
+          'unread_count': continuation ? 2 : 1,
+        });
+        await drain();
+        final held = continuation
+            ? engine.pause([document(100), document(50)], before: 100)
+            : engine.pause([text(200), document(100)], before: 0);
+        final opening = client.openChat(10, captureUnread: true);
+        await held.started.future.timeout(const Duration(seconds: 2));
+        progress(67);
+        await drain();
+        held.release.complete();
+        expect(await opening, isTrue);
+        expect(client.firstUnreadAnchor(10), continuation ? 100 : 200);
+        for (final id in [if (continuation) 50, 100]) {
+          expect(
+            client.visibleMessage(10, id)!.content.file!.downloadedBytes,
+            67,
+          );
+        }
+        expect(
+          engine.requests.where((r) => r['@type'] == 'viewMessages'),
+          isEmpty,
+        );
+      },
+    );
+  }
 
   test(
     'M30 an opening page preserves newer file progress and row names',

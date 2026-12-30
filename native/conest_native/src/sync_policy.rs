@@ -239,6 +239,99 @@ fn slot_needs_a_complete_single_event() {
     assert_eq!(slot(0, 0, 2), -1);
 }
 
+const QUEUE_BATCH: u32 = 1024;
+
+/// # Safety
+/// The caller lends exclusive access to count aligned triples of u64
+/// values. Each triple is a priority, relative time and queue ordinal.
+/// On success the returned prefix contains the rows to retire. Rows are
+/// partitioned in place. No data or pointers survive the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_sync_queue_retire_v1(
+    rows: *mut [u64; 3],
+    count: u32,
+    capacity: u32,
+) -> i32 {
+    if rows.is_null()
+        || !rows.is_aligned()
+        || !(1..=QUEUE_BATCH).contains(&count)
+        || !(1..=QUEUE_BATCH).contains(&capacity)
+    {
+        return -1;
+    }
+    let rows = unsafe { std::slice::from_raw_parts_mut(rows, count as usize) };
+    conest_core::sync_policy::retire_queue(rows, capacity as usize).map_or(-1, |n| n as i32)
+}
+
+/// # Safety
+/// The caller lends count aligned u32 lengths, newest first. For an empty
+/// queue the pointer is ignored. No pointers survive the call. A negative
+/// answer rejects admission without evicting any queued message.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_sync_queue_received_v1(
+    lengths: *const u32,
+    count: u32,
+    incoming: u32,
+    capacity: u32,
+    characters: u32,
+    replay: u32,
+) -> i32 {
+    if count > QUEUE_BATCH || capacity > QUEUE_BATCH || replay > 1 {
+        return -1;
+    }
+    let rows = if count == 0 {
+        &[]
+    } else {
+        if lengths.is_null() || !lengths.is_aligned() {
+            return -1;
+        }
+        unsafe { std::slice::from_raw_parts(lengths, count as usize) }
+    };
+    conest_core::sync_policy::keep_received(rows, incoming, capacity, characters, replay == 1)
+        .map_or(-1, |n| n as i32)
+}
+
+#[test]
+fn received_queue_lends_only_bounded_lengths() {
+    let lengths = [2, 4, 1, 1];
+    let ptr = lengths.as_ptr();
+    let plan = conest_sync_queue_received_v1;
+    for (input, count, limit) in [
+        (std::ptr::null(), 1, 1),
+        (ptr, 1025, 200),
+        (ptr, 4, 0),
+        (ptr, 4, 1025),
+    ] {
+        assert_eq!(unsafe { plan(input, count, 1, limit, 10, 0) }, -1);
+    }
+    assert_eq!(unsafe { plan(std::ptr::null(), 0, 1, 1, 10, 0) }, 0);
+    assert_eq!(unsafe { plan(ptr, 4, 1, 5, 6, 0) }, 1);
+    assert_eq!(unsafe { plan(ptr, 4, 1, 5, 7, 0) }, 2);
+    assert_eq!(unsafe { plan(ptr, 4, 1, 5, 7, 1) }, -1);
+    assert_eq!(unsafe { plan(ptr, 4, 1, 5, 9, 1) }, 4);
+    assert_eq!(unsafe { plan(ptr, 4, 1, 5, 9, 2) }, -1);
+}
+
+#[test]
+fn retirement_selects_only_candidates_and_rejects_bad_frames() {
+    let mut rows = [[2, 0, 0], [0, 10, 1], [0, 5, 2], [0, 5, 3]];
+    let ptr = rows.as_mut_ptr();
+    let plan = conest_sync_queue_retire_v1;
+    for (input, count, limit) in [
+        (std::ptr::null_mut(), 1, 1),
+        (ptr, 0, 4),
+        (ptr, 1025, 500),
+        (ptr, 4, 0),
+        (ptr, 4, 1025),
+    ] {
+        assert_eq!(unsafe { plan(input, count, limit) }, -1);
+    }
+    assert_eq!(unsafe { plan(ptr, 4, 4) }, 1);
+    assert_eq!(rows[0], [0, 5, 2]);
+    rows[3][0] = 3;
+    assert_eq!(unsafe { plan(rows.as_mut_ptr(), 4, 2) }, -1);
+}
+
 /// Bits 0..1 select traffic, 2..3 are hold policies, 4..5 select resume,
 /// 6 marks expiry and the remaining bits give the retry delay in seconds.
 #[unsafe(no_mangle)]

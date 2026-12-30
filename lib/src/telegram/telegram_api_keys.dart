@@ -18,10 +18,14 @@ class TelegramApiKeys {
 
   /// The keys, or null when either is missing or malformed.
   static TelegramApiKeys? parse(String id, String hash) {
-    final apiId = int.tryParse(id.trim());
+    // TDLib accepts a positive int32. Dart also parses hexadecimal,
+    // signed and larger values that cannot be used for registration.
+    final decimal = id.trim();
+    if (!RegExp(r'^[0-9]{1,10}$').hasMatch(decimal)) return null;
+    final apiId = int.parse(decimal);
     final apiHash = hash.trim();
-    if (apiId == null ||
-        apiId <= 0 ||
+    if (apiId <= 0 ||
+        apiId > 0x7fffffff ||
         !RegExp(r'^[0-9a-f]{32}$').hasMatch(apiHash)) {
       return null;
     }

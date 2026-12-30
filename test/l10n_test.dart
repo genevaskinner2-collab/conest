@@ -20,6 +20,29 @@ Set<String> _placeholders(String message) => {
 };
 
 void main() {
+  testWidgets('unsupported startup locales fall back to English', (tester) async {
+    for (final (requested, expected, direction) in [
+      (const Locale('C'), 'en', TextDirection.ltr),
+      (const Locale('zz'), 'en', TextDirection.ltr),
+      (const Locale('ar', 'EG'), 'ar', TextDirection.rtl),
+      (const Locale('ru', 'RU'), 'ru', TextDirection.ltr),
+      (const Locale('en', 'GB'), 'en', TextDirection.ltr),
+    ]) {
+      await tester.pumpWidget(MaterialApp(
+        locale: requested,
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Builder(builder: (context) => Text(
+          Localizations.localeOf(context).languageCode,
+          textDirection: Directionality.of(context),
+        )),
+      ));
+      await tester.pumpAndSettle();
+      final label = tester.widget<Text>(find.text(expected));
+      expect(label.textDirection, direction);
+    }
+  });
+
   final template = _arb('en');
   final keys = template.keys.where((key) => !key.startsWith('@')).toSet();
 

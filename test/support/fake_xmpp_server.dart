@@ -9,6 +9,8 @@ import 'package:conest/src/xmpp/xmpp_socket.dart';
 import 'package:conest/src/xmpp/xmpp_xml.dart';
 import 'package:crypto/crypto.dart';
 
+export 'fake_xmpp_upload.dart' show FakeXmppUpload;
+
 /// The first bytes of a PNG that says it is [width] x [height].
 List<int> pngHeader(int width, int height) => [
   137,
@@ -142,6 +144,11 @@ class FakeXmppServer {
   /// Upload slots handed out: the get URL and the file name.
   final List<(String, String)> uploads = [];
   bool offerUpload = true;
+  /// Opt into a complete size form and strict, provider-usable slot.
+  /// Ordinary chat fixtures retain their malformed-header control.
+  int? providerUploadLimit;
+  String? providerGetUrl;
+  String? providerPutUrl;
   int _nextArchiveId = 0;
 
   String get mucDomain => 'conference.$domain';
@@ -824,6 +831,30 @@ class _FakeConnection {
                     'feature',
                     attributes: {'var': XmppNs.httpUpload},
                   ),
+                if (to == server.uploadDomain &&
+                    server.offerUpload &&
+                    server.providerUploadLimit != null)
+                  XmppElement(
+                    'x',
+                    xmlns: XmppNs.dataForms,
+                    attributes: {'type': 'result'},
+                    children: [
+                      XmppElement(
+                        'field',
+                        attributes: {'var': 'FORM_TYPE', 'type': 'hidden'},
+                        children: [
+                          XmppElement('value', text: XmppNs.httpUpload),
+                        ],
+                      ),
+                      XmppElement(
+                        'field',
+                        attributes: {'var': 'max-file-size'},
+                        children: [
+                          XmppElement('value', text: '${server.providerUploadLimit}'),
+                        ],
+                      ),
+                    ],
+                  ),
                 if (to == server.mucDomain)
                   XmppElement('feature', attributes: {'var': XmppNs.muc}),
               ],
@@ -835,7 +866,7 @@ class _FakeConnection {
       if (iq.child('request', XmppNs.httpUpload) case final request?
           when to == server.uploadDomain) {
         final n = server.uploads.length;
-        final get =
+        final get = server.providerGetUrl ??
             'https://${server.uploadDomain}/get/$n/${request.attr('filename')}';
         server.uploads.add((get, request.attr('filename') ?? ''));
         _send(
@@ -846,18 +877,21 @@ class _FakeConnection {
               children: [
                 XmppElement(
                   'put',
-                  attributes: {'url': 'https://${server.uploadDomain}/put/$n'},
+                  attributes: {
+                    'url': server.providerPutUrl ?? 'https://${server.uploadDomain}/put/$n',
+                  },
                   children: [
                     XmppElement(
                       'header',
                       attributes: {'name': 'Authorization'},
                       text: 'Basic token$n',
                     ),
-                    XmppElement(
-                      'header',
-                      attributes: {'name': 'X-Evil'},
-                      text: 'nope',
-                    ),
+                    if (server.providerUploadLimit == null)
+                      XmppElement(
+                        'header',
+                        attributes: {'name': 'X-Evil'},
+                        text: 'nope',
+                      ),
                   ],
                 ),
                 XmppElement('get', attributes: {'url': get}),

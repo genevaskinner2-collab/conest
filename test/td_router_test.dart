@@ -33,6 +33,16 @@ void main() {
     expect(router.clients, 0);
   });
 
+  test('a replaced client cannot receive a stale reader failure', () {
+    final router = TdRouter();
+    var losses = 0;
+    router.register(1, (_) {}, onLost: () => losses++);
+    router.register(1, (_) {});
+    router.readerDied();
+    expect(losses, 0);
+    expect(router.clients, 1);
+  });
+
   test('a new client with a new id does not receive an old one\'s objects', () {
     final router = TdRouter();
     final old = <Map<String, dynamic>>[];

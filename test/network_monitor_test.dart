@@ -133,5 +133,89 @@ void main() {
         expect(changes, ['ethernet,metered', 'none']);
       },
     );
+
+    test('a burst retains only the newest unanswered cost query', () async {
+      activate();
+      stream.add(wifi);
+      costs.single.complete(free);
+      await settle();
+      expect(changes, ['wifi']);
+      final before = primed.length;
+      for (var index = 0; index < 200; index++) {
+        stream.add(index.isEven ? wifi : ['ethernet']);
+      }
+      stream.add(['mobile']);
+      expect(primed.last, 'metered');
+      expect(costs.length, 3, reason: 'two in flight after startup');
+      expect(primed.length - before, 1);
+      costs[2].complete(free);
+      await settle();
+      expect(costs, hasLength(4), reason: 'only the trailing event');
+      expect(primed.last, 'metered');
+      expect(changes, ['wifi']);
+      costs.last.complete(roaming);
+      await settle();
+      costs[1].complete(free);
+      await settle();
+      expect(changes, ['wifi', 'mobile,roaming']);
+      expect(primed.last, 'mobile,roaming');
+      expect(costs, hasLength(4));
+    });
+
+    for (final retire in ['offline', 'stream error', 'dispose']) {
+      test('$retire discards the queued cost query', () async {
+        activate();
+        stream.add(wifi);
+        stream.add(['mobile']);
+        stream.add(['ethernet']);
+        if (retire == 'offline') {
+          stream.add(['none']);
+        } else if (retire == 'stream error') {
+          stream.addError(MissingPluginException());
+        } else {
+          await monitor.dispose();
+          activate();
+        }
+        for (final cost in costs) {
+          cost.complete(free);
+        }
+        await settle();
+        expect(costs, hasLength(2));
+        expect(changes, switch (retire) {
+          'offline' => ['none'],
+          'stream error' => ['metered'],
+          _ => isEmpty,
+        });
+        expect(initial, isEmpty);
+      });
+    }
+
+    test('a timed-out lookup still releases the latest sample', () async {
+      activate();
+      stream.add(wifi);
+      stream.add(['ethernet']);
+      stream.add(['mobile']);
+      expect(costs, hasLength(2));
+      await Future<void>.delayed(const Duration(seconds: 2));
+      expect(costs, hasLength(3));
+      expect(primed.last, 'metered');
+      expect(changes, isEmpty);
+      costs.last.complete(roaming);
+      await settle();
+      costs[0].complete(free);
+      costs[1].complete(free);
+      await settle();
+      expect(changes, ['mobile,roaming']);
+    });
+
+    test('activation after disposal cannot restore the last label', () async {
+      stream.add(wifi);
+      costs.single.complete(free);
+      await settle();
+      await monitor.dispose();
+      activate();
+      expect(initial, isEmpty);
+      expect(changes, isEmpty);
+    });
   });
 }

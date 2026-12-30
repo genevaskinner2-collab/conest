@@ -98,8 +98,8 @@ abstract class AppLocalizations {
 
   /// A list of this localizations delegate's supported locales.
   static const List<Locale> supportedLocales = <Locale>[
-    Locale('ar'),
     Locale('en'),
+    Locale('ar'),
     Locale('fa'),
     Locale('id'),
     Locale('ru'),
@@ -12277,6 +12277,48 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Check and download'**
   String get matrixCopyConfirm;
+
+  /// Group details when competing signed membership updates block device approval.
+  ///
+  /// In en, this message translates to:
+  /// **'Membership updates conflict. Device approvals are paused.'**
+  String get groupMembershipConflict;
+
+  /// Action to offer a separately approved encrypted copy through the current XMPP file service.
+  ///
+  /// In en, this message translates to:
+  /// **'Offer an XMPP copy'**
+  String get xmppCopyUpload;
+
+  /// Action to download a separately approved encrypted copy from the current XMPP file service.
+  ///
+  /// In en, this message translates to:
+  /// **'Download via XMPP'**
+  String get xmppCopyDownload;
+
+  /// Disclosure shown before uploading an encrypted retained copy to an XMPP service.
+  ///
+  /// In en, this message translates to:
+  /// **'Upload an encrypted copy to this XMPP service and send the recipient a private link. The service may keep the copy. Conest cannot delete it.'**
+  String get xmppCopyUploadInfo;
+
+  /// Disclosure shown before downloading and verifying an encrypted retained copy from XMPP.
+  ///
+  /// In en, this message translates to:
+  /// **'Download this encrypted copy from your XMPP file service. The service can see when you connect. Conest checks the file before saving it.'**
+  String get xmppCopyDownloadInfo;
+
+  /// Status when an optional XMPP copy is unavailable while ordinary transfer remains usable.
+  ///
+  /// In en, this message translates to:
+  /// **'The XMPP copy could not be confirmed. The regular transfer is still available.'**
+  String get xmppCopyUnavailable;
+
+  /// Own-device history status while authenticated metered accounting recovery is required; ordinary messaging and unmetered sync remain available.
+  ///
+  /// In en, this message translates to:
+  /// **'Automatic history sync is waiting for a verified data allowance. You can use an unmetered network.'**
+  String get devicesSyncHistoryAccounting;
 }
 
 class _AppLocalizationsDelegate

@@ -5961,6 +5961,7 @@ class VaultSnapshot {
     this.contactRepair = const {},
     this.contactProposals = const {},
     this.syncQuota,
+    this.syncAccountingMarker,
     this.historyService,
     this.defaultRelayRouteKeys = const <String>{},
     this.defaultRelayHosts = const <String>{},
@@ -6090,6 +6091,7 @@ class VaultSnapshot {
   /// withdrawn identities. Absence never authorizes modifying a contact.
   final Map<String, String> contactProposals;
   final Object? syncQuota;
+  final Object? syncAccountingMarker;
   /// Bounded hourly page debits. Absent in vaults written by older clients.
   final Object? historyService;
 
@@ -6276,6 +6278,7 @@ class VaultSnapshot {
     Map<String, Map<String, dynamic>>? contactRepair,
     Map<String, String>? contactProposals,
     Object? syncQuota,
+    Object? syncAccountingMarker,
     Object? historyService,
     Set<String>? defaultRelayRouteKeys,
     Set<String>? defaultRelayHosts,
@@ -6363,6 +6366,7 @@ class VaultSnapshot {
           : historyDigestOffsets ?? this.historyDigestOffsets,
       contactRepair: contactRepair ?? this.contactRepair,
       syncQuota: newOwner ? null : syncQuota ?? this.syncQuota,
+      syncAccountingMarker: newOwner ? null : syncAccountingMarker ?? this.syncAccountingMarker,
       historyService: newOwner ? null : historyService ?? this.historyService,
       contactProposals: clearIdentity ? const {} : contactProposals ?? this.contactProposals,
       defaultRelayRouteKeys:
@@ -6495,6 +6499,7 @@ class VaultSnapshot {
       if (contactRepair.isNotEmpty) 'contactRepairV1': contactRepair,
       if (contactProposals.isNotEmpty) 'contactProposalsV1': contactProposals,
       if (syncQuota != null) 'syncQuotaV1': syncQuota,
+      if (syncAccountingMarker != null) 'syncAccountingV2': syncAccountingMarker,
       if (historyService != null) 'historyServiceV1': historyService,
       'defaultRelayRouteKeys': defaultRelayRouteKeys.toList(),
       'defaultRelayHosts': defaultRelayHosts.toList(),
@@ -6736,6 +6741,7 @@ class VaultSnapshot {
       pendingForwards: pending,
       forwardUsage: usage,
       syncQuota: json.containsKey('syncQuotaV1') ? json['syncQuotaV1'] ?? false : null,
+      syncAccountingMarker: json.containsKey('syncAccountingV2') ? json['syncAccountingV2'] ?? false : null,
       historyService: json.containsKey('historyServiceV1')
           ? json['historyServiceV1'] ?? false : null,
       contactProposals: {

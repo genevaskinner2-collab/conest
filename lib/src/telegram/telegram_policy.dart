@@ -8,6 +8,10 @@ import 'telegram_photo.dart';
 
 typedef _HistoryNative = Int32 Function(Pointer<Int64>, Size, Pointer<Uint32>);
 typedef _History = int Function(Pointer<Int64>, int, Pointer<Uint32>);
+typedef _HistoryPageNative =
+    Int32 Function(Pointer<Int64>, Size, Size, Size, Uint8, Pointer<Uint32>);
+typedef _HistoryPage =
+    int Function(Pointer<Int64>, int, int, int, int, Pointer<Uint32>);
 typedef _DirectoryNative =
     Int32 Function(Int64, Size, Pointer<Int64>, Size, Pointer<Uint32>);
 typedef _Directory =
@@ -63,17 +67,26 @@ abstract final class TelegramPolicy {
       input.asTypedList(count).setAll(0, ids);
       final output = arena<Uint32>(count);
       final raw = select(input, count, output);
-      final length = raw & 0xffff;
-      if (raw < 0 || raw > _more + max || length > max || length > count) {
-        throw StateError('Invalid Telegram selection');
-      }
-      final positions = List<int>.generate(length, (i) {
-        final index = output[i];
-        if (index >= count) throw StateError('Invalid Telegram row');
-        return index;
-      }, growable: false);
-      return (positions: positions, more: raw & _more != 0);
+      return _selection(raw, output, count, max);
     });
+  }
+
+  static TelegramSelection _selection(
+    int raw,
+    Pointer<Uint32> output,
+    int count,
+    int max,
+  ) {
+    final length = raw & 0xffff;
+    if (raw < 0 || raw > _more + max || length > max || length > count) {
+      throw StateError('Invalid Telegram selection');
+    }
+    final positions = List<int>.generate(length, (i) {
+      final index = output[i];
+      if (index >= count) throw StateError('Invalid Telegram row');
+      return index;
+    }, growable: false);
+    return (positions: positions, more: raw & _more != 0);
   }
 
   static TelegramSelection directory(int actor, int offset, List<int> ids) {
@@ -425,6 +438,105 @@ abstract final class TelegramPolicy {
     final skip = rows.firstOrNull?.$2 == before;
     final end = rows.length == (skip ? 1 : 0) || previous == root;
     return (skip: skip, next: end ? 0 : previous);
+  }
+
+  static final _historyPage = _loadHistoryPage();
+  static bool get nativeHistoryPage => _historyPage != null;
+  static _HistoryPage? _loadHistoryPage() {
+    const symbol = 'conest_telegram_history_page_v1';
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_HistoryPageNative, _HistoryPage>(
+      symbol,
+      isLeaf: true,
+    );
+  }
+
+  /// Cache IDs followed by one entry per raw reply slot, zero for failed
+  /// decodes. Null rejects a page. An empty selection proves exhaustion.
+  static ({TelegramSelection window, bool valid})? historyPage(
+    List<int> ids, {
+    required int cached,
+    required int requested,
+    required bool refresh,
+  }) {
+    if (cached < 0 ||
+        cached > maxTelegramMessagesPerChat ||
+        requested < 1 ||
+        requested > 100 ||
+        ids.length < cached ||
+        ids.length > cached + requested) {
+      return null;
+    }
+    final select = _historyPage;
+    if (select != null) {
+      return using((arena) {
+        const partial = 1 << 17;
+        final count = ids.length;
+        final input = count == 0 ? nullptr.cast<Int64>() : arena<Int64>(count);
+        final output = count == 0
+            ? nullptr.cast<Uint32>()
+            : arena<Uint32>(count);
+        if (count > 0) input.asTypedList(count).setAll(0, ids);
+        final raw = select(
+          input,
+          count,
+          cached,
+          requested,
+          refresh ? 1 : 0,
+          output,
+        );
+        if (raw == -1) return null;
+        return (
+          window: _selection(
+            raw & ~partial,
+            output,
+            count,
+            maxTelegramMessagesPerChat,
+          ),
+          valid: raw & partial == 0,
+        );
+      });
+    }
+
+    // Older native libraries only expose the final window selection.
+    for (var i = 1; i < cached; i++) {
+      if (ids[i - 1] >= ids[i]) return null;
+    }
+    final before = refresh || cached == 0 ? 0 : ids.first;
+    final repeated = before > 0 && ids.length > cached && ids[cached] == before;
+    if (ids.length == cached + (repeated ? 1 : 0)) {
+      if (refresh || repeated && requested == 1) return null;
+      return (window: (positions: const <int>[], more: false), valid: true);
+    }
+    final positions = [for (var i = 0; i < cached; i++) i];
+    var valid = before >= 0 && before <= maxUser;
+    var previous = maxUser + 1;
+    Set<int>? known;
+    for (var i = cached + (repeated ? 1 : 0); i < ids.length; i++) {
+      final id = ids[i];
+      if (id <= 0 || id > maxUser) {
+        valid = false;
+        continue;
+      }
+      if (before > 0 && id >= before) {
+        valid = false;
+        known ??= ids.take(cached).toSet();
+        if (known.contains(id)) continue;
+      }
+      if (id >= previous) valid = false;
+      previous = id;
+      positions.add(i);
+    }
+    if (positions.length == cached) return null;
+    final plan = history([for (final i in positions) ids[i]]);
+    return (
+      window: (
+        positions: [for (final i in plan.positions) positions[i]],
+        more: plan.more,
+      ),
+      valid: valid,
+    );
   }
 
   static TelegramSelection history(List<int> ids) {

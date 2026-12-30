@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import '../bot_carrier_session.dart';
 import '../carrier.dart';
 import '../limits/network_limiter.dart';
 import '../transport_models.dart';
@@ -83,8 +84,13 @@ bool isValidDiscordCarrierAddress(String address) =>
 Future<DiscordBotConfig> checkDiscordBot(
   String token,
   String channelId,
-  DiscordNetwork network,
-) async {
+  DiscordNetwork network, {
+  bool Function()? current,
+}) async {
+  void check() {
+    if (current?.call() == false) throw StateError('Discord setup cancelled.');
+  }
+
   final trimmed = token.trim();
   final channel = channelId.trim();
   if (!isValidDiscordBotToken(trimmed)) {
@@ -93,9 +99,11 @@ Future<DiscordBotConfig> checkDiscordBot(
   if (!isDiscordId(channel)) {
     throw ArgumentError('The channel id is a long number.');
   }
+  check();
   final api = network.api(trimmed, DiscordAuth.bot);
   try {
     final me = await api.call('GET', '/users/@me');
+    check();
     if (me is! Map || me['bot'] != true || me['id'] is! String) {
       throw StateError('Discord did not describe a bot.');
     }
@@ -107,6 +115,7 @@ Future<DiscordBotConfig> checkDiscordBot(
       '/channels/$channel/messages',
       query: {'limit': '1'},
     );
+    check();
     if (history is! List ||
         history.length > 1 ||
         history.any(
@@ -156,7 +165,8 @@ class DiscordCarrierChannel
     implements ManagedCarrierChannel, PeerAwareCarrierChannel {
   DiscordCarrierChannel({
     required this.config,
-    required this.api,
+    DiscordApi? api,
+    DiscordNetwork? network,
     required this.onFrame,
     this.onStatusChanged,
     this.log,
@@ -167,10 +177,14 @@ class DiscordCarrierChannel
     this.sendSpacing = const Duration(milliseconds: 700),
     this.onRateLimited,
     Future<void> Function(Duration delay)? wait,
-  }) : _wait = wait ?? Future<void>.delayed;
+  }) : assert((api == null) != (network == null)),
+       _open = network == null
+           ? (() => api!)
+           : (() => network.api(config.token, DiscordAuth.bot)),
+       _wait = wait;
 
   final DiscordBotConfig config;
-  final DiscordApi api;
+  final DiscordApi Function() _open;
   final void Function(String sender, Uint8List frame) onFrame;
 
   /// Told of every wait Discord asks for (a 429's `retry_after`), so the
@@ -191,7 +205,7 @@ class DiscordCarrierChannel
   Duration _idle = Duration.zero;
   final Duration retryDelay;
   final Duration sendSpacing;
-  final Future<void> Function(Duration delay) _wait;
+  final Future<void> Function(Duration delay)? _wait;
 
   static final int _maxFrameChars =
       (discordFraming.chunkBytes + 16) * 4 ~/ 3 + 8;
@@ -199,13 +213,8 @@ class DiscordCarrierChannel
 
   DiscordCarrierState _state = DiscordCarrierState.stopped;
   String? _lastError;
-  bool _running = false;
+  BotCarrierSession<DiscordApi>? _session;
   String? _after;
-  Future<void> _sendQueue = Future.value();
-
-  /// Sends resting for a server's named wait (inside the send slot).
-  int _resting = 0;
-  int _queued = 0;
   final Random _random = Random.secure();
 
   DiscordCarrierState get state => _state;
@@ -226,40 +235,59 @@ class DiscordCarrierChannel
 
   @override
   void start() {
-    if (_running) return;
-    _running = true;
+    if (_session != null) return;
+    final session = _session = BotCarrierSession(
+      api: _open(),
+      label: 'Discord',
+      spacing: sendSpacing,
+      wait: _wait,
+    );
+    _idle = Duration.zero;
+    _recentSend = false;
+    _after = null;
     _set(DiscordCarrierState.connecting);
-    unawaited(_poll());
+    if (session.active) unawaited(_poll(session));
+  }
+
+  void _close() {
+    final previous = _session;
+    _session = null;
+    _wake = null;
+    previous?.close();
+    previous?.api.close();
   }
 
   @override
   Future<void> stop() async {
-    _running = false;
+    _close();
     _set(DiscordCarrierState.stopped);
-    api.close();
   }
 
   @override
   void updatePeers(Set<String> addresses) {}
 
-  Future<void> _poll() async {
+  Future<void> _poll(BotCarrierSession<DiscordApi> session) async {
     var failures = 0;
     var first = true;
-    while (_running) {
+    while (session.active) {
       try {
-        final result = await api.call(
-          'GET',
-          '/channels/${config.channelId}/messages',
-          query: {'limit': first ? '1' : '50', 'after': ?_after},
+        final result = await session.request(
+          () => session.api.call(
+            'GET',
+            '/channels/${config.channelId}/messages',
+            query: {'limit': first ? '1' : '50', 'after': ?_after},
+          ),
         );
-        if (!_running) return;
+        if (!session.active) return;
         failures = 0;
         _set(DiscordCarrierState.connected);
+        if (!session.active) return;
         var delivered = 0;
         if (result is List) {
           // Newest first; handle oldest first.
           final messages = result.whereType<Map>().take(100).toList().reversed;
           for (final message in messages) {
+            if (!session.active) return;
             final id = message['id'];
             if (id is String && isDiscordId(id)) {
               if (_after == null || _newer(id, _after!)) _after = id;
@@ -269,12 +297,13 @@ class DiscordCarrierChannel
             if (!first && _onMessage(message)) delivered++;
           }
         }
+        if (!session.active) return;
         first = false;
-        await _sleep(_nextLook(gotFrames: delivered > 0));
+        await _sleep(session, _nextLook(gotFrames: delivered > 0));
       } on DiscordException catch (error) {
-        if (!_running) return;
+        if (!session.active) return;
         if (error.unauthorized || error.forbidden || error.code == 404) {
-          _running = false;
+          _close();
           _set(
             DiscordCarrierState.failed,
             error.unauthorized
@@ -285,10 +314,11 @@ class DiscordCarrierChannel
         }
         failures++;
         _set(DiscordCarrierState.failed, error.toString());
+        if (!session.active) return;
         // Only the account-wide limit rests the whole account; one route's
         // bucket is waited out on that route (below).
         if (error.slowDownFor case final wait?) onRateLimited?.call(wait);
-        await _wait(
+        await session.pause(
           error.retryAfter != null
               ? Duration(
                   milliseconds: (min(error.retryAfter!, 3600) * 1000).ceil(),
@@ -296,10 +326,10 @@ class DiscordCarrierChannel
               : _backoff(failures),
         );
       } catch (error) {
-        if (!_running) return;
+        if (!session.active) return;
         failures++;
         _set(DiscordCarrierState.failed, error.toString());
-        await _wait(_backoff(failures));
+        await session.pause(_backoff(failures));
       }
     }
   }
@@ -336,10 +366,10 @@ class DiscordCarrierChannel
 
   /// Waits [delay], or less when a send wakes the loop: an answer to what
   /// was just sent should not wait out a long idle pause.
-  Future<void> _sleep(Duration delay) {
-    if (_recentSend) return Future.value();
+  Future<void> _sleep(BotCarrierSession<DiscordApi> session, Duration delay) {
+    if (_recentSend || !session.active) return Future.value();
     final wake = _wake = Completer<void>();
-    return Future.any([_wait(delay), wake.future]);
+    return session.pause(delay, wake: wake.future);
   }
 
   bool _onMessage(Map message) {
@@ -368,87 +398,64 @@ class DiscordCarrierChannel
 
   @override
   Future<void> sendFrame(String address, Uint8List frame) {
-    if (!_running) throw StateError('Discord is not running.');
+    final session = _session;
+    if (session == null) throw StateError('Discord is not running.');
     final target = parseDiscordAddress(address);
     if (target == null) throw ArgumentError('Not a Discord bot address.');
     if (target.botId == config.botId) throw ArgumentError('That is this bot.');
-    if (_queued >= 64) throw StateError('Discord sending is backed up.');
-    _queued++;
+    final text = '<@${target.botId}> ${base64.encode(frame)}';
+    final result = session.enqueue(
+      (sender) =>
+          _sendOne(session, target.channelId, target.botId, text, sender),
+    );
     _recentSend = true;
     final wake = _wake;
     if (wake != null && !wake.isCompleted) wake.complete();
-    final text = '<@${target.botId}> ${base64.encode(frame)}';
-    final done = Completer<void>();
-    // Waiting for the send slot is not the route hanging.
-    // Only a send ahead of it resting for a server's named wait excuses
-    // this one; a send ahead stuck in a network call does not.
-    final leaveQueue = LimiterWaitProbe.enter(whileTrue: () => _resting > 0);
-    final sender = Zone.current[LimiterWaitProbe.zoneKey];
-    _sendQueue = _sendQueue.then((_) async {
-      leaveQueue();
-      if (sender is LimiterWaitProbe && sender.abandoned) {
-        // The registry gave this send up while it queued: no network call.
-        done.completeError(StateError('Discord: no longer needed.'));
-        _queued--;
-        return;
-      }
-      try {
-        await _sendOne(target.channelId, target.botId, text, sender);
-        done.complete();
-      } catch (error) {
-        done.completeError(error);
-      } finally {
-        _queued--;
-      }
-      if (sendSpacing > Duration.zero) await _wait(sendSpacing);
-    });
-    return done.future;
+    return result;
   }
 
   Future<void> _sendOne(
+    BotCarrierSession<DiscordApi> session,
     String channelId,
     String botId,
     String text,
-    Object? sender,
+    LimiterWaitProbe? sender,
   ) async {
     for (var attempt = 0; ; attempt++) {
       try {
-        await api.call(
-          'POST',
-          '/channels/$channelId/messages',
-          body: {
-            'content': text,
-            // Ping only that bot; never anyone else.
-            'allowed_mentions': {
-              'parse': <String>[],
-              'users': [botId],
+        await session.request(
+          () => session.api.call(
+            'POST',
+            '/channels/$channelId/messages',
+            body: {
+              'content': text,
+              // Ping only that bot; never anyone else.
+              'allowed_mentions': {
+                'parse': <String>[],
+                'users': [botId],
+              },
+              'flags': 4096, // suppress notifications
             },
-            'flags': 4096, // suppress notifications
-          },
+          ),
         );
         return;
       } on DiscordException catch (error) {
+        if (!session.active) rethrow;
         // Only the account-wide limit rests the whole account; one route's
         // bucket is waited out on that route (below).
         if (error.slowDownFor case final wait?) onRateLimited?.call(wait);
         if (error.rateLimited &&
-            !(sender is LimiterWaitProbe && sender.abandoned) &&
+            session.active &&
+            sender?.abandoned != true &&
             attempt < 3 &&
             (error.retryAfter ?? 1) <= 3) {
-          _resting++;
-          try {
-            await LimiterWaitProbe.hold(
-              _wait(
-                Duration(
-                  milliseconds: (min(error.retryAfter ?? 1, 30) * 1000).ceil(),
-                ),
-              ),
-            );
-          } finally {
-            _resting--;
-          }
+          await session.rest(
+            Duration(
+              milliseconds: (min(error.retryAfter ?? 1, 30) * 1000).ceil(),
+            ),
+          );
           // Given up on during the rest: no further call.
-          if (sender is LimiterWaitProbe && sender.abandoned) rethrow;
+          if (!session.active || sender?.abandoned == true) rethrow;
           continue;
         }
         // Longer than a blip: refused, not waited for inside this queue with

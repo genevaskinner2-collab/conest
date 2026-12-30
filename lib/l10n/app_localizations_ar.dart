@@ -7659,4 +7659,30 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get matrixCopyConfirm => 'التحقق والتنزيل';
+
+  @override
+  String get groupMembershipConflict =>
+      'هناك تعارض في تحديثات عضوية المجموعة. تم إيقاف الموافقة على الأجهزة مؤقتًا.';
+
+  @override
+  String get xmppCopyUpload => 'عرض نسخة عبر XMPP';
+
+  @override
+  String get xmppCopyDownload => 'التنزيل عبر XMPP';
+
+  @override
+  String get xmppCopyUploadInfo =>
+      'ارفع نسخة مشفرة إلى خدمة XMPP هذه وأرسل رابطًا خاصًا إلى المستلم. قد تحتفظ الخدمة بالنسخة. لا يستطيع Conest حذفها.';
+
+  @override
+  String get xmppCopyDownloadInfo =>
+      'نزّل هذه النسخة المشفرة من خدمة ملفات XMPP. يمكن للخدمة معرفة وقت اتصالك. يتحقق Conest من الملف قبل حفظه.';
+
+  @override
+  String get xmppCopyUnavailable =>
+      'تعذر تأكيد نسخة XMPP. لا يزال النقل المعتاد متاحًا.';
+
+  @override
+  String get devicesSyncHistoryAccounting =>
+      'تنتظر مزامنة السجل التلقائية التحقق من رصيد البيانات المتاح. يمكنك استخدام شبكة غير محدودة البيانات.';
 }

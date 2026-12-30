@@ -1,6 +1,9 @@
-//! Public-client OAuth and fixed read-only Discord requests. A handle owns
-//! exactly one browser grant. Access tokens never enter the Dart response.
+//! Public-client OAuth and fixed Discord routes. A directory grant remains
+//! read-only. A separately authorized incoming webhook can post to its own
+//! channel. Neither access nor webhook tokens enter the Dart response.
 //! Only the worker isolate waits for HTTP, retirement signals cancellation.
+mod posting;
+
 use super::{automated, discord};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use matrix_sdk::reqwest::{self, Client, header, redirect};
@@ -39,6 +42,7 @@ enum Error {
     TimedOut,
     Refused(discord::Failure),
     OAuth(&'static str),
+    Channel(&'static str),
 }
 
 impl Error {
@@ -53,6 +57,7 @@ impl Error {
             Self::Refused(Failure::Expired) => "expired",
             // Previous callers still retire this rejected grant.
             Self::OAuth(issue) => return json!({"error":"expired","issue":issue}),
+            Self::Channel(issue) => return json!({"error":"channel","issue":issue}),
             Self::Refused(Failure::Limited(seconds)) => {
                 return json!({"error":"rateLimited","seconds":seconds});
             }
@@ -315,6 +320,7 @@ struct Transport {
     grant: Option<Grant>,
     retry: Option<Instant>,
     image_only: bool,
+    channel: Option<posting::Channel>,
 }
 
 impl Transport {
@@ -418,6 +424,9 @@ impl Transport {
             return Err(Error::Refused(discord::Failure::Limited(wait)));
         }
         let path = input["path"].as_str().ok_or(Error::Invalid)?;
+        if let Some(action) = posting::Action::parse(path) {
+            return self.channel_action(action, input).await;
+        }
         let exchange = if path == TOKEN {
             Some(Exchange::parse(input, self.grant.as_ref()).ok_or(Error::Invalid)?)
         } else {
@@ -449,27 +458,7 @@ impl Transport {
                     .bearer_auth(&active.bearer)
             }
         };
-        let mut response = request.send().await?;
-        let status = response.status().as_u16();
-        let retry = response
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok()?.parse::<f64>().ok());
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > MAX_BODY - bytes.len() {
-                if status == 200 {
-                    return Err(if path == INVITE {
-                        Error::Unavailable
-                    } else {
-                        Error::Invalid
-                    });
-                }
-                bytes.clear();
-                break;
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let (status, retry, bytes) = send_bounded(request, path == INVITE).await?;
         if exchange.is_none()
             && self
                 .grant
@@ -492,25 +481,13 @@ impl Transport {
             };
         }
         if status != 200 {
-            let delay = if status == 429 {
-                serde_json::from_slice::<Value>(&bytes)
-                    .ok()
-                    .and_then(|data| data["retry_after"].as_f64())
-            } else {
-                None
-            };
-            let failure = discord::failure(status, exchange.is_some(), retry, delay);
-            match failure {
-                discord::Failure::Expired => {
-                    self.grant = None;
-                    if exchange.is_some() {
-                        return Err(rejected_grant(&bytes));
-                    }
+            let failure = self.failure(status, exchange.is_some(), retry, &bytes);
+            if matches!(failure, discord::Failure::Expired) {
+                self.grant = None;
+                self.channel = None;
+                if exchange.is_some() {
+                    return Err(rejected_grant(&bytes));
                 }
-                discord::Failure::Limited(seconds) => {
-                    self.retry = Some(Instant::now() + Duration::from_secs(u64::from(seconds)))
-                }
-                _ => {}
             }
             return Err(Error::Refused(failure));
         }
@@ -524,10 +501,63 @@ impl Transport {
                     .as_mut()
                     .and_then(|g| g.accept(path, &data))
                     .ok_or(Error::Invalid)?;
+                if path == GUILDS {
+                    self.retire_missing_channel();
+                }
                 Ok(data)
             }
         }
     }
+
+    fn failure(
+        &mut self,
+        status: u16,
+        exchange: bool,
+        retry: Option<f64>,
+        bytes: &[u8],
+    ) -> discord::Failure {
+        let delay = if status == 429 {
+            serde_json::from_slice::<Value>(bytes)
+                .ok()
+                .and_then(|data| data["retry_after"].as_f64())
+        } else {
+            None
+        };
+        let failure = discord::failure(status, exchange, retry, delay);
+        if let discord::Failure::Limited(seconds) = failure {
+            self.retry = Some(Instant::now() + Duration::from_secs(u64::from(seconds)));
+        }
+        failure
+    }
+}
+
+/// All JSON responses have the same size ceiling and fixed-origin client.
+async fn send_bounded(
+    request: reqwest::RequestBuilder,
+    independent: bool,
+) -> Result<(u16, Option<f64>, Vec<u8>), Error> {
+    let mut response = request.send().await?;
+    let status = response.status().as_u16();
+    let retry = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok()?.parse::<f64>().ok());
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_BODY - bytes.len() {
+            if status == 200 {
+                return Err(if independent {
+                    Error::Unavailable
+                } else {
+                    Error::Invalid
+                });
+            }
+            bytes.clear();
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((status, retry, bytes))
 }
 
 /// Keep the JSON HTTP contract. Both conversion steps run off the UI

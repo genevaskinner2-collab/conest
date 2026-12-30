@@ -1,3 +1,5 @@
+import '../net/poll_policy.dart';
+
 /// How long to wait before resubscribing after a subscription was cut off
 /// for being slow: 2 s, doubling to a minute, back to 2 s only after a
 /// batch with envelopes was processed and acknowledged (an empty "in
@@ -10,11 +12,27 @@ class SubscriptionBackoff {
     if (_cutOffs.length >= 64 && !_cutOffs.containsKey(route)) {
       _cutOffs.remove(_cutOffs.keys.first);
     }
-    final count = _cutOffs[route] = (_cutOffs[route] ?? 0) + 1;
-    final seconds = 2 << (count - 1).clamp(0, 5);
-    return Duration(seconds: seconds.clamp(2, 60));
+    final decision = relayRetry(
+      RelayFeedback.slowConsumer,
+      _cutOffs[route] ?? 0,
+    );
+    _cutOffs[route] = decision.streak;
+    return decision.wait;
   }
 
-  /// A real batch got through for [route].
-  void delivered(String route) => _cutOffs.remove(route);
+  /// A contended or unacknowledged lease is still outstanding. It does
+  /// not demonstrate that this device can keep up with the producer.
+  void delivered(String route, {bool acknowledged = true}) {
+    final previous = _cutOffs[route];
+    if (previous == null) return;
+    final decision = relayRetry(
+      acknowledged
+          ? RelayFeedback.acknowledged
+          : RelayFeedback.outstandingLease,
+      previous,
+    );
+    if (decision.streak == 0) _cutOffs.remove(route);
+  }
+
+  void clear() => _cutOffs.clear();
 }

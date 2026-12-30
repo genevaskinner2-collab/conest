@@ -55,7 +55,7 @@ bool isValidTelegramBotToken(String token) =>
 /// A bot's username as Telegram allows it: 5 to 32 letters, digits and
 /// underscores, ending in "bot". Lower case here, so addresses compare.
 bool isValidTelegramBotUsername(String name) =>
-    RegExp(r'^[a-z][a-z0-9_]{3,30}bot$').hasMatch(name);
+    RegExp(r'^[a-z][a-z0-9_]{1,28}bot$').hasMatch(name);
 
 /// The real Bot API over HTTPS. The token only ever goes into the URL path
 /// of [apiRoot], and error text never repeats it.
@@ -67,6 +67,7 @@ class HttpTelegramBotApi implements TelegramBotApi {
   final String token;
   final Uri apiRoot;
   final HttpClient _client;
+  bool _closed = false;
 
   /// Largest answer read: a batch of updates is far smaller.
   static const _maxAnswerBytes = 4 * 1024 * 1024;
@@ -77,15 +78,57 @@ class HttpTelegramBotApi implements TelegramBotApi {
     Map<String, Object?> parameters = const {},
     Duration timeout = const Duration(seconds: 30),
   ]) async {
+    if (_closed) throw TelegramBotException(method, 0, 'closed');
     final url = apiRoot.replace(
       path: '${apiRoot.path.replaceAll(RegExp(r'/+$'), '')}/bot$token/$method',
     );
+    // Future.timeout alone can let a late connection send the frame after
+    // routing has already given up. Abort only this call, never a sibling
+    // long poll on the same client.
+    bool expired = false;
+    void Function()? abort;
+    Future<Object?> post() async {
+      final request = await _client.postUrl(url);
+      if (expired || _closed) {
+        request.done.ignore();
+        request.abort();
+        throw TelegramBotException(method, 0, 'closed');
+      }
+      abort = request.abort;
+      request.followRedirects = false;
+      request.headers.contentType = ContentType.json;
+      request.add(utf8.encode(jsonEncode(parameters)));
+      final response = await request.close();
+      final body = StreamIterator<List<int>>(response);
+      abort = () => body.cancel().ignore();
+      final bytes = <int>[];
+      try {
+        while (!expired && !_closed && await body.moveNext()) {
+          final chunk = body.current;
+          if (chunk.length > _maxAnswerBytes - bytes.length) {
+            throw TelegramBotException(
+              method,
+              response.statusCode,
+              'too large',
+            );
+          }
+          bytes.addAll(chunk);
+        }
+      } finally {
+        await body.cancel();
+      }
+      if (expired || _closed) throw TelegramBotException(method, 0, 'closed');
+      return _decode(method, response.statusCode, bytes);
+    }
+
     try {
-      return await _post(method, url, parameters).timeout(timeout);
+      return await post().timeout(timeout);
     } on TimeoutException {
+      expired = true;
+      abort?.call();
       throw TelegramBotException(method, 0, 'timed out');
-    } on SocketException catch (error) {
-      throw TelegramBotException(method, 0, error.message);
+    } on SocketException {
+      throw TelegramBotException(method, 0, 'connection failed');
     } on HandshakeException {
       throw TelegramBotException(method, 0, 'TLS handshake failed');
     } on TelegramBotException {
@@ -101,44 +144,22 @@ class HttpTelegramBotApi implements TelegramBotApi {
     }
   }
 
-  Future<Object?> _post(
-    String method,
-    Uri url,
-    Map<String, Object?> parameters,
-  ) async {
-    final request = await _client.postUrl(url);
-    request.followRedirects = false;
-    request.headers.contentType = ContentType.json;
-    request.add(utf8.encode(jsonEncode(parameters)));
-    final response = await request.close();
-    final bytes = <int>[];
-    await for (final chunk in response) {
-      bytes.addAll(chunk);
-      if (bytes.length > _maxAnswerBytes) {
-        throw TelegramBotException(method, response.statusCode, 'too large');
-      }
-    }
+  Object? _decode(String method, int statusCode, List<int> bytes) {
     Object? decoded;
     try {
       decoded = jsonDecode(utf8.decode(bytes));
     } on FormatException {
-      throw TelegramBotException(
-        method,
-        response.statusCode,
-        'not a Bot API answer',
-      );
+      throw TelegramBotException(method, statusCode, 'not a Bot API answer');
     }
     if (decoded is! Map<String, dynamic>) {
-      throw TelegramBotException(method, response.statusCode, 'bad answer');
+      throw TelegramBotException(method, statusCode, 'bad answer');
     }
     if (decoded['ok'] == true) return decoded['result'];
     final parameters2 = decoded['parameters'];
     final retry = parameters2 is Map ? parameters2['retry_after'] : null;
     throw TelegramBotException(
       method,
-      decoded['error_code'] is int
-          ? decoded['error_code'] as int
-          : response.statusCode,
+      decoded['error_code'] is int ? decoded['error_code'] as int : statusCode,
       decoded['description'] is String
           ? (decoded['description'] as String).replaceAll(token, '***')
           : 'failed',
@@ -147,7 +168,11 @@ class HttpTelegramBotApi implements TelegramBotApi {
   }
 
   @override
-  void close() => _client.close(force: true);
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _client.close(force: true);
+  }
 }
 
 /// How Conest reaches the Bot API; tests substitute in-memory bots.

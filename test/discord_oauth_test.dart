@@ -2593,6 +2593,51 @@ void main() {
     skip: !DiscordDirectory.available,
   );
 
+  test('channel consent is a separate one-shot PKCE grant or unavailable', () {
+    final ordinary = DiscordAuthorization(_app);
+    if (!DiscordDirectory.features.channelPosting) {
+      expect(
+        () => DiscordAuthorization.forChannel(_app),
+        throwsA(DiscordSignInError.unavailable),
+      );
+      return;
+    }
+    final channel = DiscordAuthorization.forChannel(_app);
+    final params = channel.url.queryParameters;
+    expect(channel.url.origin, 'https://discord.com');
+    expect(params['response_type'], 'code');
+    expect(params['prompt'], 'consent');
+    expect(params['scope'], 'identify webhook.incoming');
+    expect(params['code_challenge_method'], 'S256');
+    expect(
+      params['code_challenge'],
+      isNot(ordinary.url.queryParameters['code_challenge']),
+    );
+    expect(params.containsKey('code_verifier'), isFalse);
+    expect(params.containsKey('client_secret'), isFalse);
+    expect(params['redirect_uri'], DiscordAuthorization.callback.toString());
+    final redirect = DiscordAuthorization.callback.replace(
+      queryParameters: {
+        'iss': 'https://discord.com',
+        'state': params['state']!,
+        'code': 'channel',
+      },
+    );
+    expect(ordinary.receive(redirect), isNull);
+    expect(channel.receive(redirect), 'channel');
+    expect(channel.receive(redirect), isNull);
+    expect(
+      () => DiscordBrowserPolicy.parameters(
+        application: _app,
+        state: params['state']!,
+        challenge: params['code_challenge']!,
+        connections: true,
+        channelPosting: true,
+      ),
+      throwsFormatException,
+    );
+  });
+
   test('OAuth uses a fresh S256 code challenge and only directory scopes', () {
     final first = DiscordAuthorization(_app);
     final second = DiscordAuthorization(_app);

@@ -8,9 +8,15 @@ import 'group_account_member.dart';
 import 'models.dart';
 import 'native_library.dart' show conestNativeLibraryCandidates;
 
+part 'group_device_merge.dart';
 part 'group_signed_accounts.dart';
 
 typedef GroupDeputy = ({String signer, Set<String> removed, bool handoff});
+typedef GroupAccountBranch = ({
+  GroupAccountMember entry,
+  AccountDeviceList list,
+  String admission,
+});
 typedef GroupOwnerProjection = ({
   Set<String> removed,
   List<String> added,
@@ -41,9 +47,34 @@ typedef _Authority = ({
   _Decide admin,
   _Delivery? delivery,
   _Owner? owner,
+  _Owner? mergeAccount,
+  _Owner? mergeDevices,
   _SignedAccounts? signed,
   _Decide? accountChange,
 });
+
+_Owner? _loadAccountMerge(DynamicLibrary library) {
+  const symbol = 'conest_group_merge_account_v1';
+  if (!library.providesSymbol(symbol)) return null;
+  final merge = library.lookupFunction<_OwnerNative, _Owner>(
+    symbol,
+    isLeaf: true,
+  );
+  final probe = calloc<Int64>(7);
+  try {
+    probe.asTypedList(7).setAll(0, [0, 16, 0x10003, 0, 33, 0x10003, 0]);
+    if (merge(probe, 7) != (34 | (3 << 24)) || merge(probe, 5) != -1) {
+      throw StateError('Group account merge ABI mismatch');
+    }
+    probe[0] = 16;
+    if (merge(probe, 7) != 0) {
+      throw StateError('Group account merge conflict ABI mismatch');
+    }
+    return merge;
+  } finally {
+    calloc.free(probe);
+  }
+}
 
 _Owner? _loadOwner(DynamicLibrary library) {
   const symbol = 'conest_group_owner_projection_v1';
@@ -145,6 +176,8 @@ _Authority? _load() {
       admin: admin,
       delivery: delivery,
       owner: _loadOwner(library),
+      mergeAccount: _loadAccountMerge(library),
+      mergeDevices: _loadDeviceMerge(library),
       signed: _loadSignedAccounts(library),
       accountChange: _loadAccountChange(library),
     );
@@ -161,9 +194,137 @@ class GroupAuthorityCore {
   static bool get isDeputyChangeNative => _native?.change != null;
   static bool get isDeviceAdmissionNative => _native?.admission != null;
   static bool get isOwnerNative => _native?.owner != null;
+  static bool get isAccountMergeNative => _native?.mergeAccount != null;
+  static bool get isDeviceMergeNative => _native?.mergeDevices != null;
   static bool get isSignedNative => _native?.signed != null;
   static bool get isAccountChangeNative => _native?.accountChange != null;
   static const adminProjectionDelay = Duration(hours: 24);
+
+  /// Verified branches arrive latest first, with ties broken by record ID.
+  /// Approval and exclusion sets use device IDs, so map them separately
+  /// onto each list before Rust selects the newest pin and the merged role.
+  static ({GroupAccountMember entry, Set<String> eligible})? mergeAccount({
+    required List<GroupAccountBranch> branches,
+    required GroupAccountRole? prior,
+    required bool previouslyConfirmed,
+    required bool confirm,
+    required bool compromised,
+    required Set<String> revoked,
+  }) {
+    if (branches.isEmpty || branches.length > 16) return null;
+    final first = branches.first;
+    final approved = <String>{};
+    final excluded = <String>{};
+    for (final branch in branches) {
+      if (branch.entry.accountId != first.entry.accountId ||
+          branch.list.accountId != first.entry.accountId ||
+          branch.list.version != branch.entry.listVersion ||
+          branch.list.devices.length > maxAccountDevices) {
+        return null;
+      }
+      approved.addAll(branch.entry.approvedDeviceIds);
+      excluded.addAll(branch.entry.excludedDeviceIds);
+    }
+    final mode = !confirm
+        ? 0
+        : previouslyConfirmed
+        ? 1
+        : 2;
+    final merge = _native?.mergeAccount;
+    final count = 1 + branches.length * 3;
+    final buffer = merge == null ? null : calloc<Int64>(count);
+    try {
+      final words = buffer?.asTypedList(count) ?? Int64List(count);
+      words[0] =
+          (prior == null ? 4 : _roleWord(prior)) |
+          (mode << 3) |
+          (compromised ? 32 : 0) |
+          (excluded.length << 6);
+      for (final (index, branch) in branches.indexed) {
+        final start = 1 + 3 * index;
+        final entry = branch.entry;
+        words[start] =
+            (entry.listVersion << 4) |
+            _roleWord(entry.role) |
+            (entry.accountKeyBase64 == first.entry.accountKeyBase64 ? 0 : 4) |
+            (branch.admission == first.admission ? 0 : 8);
+        final devices = branch.list.devices;
+        words[start + 1] = (1 << devices.length) - 1;
+        for (final (slot, device) in devices.indexed) {
+          final id = device.deviceId;
+          if (approved.contains(id)) words[start + 1] |= 1 << (16 + slot);
+          if (excluded.contains(id)) words[start + 2] |= 1 << slot;
+          if (revoked.contains(id)) words[start + 2] |= 1 << (16 + slot);
+        }
+      }
+      final plan = merge == null
+          ? _legacyAccountMerge(words)
+          : merge(buffer!, count);
+      if (plan == 0) return null;
+      final index = (plan & 31) - 1;
+      if (plan >> 40 != 0 ||
+          plan & 128 != 0 ||
+          index < 0 ||
+          index >= branches.length) {
+        throw StateError('Invalid account merge response');
+      }
+      final chosen = branches[index];
+      final offset = 1 + index * 3;
+      final evidence = words[offset + 1];
+      final refusals = words[offset + 2];
+      final approvals = (plan >> 8) & 0xffff;
+      final eligible = plan >> 24;
+      if (approvals & ~(evidence >> 16) != 0 ||
+          (!confirm && approvals != 0) ||
+          (approvals | eligible) & refusals != 0 ||
+          eligible & (refusals >> 16) != 0 ||
+          eligible & ~(evidence & 0xffff) != 0 ||
+          (confirm && eligible & ~approvals != 0) ||
+          (compromised && eligible != 0)) {
+        throw StateError('Account merge expanded a grant');
+      }
+      List<String> ids(int mask) => [
+        for (final (slot, device) in chosen.list.devices.indexed)
+          if (mask & (1 << slot) != 0) device.deviceId,
+      ];
+      return (
+        entry: chosen.entry.copyWith(
+          role: GroupAccountRole.values[(plan >> 5) & 3],
+          approvedDeviceIds: ids(approvals)..sort(),
+          excludedDeviceIds: excluded.toList()..sort(),
+        ),
+        eligible: ids(eligible).toSet(),
+      );
+    } finally {
+      if (buffer != null) calloc.free(buffer);
+    }
+  }
+
+  // Compatibility with libraries predating conest_group_merge_account_v1.
+  static int _legacyAccountMerge(Int64List words) {
+    if (words[0] >> 6 > maxGroupAccountDeviceIds) return 0;
+    final prior = words[0] & 7;
+    final mode = (words[0] >> 3) & 3;
+    var role = prior;
+    var chosen = 1;
+    for (var i = 1; i < words.length; i += 3) {
+      if (words[i] & 12 != 0) return 0;
+      if (role == prior) role = words[i] & 3;
+      if (words[i] >> 4 > words[chosen] >> 4) chosen = i;
+    }
+    final list = words[chosen + 1];
+    final excluded = words[chosen + 2] & 0xffff;
+    final present = list & 0xffff & ~(excluded | (words[chosen + 2] >> 16));
+    final approved = mode == 0 ? 0 : (list >> 16) & ~excluded;
+    if (mode == 2 && approved != present) return 0;
+    final eligible = words[0] & 32 != 0
+        ? 0
+        : mode == 0
+        ? present
+        : present & approved;
+    return (chosen ~/ 3 + 1) | (role << 5) | (approved << 8) | (eligible << 24);
+  }
+
   static const _unknown = -0x8000000000000000;
   static const _maxTime = 8640000000000000000;
 

@@ -19,6 +19,7 @@ part 'discord_invite.dart';
 part 'discord_member_checks.dart';
 part 'discord_offline_servers.dart';
 part 'discord_picture.dart';
+part 'discord_posting.dart';
 
 /// An ordinary Discord-only session opens on its server list. The account
 /// key retires search state and nested views on every selection, even A→B→A.
@@ -753,6 +754,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
   bool _switching = false;
   bool _export = false;
   bool _invite = false;
+  bool _posting = false;
   DiscordDirectory? _snapshot;
   DiscordGuild? _selected;
   DiscordMembership? _membership;
@@ -1016,6 +1018,21 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
         _page = _DirectoryPage.servers;
         _export = false;
         _invite = false;
+        _posting = false;
+      }
+      if (_posting) {
+        return _PostingScreen(
+          key: ObjectKey(data),
+          account: account,
+          owner: widget.owner,
+          directory: data,
+          visible: () =>
+              _visible && _posting && identical(account.directory, data),
+          open: widget.controller.openExternalUrl,
+          close: () {
+            if (_visible && _posting) setState(() => _posting = false);
+          },
+        );
       }
       if (_invite) {
         return _InviteScreen(
@@ -1062,6 +1079,25 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
                 ? null
                 : BackButton(onPressed: _back),
             actions: [
+              if (root && account.canPostToChannel)
+                IconButton(
+                  key: const ValueKey('discord-channel-posting'),
+                  tooltip: 'Post to a Discord channel',
+                  icon: const Icon(Icons.post_add),
+                  onPressed: account.busy
+                      ? null
+                      : () {
+                          if (!_visible ||
+                              _selected != null ||
+                              _page != _DirectoryPage.servers ||
+                              _invite ||
+                              _export ||
+                              !identical(account.directory, data)) {
+                            return;
+                          }
+                          setState(() => _posting = true);
+                        },
+                ),
               if (root &&
                   widget.settings != null &&
                   widget.controller.discord.accounts.others.isNotEmpty)

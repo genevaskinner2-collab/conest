@@ -118,6 +118,7 @@ extension _RelayPollController on MessengerController {
     _pollCadence = null;
     _stopLongPoll();
     _relayTiming.clear();
+    _subscriptionBackoff.clear();
   }
 
   PollCadence _cadence({bool polling = false}) {
@@ -154,7 +155,7 @@ extension _RelayPollController on MessengerController {
   /// Polls, long polls and subscriptions share one durable handoff.
   /// A failed save, a contended batch or a stale owner leaves the lease
   /// at the relay for replay. Transfer-only telemetry can be replayed.
-  Future<({int processed, bool durable})?> _acceptRelayBatch(
+  Future<({int processed, bool durable, bool acknowledged})?> _acceptRelayBatch(
     _MailboxTurn turn,
     PeerEndpoint route,
     String? pin,
@@ -176,6 +177,7 @@ extension _RelayPollController on MessengerController {
       await _saveSnapshotSilently(notify: false);
       if (!current()) return null;
     }
+    var acknowledged = false;
     if (batch.leaseId case final leaseId? when !outcome.contended) {
       await _relayClient.acknowledgeLease(
         host: route.host,
@@ -186,8 +188,13 @@ extension _RelayPollController on MessengerController {
         expectedIdentityPublicKeyBase64: pin,
       );
       if (!current()) return null;
+      acknowledged = true;
     }
-    return (processed: outcome.processed, durable: durable);
+    return (
+      processed: outcome.processed,
+      durable: durable,
+      acknowledged: acknowledged,
+    );
   }
 
   void _reschedulePolling() {
@@ -403,7 +410,7 @@ extension _RelayPollController on MessengerController {
   }
 
   Future<void> _runLongPollLoop(RelayPollSlot slot) async {
-    var instantEmpty = 0;
+    final empty = RelayPollBackoff();
     while (slot.active && !_disposed && conestActive) {
       final me = identity;
       if (me == null || !me.connectivity.onlineEnabled) break;
@@ -424,11 +431,13 @@ extension _RelayPollController on MessengerController {
         protocol: route.protocol,
         expectedIdentityPublicKeyBase64: _pinnedIdentityKeyForRoute(route),
       )) {
+        empty.reset();
         await _watchRelaySubscription(route, me, slot);
         continue;
       }
       final turn = _MailboxTurn(this, me);
       final stopwatch = Stopwatch()..start();
+      late final Duration started;
       String? expectedRelayKey;
       RelayFetchBatch batch = const RelayFetchBatch(envelopes: []);
       try {
@@ -443,6 +452,7 @@ extension _RelayPollController on MessengerController {
           continue;
         }
         slot.fetching(route.routeKey);
+        started = stopwatch.elapsed;
         try {
           batch = await _relayClient
               .fetchLeasedEnvelopes(
@@ -477,6 +487,7 @@ extension _RelayPollController on MessengerController {
         stopwatch.stop();
         if (!slot.active) return;
         if (!turn.permits(route)) continue;
+        empty.reset();
         _routeHealthTracker.recordFailure(route, error: error.toString());
         if (_debugBuildId != null) {
           appendDebugLog(
@@ -489,6 +500,7 @@ extension _RelayPollController on MessengerController {
       }
       final envelopes = batch.envelopes;
       if (envelopes.isNotEmpty) {
+        empty.reset();
         try {
           final outcome = await _acceptRelayBatch(
             turn,
@@ -512,18 +524,15 @@ extension _RelayPollController on MessengerController {
           );
           continue;
         }
-      } else if (stopwatch.elapsed < const Duration(seconds: 1)) {
+      } else {
         // Relay returned empty almost instantly: it does not wait (an older
         // build), or this address already holds its share of waiting polls
         // (many devices behind one NAT). Each time longer (up to 10 s), so
         // the polls do not use up the address's budget.
-        instantEmpty++;
-        await slot.backoff(
-          MessengerController.instantEmptyPollWait(instantEmpty),
-        );
-        continue;
+        // Waiting for a relay pin is independent of the actual fetch.
+        final wait = empty.empty(route, stopwatch.elapsed - started);
+        if (wait > Duration.zero) await slot.backoff(wait);
       }
-      instantEmpty = 0;
     }
   }
 
@@ -584,9 +593,10 @@ extension _RelayPollController on MessengerController {
               slot: slot,
             );
             if (outcome == null) return;
-            // A real batch, processed and acknowledged: the slow-consumer
-            // backoff starts over.
-            _subscriptionBackoff.delivered(route.routeKey);
+            _subscriptionBackoff.delivered(
+              route.routeKey,
+              acknowledged: outcome.acknowledged,
+            );
             if (outcome.durable) {
               _markRuntimeActivity();
               notifyListeners();

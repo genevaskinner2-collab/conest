@@ -70,6 +70,44 @@ class _ReaderHarness {
 Future<void> _turn() => Future<void>.delayed(Duration.zero);
 
 void main() {
+  test('Matrix reader opts in only for displayable event streams', () async {
+    final bridge = _ReaderHarness();
+    final client = bridge.create();
+    for (final op in [
+      'restore',
+      'start_sync',
+      'rooms',
+      'messages',
+      'recent_history',
+      'send_raw',
+      'download',
+      'stop_sync',
+    ]) {
+      await client.request(op);
+    }
+    expect(
+      bridge.commands
+          .where((command) => command.containsKey('displayEvents'))
+          .map((command) => (command['op'], command['displayEvents'])),
+      [('start_sync', 1), ('messages', 1), ('recent_history', 1)],
+    );
+    // Older clients ignore this flag. Their full events still reach the
+    // service unchanged, with the normal reader ownership checks.
+    final next = client.events.first;
+    final event = {
+      'type': 'timeline',
+      'clientScope': bridge.commands.first['clientScope'],
+      'events': [
+        {
+          'type': 'm.room.message',
+          'content': {'body': 'hello', 'formatted_body': '<b>hello</b>'},
+        },
+      ],
+    };
+    bridge.readers.single.emit(jsonEncode(event));
+    expect(await next, event);
+  });
+
   test(
     'Matrix reader resumes idle sync only once per confirmed command',
     () async {
@@ -672,7 +710,9 @@ void main() {
       expect(again['roomId'], roomId);
 
       if (capabilities['directHandoffs'] == 1) {
-        final prepared = await native.request('prepare_direct', {'userId': bobId});
+        final prepared = await native.request('prepare_direct', {
+          'userId': bobId,
+        });
         expect(prepared['roomId'], roomId);
         final recipient = {'roomId': roomId, 'userId': bobId};
         final direct = await native.request('send_direct', {

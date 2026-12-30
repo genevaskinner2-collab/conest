@@ -66,7 +66,8 @@ final class _StartupInventory {
     }
 
     for (final chat in source.conversations) {
-      for (final row in _startupAttachmentRows[chat.messages] ?? chat.messages) {
+      for (final row
+          in _startupAttachmentRows[chat.messages] ?? chat.messages) {
         if (row.attachment case final attachment?) add(attachment);
       }
     }
@@ -92,6 +93,73 @@ final class _StartupInventory {
       }
     }
     return claims;
+  }
+
+  Future<CacheCandidates?> evictionPlan(
+    VaultSnapshot current,
+    List<CacheObservation> observed,
+    bool Function() live,
+  ) async {
+    final references = <CacheClaim>[];
+    if (verifiedSizes.isNotEmpty) {
+      final watch = Stopwatch()..start();
+      for (final entry in current.attachmentCacheReferences) {
+        final alias = idName(entry.attachmentId);
+        final hash = entry.fileHashBase64;
+        final content = hash.isEmpty ? alias : cacheName(hash);
+        final actual = files[entry.attachmentId]?.fileHashBase64;
+        // A stale vault reference cannot authorize deletion of either
+        // the earlier content or the current descriptor's copy.
+        if (actual != null && actual != hash) {
+          protectedKeys.add(alias);
+          protectedKeys.add(content);
+          if (actual.isNotEmpty) protectedKeys.add(cacheName(actual));
+        }
+        references.add((
+          alias: alias,
+          content: content,
+          accessed: entry.lastAccessedAt,
+          pinned: entry.keepOffline || entry.explicitlySaved,
+        ));
+        if (references.length % 1024 == 0 &&
+            watch.elapsedMicroseconds >= 1500) {
+          await Future<void>.delayed(Duration.zero);
+          if (!live()) return null;
+          watch.reset();
+        }
+      }
+      // The transfer queue can change during recovery after the scan.
+      for (final session in current.transferSessions) {
+        if (!_activeCacheTransfer(session)) continue;
+        protectedKeys.add(idName(session.id));
+        final hash = session.attachment.fileHashBase64;
+        if (hash.isNotEmpty) protectedKeys.add(cacheName(hash));
+      }
+      protectedKeys.addAll(archivedIds.map(idName));
+      protectedKeys.addAll(archivedHashes.map(cacheName));
+    }
+    return cacheCandidates(
+      references,
+      observed,
+      reserved: protectedKeys,
+      unclaimed: unclaimedBytes,
+      current: live,
+    );
+  }
+
+  // Only release availability for IDs that lost their last verified copy.
+  // Each descriptor occurs under at most two names, regardless of how
+  // many legacy files share the same content.
+  Iterable<String> removed(String name) sync* {
+    final size = verifiedSizes.remove(name);
+    for (final entry in claims[name] ?? const <AttachmentDescriptor>[]) {
+      if (entry.sizeBytes != size || verifiedSizes[idName(entry.id)] == size) {
+        continue;
+      }
+      final hash = entry.fileHashBase64;
+      if (hash.isNotEmpty && verifiedSizes[cacheName(hash)] == size) continue;
+      yield entry.id;
+    }
   }
 }
 

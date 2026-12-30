@@ -110,7 +110,7 @@ void main() {
     await root.delete(recursive: true);
   });
 
-  test('default storage does not create an experimental checkpoint', () async {
+  test('a legacy writer does not create an accounting checkpoint', () async {
     await store(trial: false).save(image(q: quota(1)));
     expect(await checkpoint().parent.exists(), isFalse);
   });
@@ -193,15 +193,51 @@ void main() {
   });
 
   test(
-    'a corrupt checkpoint closes ledgers and retains unrelated content',
+    'a corrupt checkpoint isolates metered history and retains unmetered usage',
     () async {
       await store().save(image(q: quota(100)));
       await checkpoint().writeAsBytes([1, 2, 3], flush: true);
-      final loaded = await store().load();
+      final reader = store();
+      final loaded = await reader.load();
       expect(loaded.identity!.deviceId, identity.deviceId);
-      expect(loaded.syncQuota, isFalse);
-      expect(loaded.historyService, isFalse);
-      expect(SyncQuota(owner, loaded.syncQuota).locked, isTrue);
+      expect(loaded.syncQuota, quota(100));
+      final ledger = reader.openSyncQuota(owner, loaded.syncQuota);
+      expect(ledger.meteredHeld(now), isTrue);
+      expect(
+        ledger.reserve(a, QuotaFlow.sentHistory, QuotaRate.metered, 1, now),
+        isNull,
+      );
+      expect(
+        ledger.reserve(a, QuotaFlow.sentHistory, QuotaRate.steady, 1, now),
+        isNotNull,
+      );
+      expect(
+        ledger.reserve(
+          a,
+          QuotaFlow.receivedFile,
+          QuotaRate.file,
+          cap - 99,
+          now,
+        ),
+        isNull,
+      );
+      expect(
+        ledger.reserve(
+          a,
+          QuotaFlow.receivedFile,
+          QuotaRate.file,
+          cap - 100,
+          now,
+        ),
+        isNotNull,
+      );
+      expect(
+        HistoryService(
+          owner,
+          loaded.historyService,
+        ).offer('peer', now, 2, 1)!.take(),
+        isTrue,
+      );
     },
   );
 
@@ -212,7 +248,13 @@ void main() {
       final handle = await checkpoint().open(mode: FileMode.write);
       await handle.truncate(256 * 1024 + 37);
       await handle.close();
-      expect((await store().load()).syncQuota, isFalse);
+      final reader = store();
+      final loaded = await reader.load();
+      expect(loaded.syncQuota, quota(100));
+      expect(
+        reader.openSyncQuota(owner, loaded.syncQuota).meteredHeld(now),
+        isTrue,
+      );
     },
   );
 
@@ -258,8 +300,25 @@ void main() {
       await store().save(image(me: other));
       final switched = await store().load();
       expect(switched.syncQuota, isNull);
+      expect(
+        await checkpoint(next).exists(),
+        isFalse,
+        reason: 'An idle account should not consume a profile slot.',
+      );
+      final used = [
+        1,
+        next,
+        day,
+        [
+          [b, 1, 0, 0, 0],
+        ],
+      ];
+      await store().save(switched.copyWith(syncQuota: used));
       expect(await checkpoint(next).exists(), isTrue);
+      expect((await store().load()).syncQuota, used);
       expect(await checkpoint().exists(), isTrue);
+      await store().save(image());
+      expect((await store().load()).syncQuota, quota(cap));
     },
   );
 
@@ -305,7 +364,7 @@ void main() {
   });
 
   test(
-    'profile capacity refuses growth before replacing the primary',
+    'profile capacity bounds companions without blocking the primary',
     () async {
       await store(trial: false).save(image(q: quota(1)));
       final before = await vault.readAsBytes();
@@ -314,8 +373,24 @@ void main() {
         final name = i.toRadixString(16).padLeft(64, '0');
         await File('${directory.path}/$name').writeAsString('occupied');
       }
-      await expectLater(store().save(image(q: quota(cap))), throwsStateError);
-      expect(await vault.readAsBytes(), before);
+      final reader = store();
+      await reader.save(image(q: quota(cap)).copyWith(localeCode: 'ru'));
+      expect(await File('${vault.path}.bak').readAsBytes(), before);
+      expect(await directory.list().length, 32);
+      expect(await checkpoint().exists(), isFalse);
+      final loaded = await reader.load();
+      expect(loaded.localeCode, 'ru');
+      expect(loaded.syncQuota, quota(cap));
+      final ledger = reader.openSyncQuota(owner, loaded.syncQuota);
+      expect(ledger.meteredHeld(now), isTrue);
+      expect(
+        ledger.reserve(a, QuotaFlow.receivedFile, QuotaRate.file, 1, now),
+        isNull,
+      );
+      expect(
+        ledger.reserve(a, QuotaFlow.sentHistory, QuotaRate.steady, 1, now),
+        isNotNull,
+      );
     },
   );
 
@@ -347,7 +422,15 @@ void main() {
         ),
         flush: true,
       );
-      expect((await store().load()).syncQuota, isFalse);
+      final reader = store();
+      final loaded = await reader.load();
+      final ledger = reader.openSyncQuota(owner, loaded.syncQuota);
+      expect(ledger.meteredHeld(now), isTrue);
+      expect(loaded.syncQuota, quota(cap));
+      expect(
+        ledger.reserve(a, QuotaFlow.receivedFile, QuotaRate.file, 1, now),
+        isNull,
+      );
     },
   );
 

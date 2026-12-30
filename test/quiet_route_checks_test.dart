@@ -7,6 +7,84 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   final first = DateTime.utc(2026, 9);
 
+  test('a clock correction restarts only a future contact cooldown', () {
+    final checks = QuietRouteChecks(allowed: () => true, run: (_, _) async {});
+    final corrected = first.subtract(const Duration(days: 7));
+    expect(checks.claim('future', first), isTrue);
+    expect(checks.claim('normal', corrected), isTrue);
+    expect(checks.due('future', corrected), isTrue);
+    expect(checks.claim('future', corrected), isTrue);
+    expect(checks.claim('future', corrected), isFalse);
+    expect(checks.claim('normal', corrected), isFalse);
+    for (final peer in ['normal', 'future']) {
+      expect(
+        checks.due(peer, corrected.add(const Duration(minutes: 9))),
+        isFalse,
+      );
+      expect(
+        checks.due(peer, corrected.add(const Duration(minutes: 10))),
+        isTrue,
+      );
+    }
+    checks.reset();
+  });
+
+  test(
+    'a completed scan stays retired during the next periodic scan',
+    () async {
+      final turns = <bool Function()>[];
+      final release = Completer<void>();
+      final checks = QuietRouteChecks(
+        allowed: () => true,
+        run: (_, current) async {
+          turns.add(current);
+          if (turns.length == 2) await release.future;
+        },
+      );
+      checks.periodic(first);
+      checks.periodic(first.add(const Duration(minutes: 30)));
+      await Future<void>.delayed(Duration.zero);
+      expect(turns.single(), isFalse);
+      checks.periodic(first.add(const Duration(minutes: 60)));
+      expect(turns, hasLength(2));
+      expect(turns.first(), isFalse);
+      expect(turns.last(), isTrue);
+      release.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(turns.last(), isFalse);
+      checks.reset();
+    },
+  );
+
+  test(
+    'a late peer callback cannot use a sibling or a refilled slot',
+    () async {
+      final turns = <int, bool Function()>{};
+      final gates = List.generate(3, (_) => Completer<void>());
+      final refresh = RouteRefresh<int>();
+      refresh.replace(
+        [0, 1, 2],
+        parallelism: 2,
+        allowed: () => true,
+        check: (peer, current) {
+          turns[peer] = current;
+          return gates[peer].future;
+        },
+      );
+      expect(turns.keys, [0, 1]);
+      gates[0].complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(turns.keys, [0, 1, 2]);
+      expect(turns[0]!(), isFalse);
+      expect(turns[1]!(), isTrue);
+      expect(turns[2]!(), isTrue);
+      gates[1].complete();
+      gates[2].complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(turns.values.any((current) => current()), isFalse);
+    },
+  );
+
   test('a reconnect replaces queued peers while older sends drain', () async {
     final refresh = RouteRefresh<int>();
     final waiting = <int, Completer<void>>{};

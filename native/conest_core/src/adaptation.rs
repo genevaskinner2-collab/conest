@@ -588,6 +588,78 @@ mod poll_tests {
     }
 }
 
+/// A separate streak belongs to each waiting fetch or push subscription.
+/// The caller owns the route and only publishes an acknowledgement after
+/// the durable batch and the relay's lease acknowledgement succeed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelayFeedback {
+    Empty { elapsed_us: u64 },
+    SlowConsumer,
+    OutstandingLease,
+    Acknowledged,
+}
+
+/// Return a bounded streak and retry delay in seconds. A retained lease
+/// neither proved recovery nor caused another slow-consumer cut-off.
+pub fn relay_retry(previous: u8, event: RelayFeedback) -> (u8, u8) {
+    match event {
+        RelayFeedback::Empty { elapsed_us } if elapsed_us < 1_000_000 => {
+            let step = previous.min(4);
+            (step + 1, (1u8 << step).min(10))
+        }
+        RelayFeedback::SlowConsumer => {
+            let step = previous.min(5);
+            (step + 1, (2u8 << step).min(60))
+        }
+        RelayFeedback::OutstandingLease => (previous.min(6), 0),
+        RelayFeedback::Empty { .. } | RelayFeedback::Acknowledged => (0, 0),
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::{RelayFeedback::*, relay_retry};
+
+    #[test]
+    fn instant_empty_waits_stop_after_a_real_wait() {
+        let mut count = 0;
+        for expected in [1, 2, 4, 8, 10, 10, 10] {
+            let (next, wait) = relay_retry(
+                count,
+                Empty {
+                    elapsed_us: 999_999,
+                },
+            );
+            assert_eq!(wait, expected);
+            count = next;
+        }
+        assert_eq!(count, 5);
+        assert_eq!(
+            relay_retry(
+                count,
+                Empty {
+                    elapsed_us: 1_000_000
+                }
+            ),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn contention_does_not_clear_slow_consumer_pressure() {
+        let mut count = 0;
+        for expected in [2, 4, 8, 16, 32, 60, 60, 60] {
+            let (next, wait) = relay_retry(count, SlowConsumer);
+            assert_eq!(wait, expected);
+            assert_eq!(relay_retry(next, OutstandingLease), (next, 0));
+            count = next;
+        }
+        assert_eq!(count, 6);
+        assert_eq!(relay_retry(count, Acknowledged), (0, 0));
+        assert_eq!(relay_retry(u8::MAX, SlowConsumer), (6, 60));
+    }
+}
+
 /// Select one of two mailbox watchers. The first ready transport for each
 /// distinct host wins in configured order. If there are too few ready
 /// hosts, wake only at the earliest deadline that can fill this slot.

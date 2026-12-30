@@ -11,11 +11,13 @@ mod account_store;
 mod departure;
 mod direct;
 mod direct_pair;
+mod display;
 mod draft;
 mod event_queue;
 mod invitation;
 mod notifications;
 mod outbound;
+mod pins;
 mod preview;
 mod private_room;
 mod recent;
@@ -998,9 +1000,10 @@ async fn run(
             let client = client()?;
             let history = recent_store::subscribe(&client);
             let alerts = room_alerts::available();
-            SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client, history, alerts)));
+            let mode = display::Mode::for_request(request);
+            SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client, history, alerts, mode)));
             Ok(
-                json!({"messageCommands":1, "threads":1, "shareTyping":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"roomAlerts":u8::from(alerts),"recentHistory":u8::from(history)}),
+                json!({"messageCommands":1, "threads":1, "shareTyping":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"roomPins":1,"roomAlerts":u8::from(alerts),"recentHistory":u8::from(history)}),
             )
         }
         "stop_sync" => {
@@ -1028,11 +1031,12 @@ async fn run(
             options.limit = UInt::from(request["limit"].as_u64().unwrap_or(30).min(100) as u32);
             options.from = request["from"].as_str().map(str::to_owned);
             let page = room.messages(options).await?;
-            let events: Vec<Value> = page
+            let mut events: Vec<Value> = page
                 .chunk
                 .iter()
                 .filter_map(|event| serde_json::from_str(event.raw().json().get()).ok())
                 .collect();
+            display::Mode::for_request(request).apply(&mut events);
             Ok(message_page(events, page.end.as_deref()))
         }
         "send_text" => {
@@ -1352,6 +1356,7 @@ async fn run(
         }
         "room_priority" => change_room_priority(scope, request).await,
         "room_members" => room_members(scope, request).await,
+        "room_pins" => pins::read(scope, request).await,
         "open_roster_chat" => direct::open_from_roster(scope, request).await,
         "review_invite" | "invite_member" => {
             invite_member(scope, op == "invite_member", request).await
@@ -1553,7 +1558,13 @@ async fn superseded(scope: ClientScope, sas: &SasVerification, flow_id: &str) ->
 
 /// Keeps the store current and tells Dart which rooms changed. The SDK
 /// persists the sync position itself, so a restart resumes where it was.
-async fn sync_loop(scope: ClientScope, client: Client, history: bool, alerts: bool) {
+async fn sync_loop(
+    scope: ClientScope,
+    client: Client,
+    history: bool,
+    alerts: bool,
+    mode: display::Mode,
+) {
     let mut filters = room_alerts::Filters::default();
     let mut notices = notifications::Notices::default();
     let mut backoff = Duration::from_secs(2);
@@ -1565,6 +1576,8 @@ async fn sync_loop(scope: ClientScope, client: Client, history: bool, alerts: bo
                 // Piggyback typing snapshots on the existing sync notice.
                 // No extra queue tickets or callbacks for notification-only rooms.
                 let mut typing = serde_json::Map::new();
+                let watch_pins = pins::watching(scope);
+                let mut pins_changed = Vec::new();
                 let mut batches = Vec::new();
                 // New timeline events, already decrypted where keys exist.
                 for (room_id, update) in &response.rooms.joined {
@@ -1576,11 +1589,16 @@ async fn sync_loop(scope: ClientScope, client: Client, history: bool, alerts: bo
                     }
                     let mut notice = None;
                     let mut preference = None;
+                    let mut refresh_pins =
+                        watch_pins && (update.timeline.limited || pins::refreshed(&update.state));
                     let mut events = Vec::with_capacity(update.timeline.events.len());
                     for event in &update.timeline.events {
                         let Ok(raw) = serde_json::from_str(event.raw().json().get()) else {
                             continue;
                         };
+                        if watch_pins && !refresh_pins {
+                            refresh_pins = pins::changed(&raw, client.user_id());
+                        }
                         if let Some(owner) = client.user_id()
                             && let Some(candidate) = notices.candidate(
                                 owner,
@@ -1612,6 +1630,9 @@ async fn sync_loop(scope: ClientScope, client: Client, history: bool, alerts: bo
                         }
                         events.push(raw);
                     }
+                    if refresh_pins {
+                        pins_changed.push(Value::String(room_id.to_string()));
+                    }
                     if !events.is_empty() || update.timeline.limited {
                         if history && let Some(owner) = client.user_id() {
                             let batch = recent::Batch::capture(
@@ -1622,6 +1643,7 @@ async fn sync_loop(scope: ClientScope, client: Client, history: bool, alerts: bo
                             );
                             batches.push((room_id.to_owned(), batch));
                         }
+                        mode.apply(&mut events);
                         let mut frame = timeline_frame(
                             room_id.as_str(),
                             events,
@@ -1659,6 +1681,9 @@ async fn sync_loop(scope: ClientScope, client: Client, history: bool, alerts: bo
                     .collect();
                 let mut frame = json!({"type": "sync"});
                 frame["rooms"] = Value::Array(changed);
+                if !pins_changed.is_empty() {
+                    frame["roomPinsChanged"] = Value::Array(pins_changed);
+                }
                 if !typing.is_empty() {
                     frame["typing"] = Value::Object(typing);
                 }
@@ -1808,6 +1833,7 @@ mod tests {
             "join_address",
             "room_priority",
             "room_members",
+            "room_pins",
             "open_roster_chat",
             "review_invite",
             "invite_member",

@@ -141,6 +141,27 @@ pub extern "C" fn conest_conversation_admit_receipt_v1(flags: u8, state: u8) -> 
     }
 }
 
+/// # Safety
+/// The caller lends a mutable buffer of `count` one-byte delivery facts.
+/// On success it contains one ReceiptDelivery code for each input row.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_conversation_deliveries_v1(
+    rows: *mut u8,
+    count: usize,
+    flags: u8,
+) -> i32 {
+    use conest_core::conversation::{MAX_DELIVERIES, delivered_batch};
+    if rows.is_null() || !(1..=MAX_DELIVERIES).contains(&count) || flags > 3 {
+        return -1;
+    }
+    let rows = unsafe { std::slice::from_raw_parts_mut(rows, count) };
+    if delivered_batch(rows, flags & 1 != 0, flags & 2 != 0) {
+        0
+    } else {
+        -1
+    }
+}
+
 /// A local edit returns milliseconds shifted left by one plus its enqueue
 /// bit. The other operations return zero on acceptance. Negative results
 /// distinguish invalid inputs, unavailable rows, cancellation and staleness.
@@ -223,6 +244,24 @@ pub extern "C" fn conest_conversation_reaction_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_buffers_are_bounded_and_preserve_wire_order() {
+        let mut rows = [7, 7, 92, 28, 24, 88];
+        let ptr = rows.as_mut_ptr();
+        // SAFETY: null and oversized inputs are rejected before use.
+        unsafe {
+            assert_eq!(
+                conest_conversation_deliveries_v1(std::ptr::null_mut(), 1, 0),
+                -1
+            );
+            assert_eq!(conest_conversation_deliveries_v1(ptr, 0, 0), -1);
+            assert_eq!(conest_conversation_deliveries_v1(ptr, 66, 0), -1);
+            assert_eq!(conest_conversation_deliveries_v1(ptr, 6, 4), -1);
+            assert_eq!(conest_conversation_deliveries_v1(ptr, 6, 2), 0);
+        }
+        assert_eq!(rows, [1, 0, 2, 3, 4, 5]);
+    }
 
     #[test]
     fn preview_returns_no_partial_state_on_unresolved_group_order() {

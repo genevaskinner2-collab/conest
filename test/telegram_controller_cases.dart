@@ -120,6 +120,26 @@ class _HeldChatEngine extends FakeTdEngine {
   }
 }
 
+class _PendingTelegramCheck implements TelegramBotApi {
+  final started = Completer<void>();
+  final reply = Completer<Object?>();
+  int closes = 0;
+
+  @override
+  Future<Object?> call(
+    String method, [
+    Map<String, Object?> parameters = const {},
+    Duration timeout = const Duration(seconds: 30),
+  ]) {
+    expect(method, 'getMe');
+    started.complete();
+    return reply.future;
+  }
+
+  @override
+  void close() => closes++;
+}
+
 /// The Telegram bot carrier (M30) inside the controller.
 void _telegramControllerTests() {
   group('Telegram bot carrier', () {
@@ -158,6 +178,181 @@ void _telegramControllerTests() {
       }
       expect(controller.telegramChannel?.state, TelegramCarrierState.connected);
     }
+
+    for (final change in ['remove', 'replace', 'offline', 'mode', 'reload']) {
+      test('M30 a delayed bot check cannot undo $change', () async {
+        final hub = FakeTelegramBots();
+        final first = hub.addBot('first_conest_bot');
+        final other = hub.addBot('other_conest_bot');
+        final pending = _PendingTelegramCheck();
+        final vault = _MemoryVaultStore();
+        final controller = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Owner',
+          vaultStore: vault,
+          telegramNetwork: TelegramNetwork(
+            botApi: (token) =>
+                token == first.token && !pending.started.isCompleted
+                ? pending
+                : hub.network.botApi(token),
+          ),
+        );
+        addTearDown(controller.dispose);
+        final result = expectLater(
+          controller.enableTelegramCarrier(first.token),
+          throwsStateError,
+        );
+        await pending.started.future.timeout(const Duration(seconds: 5));
+        try {
+          switch (change) {
+            case 'remove':
+              await controller.disableTelegramCarrier();
+            case 'replace':
+              await controller.enableTelegramCarrier(other.token);
+              await connected(controller);
+            case 'offline':
+              final policy = controller.identity!.connectivity;
+              await controller.updateGlobalConnectivity(
+                policy.copyWith(onlineEnabled: false),
+              );
+              await controller.updateGlobalConnectivity(policy);
+            case 'mode':
+              await controller.setAppMode(AppMode.telegramOnly);
+              await controller.setAppMode(AppMode.conest);
+            case 'reload':
+              await controller.initialize();
+          }
+        } finally {
+          pending.reply.complete({
+            'id': first.id,
+            'username': first.username,
+            'is_bot': true,
+          });
+        }
+        await result;
+        await controller.flushPendingChanges();
+        final saved = (await vault.load()).carrierAccounts['telegram'];
+        final expected = change == 'replace' ? other.id : null;
+        expect(controller.telegramBotConfig?.botId, expected);
+        expect(controller.telegramChannel?.config.botId, expected);
+        expect(saved?['botId'], expected);
+        expect(pending.closes, 1);
+        expect(first.pollers, 0);
+      });
+    }
+
+    test(
+      'M30 failed replacement keeps the saved bot and its live channel',
+      () async {
+        final vault = _MemoryVaultStore();
+        final hub = FakeTelegramBots();
+        final first = hub.addBot('first_conest_bot');
+        final other = hub.addBot('other_conest_bot');
+        final controller = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Owner',
+          vaultStore: vault,
+          telegramNetwork: hub.network,
+        );
+        addTearDown(controller.dispose);
+        await controller.enableTelegramCarrier(first.token);
+        await connected(controller);
+        final channel = controller.telegramChannel;
+        vault.failSaves = true;
+        try {
+          await expectLater(
+            controller.enableTelegramCarrier(other.token),
+            throwsA(isA<FileSystemException>()),
+          );
+        } finally {
+          vault.failSaves = false;
+        }
+        expect(controller.telegramChannel, same(channel));
+        expect(channel?.state, TelegramCarrierState.connected);
+        expect(controller.telegramBotConfig?.botId, first.id);
+        expect(
+          (await vault.load()).carrierAccounts['telegram']?['botId'],
+          first.id,
+        );
+        expect(other.pollers, 0);
+      },
+    );
+
+    test(
+      'M30 removing a bot cancels a staged setup before publication',
+      () async {
+        final vault = _DelayedVaultStore();
+        final hub = FakeTelegramBots();
+        final bot = hub.addBot('first_conest_bot');
+        final controller = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Owner',
+          vaultStore: vault,
+          telegramNetwork: hub.network,
+        );
+        addTearDown(controller.dispose);
+        await controller.flushPendingChanges();
+        final started = vault.writeStarted = Completer<void>();
+        final release = vault.releaseWrite = Completer<void>();
+        final result = expectLater(
+          controller.enableTelegramCarrier(bot.token),
+          throwsStateError,
+        );
+        await started.future.timeout(const Duration(seconds: 5));
+        final removing = controller.disableTelegramCarrier();
+        release.complete();
+        await Future.wait([result, removing]);
+        await controller.flushPendingChanges();
+        expect(controller.telegramChannel, isNull);
+        expect(controller.telegramBotConfig, isNull);
+        expect((await vault.load()).carrierAccounts['telegram'], isNull);
+        expect(bot.pollers, 0);
+      },
+    );
+
+    test(
+      'M30 online restart opens one fresh API and retires old rate waits',
+      () async {
+        final hub = FakeTelegramBots();
+        final first = hub.addBot('first_conest_bot');
+        final other = hub.addBot('other_conest_bot');
+        var opens = 0;
+        final controller = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Owner',
+          telegramNetwork: TelegramNetwork(
+            botApi: (token) {
+              opens++;
+              return hub.network.botApi(token);
+            },
+          ),
+        );
+        addTearDown(controller.dispose);
+        await controller.enableTelegramCarrier(first.token);
+        await connected(controller);
+        expect(opens, 2);
+        final prior = controller.telegramChannel!;
+        final policy = controller.identity!.connectivity;
+        await controller.updateGlobalConnectivity(
+          policy.copyWith(onlineEnabled: false),
+        );
+        expect(prior.state, TelegramCarrierState.stopped);
+        expect(opens, 2);
+        await controller.updateGlobalConnectivity(policy);
+        await connected(controller);
+        expect(opens, 3);
+        expect(first.pollers, 1);
+        await controller.enableTelegramCarrier(other.token);
+        await connected(controller);
+        final budget = controller.limiterForTesting(TransportKind.telegram)!;
+        expect(first.pollers, 0);
+        expect(other.pollers, 1);
+        prior.onRateLimited!(const Duration(seconds: 60));
+        expect(budget.isResting, isFalse);
+        controller.telegramChannel!.onRateLimited!(const Duration(seconds: 60));
+        expect(budget.isResting, isTrue);
+      },
+    );
 
     test('two contacts talk through their Telegram bots', () async {
       final hub = FakeTelegramBots();

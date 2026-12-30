@@ -429,7 +429,7 @@ extension OwnDeviceSyncController on MessengerController {
     }
     final policy = ownDeviceSyncPolicy;
     final conditions = _syncConditions;
-    final history = policy.permitFor(SyncTraffic.bulk, conditions);
+    final history = _historySyncPermission;
     final rate = _quotaRate(false);
     final sample = _now();
     return OwnSyncStatus(
@@ -1989,18 +1989,97 @@ extension OwnDeviceSyncController on MessengerController {
   bool get _syncMessagesAllowed =>
       identity?.connectivity.ownDeviceSync.allows(SyncCategory.messages) == true;
 
+  // Retry copies reuse their immutable payload. Keep only its decoded slot
+  // while that payload is live, never a body or an authorization decision.
+  static final _deliverySlots = Expando<SyncQueueSlot>();
+  static final _receivedSingletons = Expando<bool>();
+
+  bool _isReceivedSingleton(PendingAckDelivery entry) {
+    final payload = entry.payload;
+    if (payload == null) return false;
+    const head = '{"events":[{"type":"';
+    final text = payload.plaintext;
+    if (text.startsWith(head) && !text.startsWith('${head}rx"')) return false;
+    // Imported payloads can wrap several events or contain an unrelated
+    // nested rx field. Only a singleton can be retired under the rx limit.
+    return _receivedSingletons[payload] ??=
+        MessengerController._queuedSyncEvent(entry)?['type'] == 'rx';
+  }
+
+  bool _enqueueReplayedControl(PendingAckDelivery entry) {
+    if (entry.kind == PendingAckKind.accountSync && _isReceivedSingleton(entry)) {
+      return _enqueueReceived(entry, replay: true);
+    }
+    _enqueuePendingAckDelivery(entry);
+    return true;
+  }
+
+  bool _enqueueReceived(PendingAckDelivery entry, {bool replay = false}) {
+    final payload = entry.payload!;
+    final original = _snapshot.pendingAckDeliveries;
+    final queued = <PendingAckDelivery>[];
+    var before = -1;
+    for (var i = 0; i < original.length; i++) {
+      final row = original[i];
+      if (row.targetDeviceId != entry.targetDeviceId ||
+          row.kind != PendingAckKind.accountSync) {
+        continue;
+      }
+      if (replay && row.acknowledgedMessageId == entry.acknowledgedMessageId) {
+        return false;
+      }
+      if (!_isReceivedSingleton(row)) continue;
+      if (replay && before < 0 &&
+          !row.payload!.createdAt.isBefore(payload.createdAt)) {
+        before = i;
+      }
+      queued.add(row);
+    }
+    final keep = SyncOutbox.keepReceived(
+      count: queued.length,
+      incoming: payload.plaintext.length,
+      capacity: MessengerController.maxQueuedReceived,
+      characters: MessengerController._maxQueuedReceivedChars,
+      lengthAt: (i) => queued[i].payload!.plaintext.length,
+      replay: replay,
+    );
+    if (keep == null) return false;
+    if (keep < queued.length) {
+      _retireSyncRows(
+        original,
+        Set<PendingAckDelivery>.identity()
+          ..addAll(queued.take(queued.length - keep)),
+      );
+    }
+    // Keep the payload as a weak key so retries never reparse its body.
+    _receivedSingletons[payload] = true;
+    _enqueuePendingAckDelivery(entry);
+    if (before >= 0) {
+      // Replays neither evict nor replace a pending row. Restore the old
+      // position after enrollment in the live retry pass, so a later
+      // admission cannot displace a newer message in favor of a replay.
+      _snapshot = _snapshot.copyWith(
+        pendingAckDeliveries: List.of(original)..insert(before, entry),
+      );
+    }
+    return true;
+  }
+
   SyncQueueSlot _deliverySlot(PendingAckDelivery entry) {
-    final text = entry.payload?.plaintext;
+    final payload = entry.payload;
+    if (payload == null) return SyncOutbox.slot(null);
+    final text = payload.plaintext;
     // Sent and received message bodies can be large. They already have
     // the same priority and unique slot as opaque historical deliveries.
-    if (text == null ||
-        text.startsWith('{"events":[{"type":"sent",') ||
+    if (text.startsWith('{"events":[{"type":"sent",') ||
         text.startsWith('{"events":[{"type":"rx",')) {
       return SyncOutbox.slot(null);
     }
+    final cached = _deliverySlots[payload];
+    if (cached != null) return cached;
     Map<String, dynamic>? single;
     MessengerController._queuedSyncEvent(entry, onSingle: (row) => single = row);
-    return SyncOutbox.slot(single);
+    return _deliverySlots[payload] = SyncOutbox.slot(single);
   }
 
   void _makeSyncRoom(String peer, SyncQueueKey? key, {bool enforceLimit = true}) {
@@ -2026,11 +2105,10 @@ extension OwnDeviceSyncController on MessengerController {
     const capacity = MessengerController._maxQueuedSyncEvents;
     final full = enforceLimit && original.length >= capacity;
     if (!full && key == null) return;
-    final order = <({int priority, int time, int index})>[];
+    final positions = <int>[];
     Set<PendingAckDelivery>? retired;
     void retire(PendingAckDelivery entry) {
       (retired ??= Set.identity()).add(entry);
-      _invalidateSyncEntry(entry);
     }
 
     for (var i = 0; i < original.length; i++) {
@@ -2038,32 +2116,40 @@ extension OwnDeviceSyncController on MessengerController {
       if (row.targetDeviceId != peer || row.kind != PendingAckKind.accountSync) {
         continue;
       }
-      if (!full && !candidate(row)) continue;
-      final slot = _deliverySlot(row);
-      if (key != null && slot.key == key) {
+      if (key != null && candidate(row) && _deliverySlot(row).key == key) {
         retire(row);
       } else if (full) {
-        order.add((
-          priority: slot.priority,
-          time: (row.payload?.createdAt ?? row.lastAttemptedAt).microsecondsSinceEpoch,
-          index: i,
-        ));
+        positions.add(i);
       }
     }
-    final excess = order.length - capacity + 1;
-    if (excess > 0) {
-      order.sort((a, b) {
-        final rank = a.priority.compareTo(b.priority);
-        if (rank != 0) return rank;
-        final age = a.time.compareTo(b.time);
-        return age != 0 ? age : a.index.compareTo(b.index);
-      });
-      for (final item in order.take(excess)) {
-        retire(original[item.index]);
+    // A large queue shared by several peers need not decode a single
+    // envelope when this peer still has a free slot.
+    if (positions.length >= capacity) {
+      final remove = SyncOutbox.retire(
+        positions,
+        capacity,
+        priority: (i) => _deliverySlot(original[i]).priority,
+        createdAt: (i) {
+          final row = original[i];
+          return (row.payload?.createdAt ?? row.lastAttemptedAt).microsecondsSinceEpoch;
+        },
+      );
+      for (final i in remove) {
+        retire(original[i]);
       }
     }
     final dropped = retired;
-    if (dropped == null) return;
+    if (dropped != null) _retireSyncRows(original, dropped);
+  }
+
+  void _retireSyncRows(
+    List<PendingAckDelivery> original,
+    Set<PendingAckDelivery> dropped,
+  ) {
+    for (final row in dropped) {
+      _invalidateSyncEntry(row);
+      _receiptDiagnostics?.clear(MessengerController._receiptKey(row));
+    }
     _snapshot = _snapshot.copyWith(
       pendingAckDeliveries: [
         for (final row in original)

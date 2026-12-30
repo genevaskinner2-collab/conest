@@ -78,6 +78,50 @@ Map<BlockSource, int> _fetch(
 }
 
 void main() {
+  for (final native in [true, false]) {
+    test('a paused relay keeps its live lease but admits no work native=$native',
+        () {
+      const store = BlockSource.relayBlob('server');
+      var now = DateTime.utc(2026);
+      final set = BlockSourceSet(
+        primary: _sender,
+        blockBytes: _block,
+        now: () => now,
+        useNativePlanner: native,
+      )
+        ..add(store)
+        ..begin(0, store)
+        ..begin(1, _sender);
+      final lease = set.claimProvider(0, store)!;
+      final before = set.planWindow();
+      expect(set.choose(2, held: {_sender}), store);
+      expect(
+        set.updateRelayAvailability(store.id, allowed: true, draining: true),
+        isEmpty,
+      );
+      expect(lease.current, isTrue);
+      expect(set.choose(2, held: {_sender}), isNull);
+      expect(before(2), _sender);
+      expect(set.planWindow()(2), _sender);
+      expect(set.choose(1), isNull);
+      now = now.add(const Duration(seconds: 10));
+      expect(set.takeHedges().where((e) => e.$2 == store), isEmpty);
+      expect(set.delivered(0, store), isTrue);
+      expect(lease.current, isFalse);
+      expect(set.choose(3, held: {_sender}), isNull);
+      set.updateRelayAvailability(store.id, allowed: true);
+      expect(set.choose(3, held: {_sender}), store);
+      set.begin(3, store);
+      final renewed = set.claimProvider(3, store)!;
+      set.updateRelayAvailability(store.id, allowed: true, draining: true);
+      expect(set.updateRelayAvailability(store.id, allowed: false), [3]);
+      expect(renewed.current, isFalse);
+      expect(set.wasDropped(store), isFalse);
+      set.updateRelayAvailability(store.id, allowed: true);
+      expect(set.choose(3, held: {_sender}), store);
+    });
+  }
+
   test(
     'a missed deadline hedges the old block without demoting a proven peer',
     () {

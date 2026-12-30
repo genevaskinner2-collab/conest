@@ -64,7 +64,7 @@ extension VaultCarrierInstances on VaultSnapshot {
     );
   }
 
-  /// Compare only fields that bind a running radio or relay connection.
+  /// Compare only fields that bind a running radio, relay or bot connection.
   /// A fresh vault decode gives lists and radio maps new object identities.
   ({int retire, int preferences}) _localBindings(VaultSnapshot next) {
     var presence = 0;
@@ -82,6 +82,31 @@ extension VaultCarrierInstances on VaultSnapshot {
         continue;
       }
       bool changed(String field) => before[field] != after[field];
+      if (kind == TransportKind.telegram) {
+        final a = TelegramBotConfig.fromJson(before);
+        final b = TelegramBotConfig.fromJson(after);
+        if (a == null ||
+            b == null ||
+            a.botId != b.botId ||
+            a.token != b.token) {
+          principal |= bit;
+        }
+        if (a?.username != b?.username) endpoint |= bit;
+        continue;
+      }
+      if (kind == TransportKind.discord) {
+        final a = DiscordBotConfig.fromJson(before);
+        final b = DiscordBotConfig.fromJson(after);
+        if (a == null ||
+            b == null ||
+            a.botId != b.botId ||
+            a.username != b.username ||
+            a.token != b.token) {
+          principal |= bit;
+        }
+        if (a?.channelId != b?.channelId) endpoint |= bit;
+        continue;
+      }
       if (kind == TransportKind.bitchat) {
         // This flat record also owns visibility, direct chat and gateway
         // settings. A restored hidden profile must never keep advertising.
@@ -134,6 +159,7 @@ extension VaultCarrierInstances on VaultSnapshot {
       }
     }
     return MeshOwner.localBindings(
+      includeBots: true,
       presence: presence,
       principal: principal,
       endpoint: endpoint,
@@ -166,20 +192,25 @@ const _localCarriers = [
   (TransportKind.nostr, 8),
   (TransportKind.bitchat, 16),
   (TransportKind.tor, 32),
+  (TransportKind.telegram, 64),
+  (TransportKind.discord, 128),
 ];
 
 /// One book per local installation. A registration is short-lived, but a
 /// provider's wait applies after the same account reconnects. Only opaque,
 /// local slot keys reach the limiter. No address goes in a route identifier.
 final class _CarrierBudgets {
-  final _book = LimiterBook();
+  // XMPP, Matrix, mail and both bot networks can retain a bounded history.
+  // Keep room for one default slot per kind, including unconfigured adapters.
+  final _book = LimiterBook(
+    maxLimiters: MeshOwner.capacity * 5 + TransportKind.values.length,
+  );
   final _managed = Expando<bool>();
   final _recent = <TransportInstanceKey, Map<String, String>>{};
   int _next = 0;
 
-  // Three account-backed networks, plus one slot for each remaining
-  // legacy kind. Stay within LimiterBook's bound without evicting another
-  // network's active adapter when the user changes accounts repeatedly.
+  // Recycle idle entries within this network so changing accounts cannot
+  // evict another network's active adapter.
   int _slot(Map<String, String> keys, bool sameOwner) {
     var outstanding = 0;
     var waiting = 0;
@@ -212,7 +243,17 @@ final class _CarrierBudgets {
 
   String? _key(VaultSnapshot snapshot, TransportKind kind, bool create) {
     final instance = snapshot.carrierInstance(kind);
-    final owner = snapshot._carrierOwner(kind);
+    // Bot account waits span token rotations, renames and channel moves.
+    // A bot ID is a private budget key only, never a private holder grant.
+    final owner = switch (kind) {
+      TransportKind.telegram => TelegramBotConfig.fromJson(
+        snapshot.carrierAccounts[kind.name],
+      )?.botId.toString(),
+      TransportKind.discord => DiscordBotConfig.fromJson(
+        snapshot.carrierAccounts[kind.name],
+      )?.botId,
+      _ => snapshot._carrierOwner(kind),
+    };
     if (instance == null || owner == null) {
       return defaultTransportInstance(kind).$2;
     }
@@ -339,8 +380,6 @@ extension _PrivateCarrierInstances on MessengerController {
       _carrierKeys.clear();
       _carrierRefreshAskedAt.clear();
       _carrierRefreshAskedDigest.clear();
-      _discordChannel = null;
-      _telegramChannel = null;
     } else {
       final local = _snapshot._localBindings(retaining);
       for (final (kind, bit) in _localCarriers) {
@@ -372,6 +411,12 @@ extension _PrivateCarrierInstances on MessengerController {
       }
     }
 
+    if (replace || changes.contains(TransportKind.discord)) {
+      _discordChannel = null;
+    }
+    if (replace || changes.contains(TransportKind.telegram)) {
+      _telegramChannel = null;
+    }
     if (replace || changes.contains(TransportKind.tor)) {
       _torChannel = null;
       _loggedTorError = null;

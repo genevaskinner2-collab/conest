@@ -100,6 +100,201 @@ void main() {
     channel = hub.addChannel(members: [aliceBot, bobBot]);
   });
 
+  for (final restart in [false, true]) {
+    test(
+      'stopped Discord bot retires a delayed retry and queued send, restart=$restart',
+      () async {
+        final paused = Completer<void>();
+        final release = Completer<void>();
+        var attempts = 0;
+        final bot = DiscordCarrierChannel(
+          config: DiscordBotConfig(
+            token: bobBot.token,
+            botId: bobBot.id,
+            username: 'b',
+            channelId: channel,
+          ),
+          api: _PostApi(hub.network.api(bobBot.token, DiscordAuth.bot), () {
+            if (++attempts == 1) {
+              throw const DiscordException(
+                '/messages',
+                429,
+                'wait',
+                retryAfter: 3,
+              );
+            }
+          }),
+          onFrame: (_, _) {},
+          pollInterval: const Duration(milliseconds: 20),
+          sendSpacing: Duration.zero,
+          wait: (delay) {
+            if (delay == const Duration(seconds: 3)) {
+              paused.complete();
+              return release.future;
+            }
+            return Future<void>.delayed(delay);
+          },
+        )..start();
+        addTearDown(bot.stop);
+        Future<bool> send() => bot
+            .sendFrame('${aliceBot.id}|$channel', Uint8List(3))
+            .then((_) => true, onError: (_) => false);
+        final one = send();
+        final two = send();
+        await paused.future;
+        await bot.stop();
+        if (restart) bot.start();
+        release.complete();
+        expect(await Future.wait([one, two]), [false, false]);
+        expect(attempts, 1);
+        expect(bobBot.sent, isEmpty);
+        if (restart) {
+          expect(await send(), isTrue);
+          expect(attempts, 2);
+        }
+      },
+    );
+  }
+
+  test(
+    'a Discord poll failure from before a restart cannot disable the next run',
+    () async {
+      final previous = Completer<void>();
+      var first = true;
+      hub.hold = (method, path) async {
+        if (method == 'GET' && first) {
+          first = false;
+          await previous.future;
+          throw const DiscordException('/messages', 403, 'old permission');
+        }
+      };
+      final side = _Side(hub, bobBot, channel);
+      side.channel.start();
+      addTearDown(side.channel.stop);
+      await until(() => !first);
+      await side.channel.stop();
+      side.channel.start();
+      await until(() => side.channel.state == DiscordCarrierState.connected);
+      previous.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(side.channel.state, DiscordCarrierState.connected);
+      expect(side.channel.lastError, isNull);
+    },
+  );
+
+  test(
+    'stopping Discord inside a frame callback retires the rest of the same batch',
+    () async {
+      final delivered = <int>[];
+      late final DiscordCarrierChannel bot;
+      bot = DiscordCarrierChannel(
+        config: DiscordBotConfig(
+          token: bobBot.token,
+          botId: bobBot.id,
+          username: 'b',
+          channelId: channel,
+        ),
+        api: hub.network.api(bobBot.token, DiscordAuth.bot),
+        onFrame: (_, frame) {
+          delivered.add(frame.single);
+          unawaited(bot.stop());
+        },
+        pollInterval: const Duration(milliseconds: 10),
+        sendSpacing: Duration.zero,
+      )..start();
+      addTearDown(bot.stop);
+      await until(() => bot.state == DiscordCarrierState.connected);
+      for (final value in [1, 2, 3]) {
+        hub.post(
+          channel,
+          aliceBot,
+          '<@${bobBot.id}> ${base64.encode([value])}',
+        );
+      }
+      await until(() => delivered.isNotEmpty);
+      expect(delivered, [1]);
+      expect(bot.state, DiscordCarrierState.stopped);
+    },
+  );
+
+  test('Discord opens a fresh API each run and releases stuck sends', () async {
+    final oldPost = Completer<void>();
+    var opens = 0;
+    var closes = 0;
+    var posts = 0;
+    final bot = DiscordCarrierChannel(
+      config: DiscordBotConfig(
+        token: bobBot.token,
+        botId: bobBot.id,
+        username: 'b',
+        channelId: channel,
+      ),
+      network: DiscordNetwork(
+        api: (token, auth) {
+          expect(token, bobBot.token);
+          expect(auth, DiscordAuth.bot);
+          opens++;
+          return _PostApi(
+            hub.network.api(token, auth),
+            () => posts++,
+            hang: opens == 1 ? oldPost.future : null,
+            onClose: () => closes++,
+          );
+        },
+      ),
+      onFrame: (_, _) {},
+      sendSpacing: Duration.zero,
+    );
+    addTearDown(bot.stop);
+    Future<bool> send() => bot
+        .sendFrame('${aliceBot.id}|$channel', Uint8List(3))
+        .then((_) => true, onError: (_) => false);
+    expect(opens, 0);
+    bot.start();
+    bot.start();
+    expect(opens, 1);
+    final active = send();
+    final queued = send();
+    await until(() => posts == 1);
+    await bot.stop();
+    expect(closes, 1);
+    expect(
+      await Future.wait([active, queued]).timeout(const Duration(seconds: 1)),
+      [false, false],
+    );
+    bot.start();
+    expect(opens, 2);
+    expect(await send(), isTrue);
+    oldPost.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(posts, 2);
+    expect(bobBot.sent, hasLength(1));
+    expect(bot.state, DiscordCarrierState.connected);
+    await bot.stop();
+    expect(closes, 2);
+  });
+
+  test('retired Discord setup cannot begin the next channel check', () async {
+    var current = true;
+    final oldReply = Completer<void>();
+    hub.hold = (method, path) => oldReply.future;
+    final result = checkDiscordBot(
+      bobBot.token,
+      channel,
+      hub.network,
+      current: () => current,
+    );
+    await until(() => hub.calls.isNotEmpty);
+    current = false;
+    oldReply.complete();
+    await expectLater(result, throwsStateError);
+    await expectLater(
+      checkDiscordBot(bobBot.token, channel, hub.network, current: () => false),
+      throwsStateError,
+    );
+    expect(hub.calls, ['bot GET /users/@me']);
+  });
+
   test('a frame goes from one bot to the other and arrives intact', () async {
     final alice = _Side(hub, aliceBot, channel);
     final bob = _Side(hub, bobBot, channel);
@@ -632,9 +827,10 @@ class _CountingApi implements DiscordApi {
 
 /// Throws from [onPost] before each message post goes through.
 class _PostApi implements DiscordApi {
-  _PostApi(this.inner, this.onPost, {this.hang});
+  _PostApi(this.inner, this.onPost, {this.hang, this.onClose});
   final DiscordApi inner;
   final void Function() onPost;
+  final void Function()? onClose;
 
   /// When set, a post waits for it, then fails (a route that answers
   /// nothing).
@@ -658,5 +854,8 @@ class _PostApi implements DiscordApi {
   }
 
   @override
-  void close() => inner.close();
+  void close() {
+    onClose?.call();
+    inner.close();
+  }
 }

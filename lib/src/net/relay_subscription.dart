@@ -9,6 +9,7 @@ Stream<T> relaySubscription<T>({
 }) {
   late final StreamController<T> controller;
   StreamSubscription<T>? inner;
+  var attaching = false;
   Timer? beat;
   bool current() => controller.hasListener && !controller.isClosed;
 
@@ -22,6 +23,9 @@ Stream<T> relaySubscription<T>({
     onResume: () => inner?.resume(),
     onCancel: () async {
       beat?.cancel();
+      // The producer can synchronously retire this slot from onListen,
+      // before listen() has returned the subscription to cancel.
+      if (attaching) await Future<void>.value();
       await inner?.cancel();
     },
     onListen: () async {
@@ -32,13 +36,20 @@ Stream<T> relaySubscription<T>({
           done();
           return;
         }
-        inner = batches.listen(
-          controller.add,
-          onError: controller.addError,
-          onDone: done,
-        );
+        attaching = true;
+        try {
+          inner = batches.listen(
+            controller.add,
+            onError: controller.addError,
+            onDone: done,
+          );
+        } finally {
+          attaching = false;
+        }
+        if (!current()) return;
         // A pause during asynchronous setup had no inner stream to pause.
         if (controller.isPaused) inner!.pause();
+        if (!current()) return;
         beat = Timer.periodic(heartbeat, (_) {
           if (current() && !controller.isPaused) controller.add(pulse);
         });

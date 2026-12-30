@@ -6,6 +6,65 @@ const MAX_SEALED_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_IN_FLIGHT: u64 = 8;
 const MAX_ATTEMPT_MS: u64 = 60_000;
 
+/// Renewal of a read window, separate from the health of its live leases.
+/// A server-wide pause prevents new reads through every alias. The timer
+/// is useful only if the grant can still be valid when the pause ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i64)]
+pub enum ReadWindow {
+    Withdraw,
+    Ready,
+    Wait,
+    Drain,
+    DrainAndWait,
+}
+
+pub fn read_window(
+    authorized: bool,
+    pending: bool,
+    remaining_ms: Option<i64>,
+    pause_us: u64,
+) -> ReadWindow {
+    use ReadWindow::*;
+    if !authorized || remaining_ms.is_some_and(|remaining| remaining <= 0) {
+        return Withdraw;
+    }
+    if pause_us == 0 {
+        return Ready;
+    }
+    // BlockWakeups rounds the deadline up to whole milliseconds.
+    let recheck = remaining_ms.is_none_or(|ms| pause_us.div_ceil(1000) < ms as u64);
+    match (pending, recheck) {
+        (false, false) => Withdraw,
+        (false, true) => Wait,
+        (true, false) => Drain,
+        (true, true) => DrainAndWait,
+    }
+}
+
+#[test]
+fn a_pause_drains_only_current_reads_and_never_renews_a_dead_grant() {
+    use ReadWindow::*;
+    for pending in [false, true] {
+        for remaining in [None, Some(-1), Some(0), Some(100)] {
+            assert_eq!(read_window(false, pending, remaining, 1), Withdraw);
+            assert_eq!(read_window(false, pending, remaining, 0), Withdraw);
+        }
+        assert_eq!(read_window(true, pending, Some(-1), 0), Withdraw);
+        assert_eq!(read_window(true, pending, Some(0), 1), Withdraw);
+        assert_eq!(read_window(true, pending, None, 0), Ready);
+        assert_eq!(read_window(true, pending, Some(1), 0), Ready);
+        let retry = if pending { DrainAndWait } else { Wait };
+        let no_retry = if pending { Drain } else { Withdraw };
+        assert_eq!(read_window(true, pending, None, 1), retry);
+        assert_eq!(read_window(true, pending, Some(2), 1000), retry);
+        assert_eq!(read_window(true, pending, Some(2), 1001), no_retry);
+        assert_eq!(read_window(true, pending, Some(2), 2000), no_retry);
+        assert_eq!(read_window(true, pending, Some(2), u64::MAX), no_retry);
+        assert_eq!(read_window(true, pending, Some(i64::MAX), u64::MAX), retry);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i64)]
 pub enum Registration {

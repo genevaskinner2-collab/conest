@@ -69,22 +69,46 @@ extension _ConversationDelivery on MessengerController {
       }
     }
     if (changed != null || !immutable) {
-      final next = _OwnedChatHistory(changed ?? List<ChatMessage>.of(before));
-      if (immutable && replaced >= 0) {
-        _deliveryCounts.replaced(before, next, replaced);
-      }
-      final conversations = List<ConversationRecord>.of(
-        _snapshot.conversations,
+      _publishReceiptRows(
+        index,
+        current,
+        changed ?? List<ChatMessage>.of(before),
+        immutable: immutable,
+        replaced: replaced,
       );
-      conversations[index] = current.copyWith(messages: next);
-      if (immutable) {
-        _historyIds.receipted(before, next);
-        _historyTimes.receipted(before, next);
-        _chatPreviews.receipted(current, conversations[index], replaced);
-      }
-      _snapshot = _snapshot.copyWith(conversations: conversations);
     }
     _markConversationMutationForBatch();
+  }
+
+  void _publishReceiptRows(
+    int index,
+    ConversationRecord current,
+    List<ChatMessage> changed, {
+    required bool immutable,
+    int replaced = -1,
+    Map<int, ChatMessage>? batch,
+  }) {
+    final before = current.messages;
+    final next = _OwnedChatHistory(changed);
+    if (batch != null) {
+      _deliveryCounts.replacedMany(before, next, batch);
+      // Only a patch to the displayed last row can change the preview.
+      final last = _chatPreviews[current]?.last;
+      replaced = batch.keys.firstWhere(
+        (i) => identical(before[i], last),
+        orElse: () => batch.keys.first,
+      );
+    } else if (immutable && replaced >= 0) {
+      _deliveryCounts.replaced(before, next, replaced);
+    }
+    final conversations = List<ConversationRecord>.of(_snapshot.conversations);
+    conversations[index] = current.copyWith(messages: next);
+    if (immutable) {
+      _historyIds.receipted(before, next);
+      _historyTimes.receipted(before, next);
+      _chatPreviews.receipted(current, conversations[index], replaced);
+    }
+    _snapshot = _snapshot.copyWith(conversations: conversations);
   }
 
   void _updateMessageState(

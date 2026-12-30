@@ -34,55 +34,28 @@ extension _ConversationDispatch on MessengerController {
           failure != null &&
           _now().difference(failure.restedAt) <
               MessengerController._receiptFailureRest;
-      // New obligations only: one that was tried (and failed) waits for the
-      // retry loop, which marks it due.
-      final fresh = _snapshot.pendingAckDeliveries
-          .where((entry) {
-            if (entry.targetDeviceId != targetDeviceId ||
-                entry.conversationId != conversationId) {
-              return false;
-            }
-            if (entry.kind != PendingAckKind.delivered &&
-                entry.kind != PendingAckKind.read) {
-              return false;
-            }
-            if (groupFilesOnly &&
-                (entry.kind != PendingAckKind.delivered ||
-                    _groupFileSessions[entry.acknowledgedMessageId]
-                            ?.event
-                            .groupId !=
-                        conversationId)) {
-              return false;
-            }
-            final key = MessengerController._receiptKey(entry);
-            final due = _receiptRetryDue.contains(key);
-            if (resting && !due && failure.recoveryKey != key) {
-              // This conversation's worker may finish before a different
-              // conversation successfully probes the same peer.
-              if (entry.attempts <= 1 &&
-                  !entry.requiresPeerUpdate &&
-                  failure.deferredChats.length <
-                      MessengerController._receiptSendsPerPass) {
-                failure.deferredChats.add(conversationId);
-              }
-              receiptTrace?.rest(
-                key,
-                failure,
-                MessengerController._receiptFailureRest -
-                    _now().difference(failure.restedAt),
-              );
-            }
-            return (due ||
-                    (entry.attempts <= 1 && !resting) ||
-                    (resting && failure.recoveryKey == key)) &&
-                !entry.requiresPeerUpdate &&
-                !_receiptsInFlight.contains(key) &&
-                !skipped.contains(key);
-          })
-          .toList(growable: false);
-      if (fresh.isEmpty) break;
-      // The contact as it is now, before every send: it may have been
-      // removed or have a new key since the last one.
+      if (!current()) return;
+      final source = _snapshot;
+      final scoped = <PendingAckDelivery>[];
+      for (final entry in source.pendingAckDeliveries) {
+        if (entry.targetDeviceId != targetDeviceId ||
+            entry.conversationId != conversationId ||
+            entry.kind.carriesEnvelope) {
+          continue;
+        }
+        if (groupFilesOnly &&
+            (entry.kind != PendingAckKind.delivered ||
+                _groupFileSessions[entry.acknowledgedMessageId]
+                        ?.event
+                        .groupId !=
+                    conversationId)) {
+          continue;
+        }
+        scoped.add(entry);
+      }
+      if (scoped.isEmpty) break;
+      // Resolve the current contact before each send. Removed or blocked
+      // contacts need all eligible entries to clear or hold, never a send.
       final group = _groupById(conversationId);
       final contact = group == null
           ? _contactByDeviceId(targetDeviceId)
@@ -90,8 +63,74 @@ extension _ConversationDispatch on MessengerController {
                 group.hasActiveMember(targetDeviceId)
           ? _groupMemberContact(group, targetDeviceId)
           : null;
+      final all =
+          contact == null ||
+          contact.isArchived ||
+          contact.pendingVerification ||
+          !contact.canSendOutbound;
+      // A fresh pass usually has no retry tickets or concurrent sends.
+      // Avoid encoding every queue key when there is nothing to compare.
+      final checkKeys =
+          _receiptRetryDue.isNotEmpty ||
+          _receiptsInFlight.isNotEmpty ||
+          skipped.isNotEmpty ||
+          (resting && failure.recoveryKey != null);
+      final unit = ReceiptCore.next(
+        scoped,
+        urgentKeys: all || _urgentReceiptKeys.isEmpty
+            ? const {}
+            : {
+                for (final key in _urgentReceiptKeys)
+                  if (key.$1 == targetDeviceId && key.$2 == conversationId)
+                    '$targetDeviceId|${key.$3}',
+              },
+        batched:
+            contact?.featureCapabilities.contains(
+              ApplicationCapability.batchedAcksV1,
+            ) ??
+            false,
+        batchLimit: MessengerController.receiptBatchLimit,
+        pass: (
+          resting: resting,
+          all: all,
+          status: (entry) {
+            if (!checkKeys) return (due: false, recovery: false, held: false);
+            final key = MessengerController._receiptKey(entry);
+            return (
+              due: _receiptRetryDue.contains(key),
+              recovery: resting && failure.recoveryKey == key,
+              held: _receiptsInFlight.contains(key) || skipped.contains(key),
+            );
+          },
+          onRest: (entry, defer) {
+            if (failure == null) return;
+            if (defer &&
+                failure.deferredChats.length <
+                    MessengerController._receiptSendsPerPass) {
+              failure.deferredChats.add(conversationId);
+            }
+            receiptTrace?.rest(
+              MessengerController._receiptKey(entry),
+              failure,
+              MessengerController._receiptFailureRest -
+                  _now().difference(failure.restedAt),
+            );
+          },
+        ),
+      );
+      if (!current()) return;
+      if (!identical(
+            source.pendingAckDeliveries,
+            _snapshot.pendingAckDeliveries,
+          ) ||
+          !identical(source.groups, _snapshot.groups) ||
+          !identical(source.contacts, _snapshot.contacts) ||
+          !identical(failure, _receiptFailedAt[targetDeviceId])) {
+        continue;
+      }
+      if (unit.isEmpty) break;
       if (contact == null || contact.isArchived) {
-        for (final entry in fresh) {
+        for (final entry in unit) {
           _clearPendingAckDelivery(
             targetDeviceId: entry.targetDeviceId,
             acknowledgedMessageId: entry.acknowledgedMessageId,
@@ -101,29 +140,7 @@ extension _ConversationDispatch on MessengerController {
         }
         continue;
       }
-      if (contact.pendingVerification || !contact.canSendOutbound) {
-        // Held until the contact is confirmed (see the retry loop).
-        skipped.addAll(fresh.map(MessengerController._receiptKey));
-        continue;
-      }
-      final unit = ReceiptCore.next(
-        fresh,
-        urgentKeys: _urgentReceiptKeys.isEmpty
-            ? const {}
-            : {
-                for (final entry in fresh)
-                  if (_urgentReceiptKeys.contains(_arrivalKey(entry)))
-                    '${entry.targetDeviceId}|${entry.acknowledgedMessageId}',
-              },
-        batched: contact.featureCapabilities.contains(
-          ApplicationCapability.batchedAcksV1,
-        ),
-        batchLimit: MessengerController.receiptBatchLimit,
-      );
-      if (unit.isEmpty) {
-        skipped.addAll(fresh.map(MessengerController._receiptKey));
-        continue;
-      }
+      if (all) break;
       final unitKeys = unit
           .map(MessengerController._receiptKey)
           .toList(growable: false);

@@ -121,6 +121,9 @@ class MatrixTimelineItem {
   /// Changes whenever visible message content is replaced or redacted.
   int get contentRevision => _contentRevision;
   int _contentRevision = 0;
+  // Signed positions never move, including while a whole page of older
+  // messages is being assembled before its single insertion.
+  int _position = 0;
 
   /// Reaction key → senders.
   final Map<String, Set<String>> reactions = {};
@@ -148,6 +151,7 @@ class MatrixTimeline {
   int get oldestPosition => -_prepended;
   int get newestPosition => _items.length - _prepended - 1;
   MatrixTimelineItem atPosition(int position) => _items[position + _prepended];
+  int? positionOf(String eventId) => _byId[eventId]?._position;
 
   /// Existing searchable fields changed, independently of newly added rows.
   int get searchRevision => _searchRevision;
@@ -389,6 +393,9 @@ class MatrixTimeline {
       return;
     }
     _byId[eventId] = item;
+    item._position = older
+        ? -_prepended - (appendTo?.length ?? 0) - 1
+        : _items.length - _prepended;
     if (item.kind == MatrixItemKind.membership) _membershipLayout ??= Object();
     if (appendTo == null) {
       _items.insert(0, item);

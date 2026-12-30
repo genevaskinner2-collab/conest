@@ -190,11 +190,26 @@ pub fn local_sessions(
     preferences: u8,
     cursor: u8,
 ) -> Option<(u8, u8)> {
-    if presence | principal > 63
-        || endpoint & !0b000111 != 0
-        || network & !0b101100 != 0
-        || preferences & !0b000011 != 0
-        || cursor & !0b001000 != 0
+    if presence | principal | endpoint > 63 {
+        return None;
+    }
+    carrier_sessions(presence, principal, endpoint, network, preferences, cursor)
+}
+
+/// Telegram and Discord occupy bits six and seven. A changed bot login
+/// or destination retires just that bot, independently of the radio bits.
+pub fn carrier_sessions(
+    presence: u8,
+    principal: u8,
+    endpoint: u8,
+    network: u8,
+    preferences: u8,
+    cursor: u8,
+) -> Option<(u8, u8)> {
+    if endpoint & !0b1100_0111 != 0
+        || network & !0b0010_1100 != 0
+        || preferences & !0b0000_0011 != 0
+        || cursor & !0b0000_1000 != 0
     {
         return None;
     }
@@ -604,6 +619,20 @@ impl FrameWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_owners_and_destinations_retire_only_the_changed_sessions() {
+        let sessions = carrier_sessions;
+        assert_eq!(sessions(0, 64, 128, 0, 3, 8), Some((192, 3)));
+        assert_eq!(sessions(128, 16, 1, 32, 3, 8), Some((177, 2)));
+        assert_eq!(sessions(0, 128, 64, 8, 3, 8), Some((200, 3)));
+        assert_eq!(sessions(0, 0, 8, 0, 3, 8), None);
+        assert_eq!(sessions(0, 0, 0, 64, 3, 8), None);
+        assert_eq!(sessions(0, 0, 0, 0, 128, 8), None);
+        assert_eq!(sessions(0, 0, 0, 0, 3, 64), None);
+        assert_eq!(local_sessions(0, 0, 64, 0, 3, 8), None);
+        assert_eq!(local_bindings(0, 0, 128, 0, 3, 8), None);
+    }
 
     #[test]
     fn local_sessions_separate_bluetooth_and_tor_from_radios() {

@@ -14,6 +14,7 @@ import 'posix_permissions.dart';
 part 'matrix_accounts.dart';
 part 'matrix_draft.dart';
 part 'matrix_notifications.dart';
+part 'matrix_pins.dart';
 part 'matrix_roster.dart';
 part 'matrix_recent.dart';
 part 'matrix_typing_share.dart';
@@ -545,6 +546,8 @@ class MatrixClientService extends ChangeNotifier {
   bool _directHandoffs = false;
   bool _reviewedLeave = false;
   bool _roomMembers = false;
+  bool _roomPins = false;
+  final _pinViews = <MatrixRoomPins>{};
   bool _recentHistory = false;
   ({String roomId, Object ticket})? _openHistory;
   bool get canLeaveRoom => _reviewedLeave && sessionIncarnation != null;
@@ -912,6 +915,7 @@ class MatrixClientService extends ChangeNotifier {
       _directHandoffs = started['directHandoffs'] == 1;
       _reviewedLeave = started['reviewedLeave'] == 1;
       _roomMembers = started['roomMembers'] == 1;
+      _roomPins = started['roomPins'] == 1;
       _recentHistory = started['recentHistory'] == 1;
       _privateRooms = started['privateRooms'] == 1;
       _localDrafts = started['localDrafts'] == 1;
@@ -1029,6 +1033,8 @@ class MatrixClientService extends ChangeNotifier {
     _directHandoffs = false;
     _reviewedLeave = false;
     _roomMembers = false;
+    _roomPins = false;
+    _pinViews.clear();
     _recentHistory = false;
     _openHistory = null;
     _privateRooms = false;
@@ -1820,6 +1826,7 @@ class MatrixClientService extends ChangeNotifier {
     switch (event['type']) {
       case 'sync':
         _lastError = null;
+        _invalidateRoomPins(event['roomPinsChanged']);
         final typing = event['typing'];
         if (_typing.hasListener && typing is Map) _typing.add(typing);
         _queueRoomRefresh();

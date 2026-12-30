@@ -2037,5 +2037,12 @@
   "matrixCopyInfo": "Pilih berkas yang sudah diunduh di Matrix. Conest memeriksanya di perangkat ini dan dapat mengunduh bagian yang kurang dari sumber lain yang diizinkan.",
   "matrixCopyEmpty": "Tidak ada berkas yang cocok di obrolan Matrix yang dimuat di perangkat ini.",
   "matrixCopyUnavailable": "Salinan ini tidak dapat diverifikasi. Pilih berkas lain atau unduh seperti biasa.",
-  "matrixCopyConfirm": "Periksa dan unduh"
+  "matrixCopyConfirm": "Periksa dan unduh",
+  "groupMembershipConflict": "Perubahan anggota grup saling bertentangan. Persetujuan perangkat dijeda.",
+  "xmppCopyUpload": "Tawarkan salinan XMPP",
+  "xmppCopyDownload": "Unduh melalui XMPP",
+  "xmppCopyUploadInfo": "Unggah salinan terenkripsi ke layanan XMPP ini dan kirim tautan pribadi kepada penerima. Layanan mungkin menyimpan salinan. Conest tidak dapat menghapusnya.",
+  "xmppCopyDownloadInfo": "Unduh salinan terenkripsi ini dari layanan berkas XMPP Anda. Layanan dapat melihat saat Anda terhubung. Conest memeriksa berkas sebelum menyimpannya.",
+  "xmppCopyUnavailable": "Salinan XMPP tidak dapat dikonfirmasi. Transfer biasa tetap tersedia.",
+  "devicesSyncHistoryAccounting": "Sinkronisasi riwayat otomatis menunggu kuota data yang terverifikasi. Anda dapat menggunakan jaringan tanpa kuota."
 }

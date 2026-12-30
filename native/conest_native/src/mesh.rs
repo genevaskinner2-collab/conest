@@ -269,14 +269,14 @@ pub unsafe extern "C" fn conest_mesh_gateway_v1(
     // SAFETY: the caller lends exactly this bounded scratch array.
     let words = unsafe { std::slice::from_raw_parts_mut(input, count * 2) };
     let mut scores = [Gateway::default(); LIMIT];
-    for (row, pair) in scores.iter_mut().zip(words.chunks_exact(2)) {
-        if pair[0] as u32 > 31 {
+    for (row, &[score, rtt]) in scores.iter_mut().zip(words.as_chunks::<2>().0) {
+        if score as u32 > 31 {
             return -1;
         }
         *row = Gateway {
-            flags: pair[0] as u8,
-            rtt: f64::from_bits(pair[1]),
-            tie: (pair[0] >> 32) as u32,
+            flags: score as u8,
+            rtt: f64::from_bits(rtt),
+            tie: (score >> 32) as u32,
         };
     }
     let Some((order, elected)) = Gateway::rank(&scores[..count], usize::try_from(current).ok())
@@ -338,7 +338,7 @@ pub extern "C" fn conest_mesh_bindings_v1(
 ) -> i64 {
     binding_mask(
         [presence, principal, endpoint, network, preferences, cursor],
-        false,
+        4,
     )
 }
 
@@ -354,11 +354,27 @@ pub extern "C" fn conest_mesh_bindings_v2(
 ) -> i64 {
     binding_mask(
         [presence, principal, endpoint, network, preferences, cursor],
-        true,
+        6,
     )
 }
 
-fn binding_mask(inputs: [i64; 6], extended: bool) -> i64 {
+/// Eight sessions including Telegram and Discord, followed by two settings.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_bindings_v3(
+    presence: i64,
+    principal: i64,
+    endpoint: i64,
+    network: i64,
+    preferences: i64,
+    cursor: i64,
+) -> i64 {
+    binding_mask(
+        [presence, principal, endpoint, network, preferences, cursor],
+        8,
+    )
+}
+
+fn binding_mask(inputs: [i64; 6], width: u32) -> i64 {
     let [
         Ok(presence),
         Ok(principal),
@@ -370,15 +386,15 @@ fn binding_mask(inputs: [i64; 6], extended: bool) -> i64 {
     else {
         return -1;
     };
-    let plan = if extended {
-        conest_core::mesh::local_sessions
-    } else {
-        conest_core::mesh::local_bindings
+    let plan = match width {
+        4 => conest_core::mesh::local_bindings,
+        6 => conest_core::mesh::local_sessions,
+        8 => conest_core::mesh::carrier_sessions,
+        _ => return -1,
     };
-    let shift = if extended { 6 } else { 4 };
     plan(presence, principal, endpoint, network, preferences, cursor)
         .map_or(-1, |(retire, prefs)| {
-            i64::from(retire) | (i64::from(prefs) << shift)
+            i64::from(retire) | (i64::from(prefs) << width)
         })
 }
 
@@ -507,6 +523,20 @@ mod tests {
             unsafe { conest_mesh_gateway_v1(std::ptr::null_mut(), 1, -1) },
             -1
         );
+    }
+
+    #[test]
+    fn bot_slots_cannot_alias_preferences_on_any_binding_abi() {
+        let plan = conest_mesh_bindings_v3;
+        assert_eq!(plan(0, 64, 128, 0, 3, 8), 960);
+        assert_eq!(plan(128, 16, 1, 32, 3, 8), 689);
+        assert_eq!(plan(0, 256, 0, 0, 0, 0), -1);
+        assert_eq!(plan(0, 0, -1, 0, 0, 0), -1);
+        assert_eq!(plan(0, 0, 0, 128, 0, 0), -1);
+        for older in [conest_mesh_bindings_v1, conest_mesh_bindings_v2] {
+            assert_eq!(older(0, 64, 0, 0, 3, 8), -1);
+            assert_eq!(older(0, 0, 128, 0, 3, 8), -1);
+        }
     }
 
     #[test]

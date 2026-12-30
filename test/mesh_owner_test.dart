@@ -171,6 +171,35 @@ void main() {
     expect(() => select(principal: 257), throwsStateError);
   });
 
+  test('M45 bot sessions remain distinct from in-place radio settings', () {
+    final mode = Platform.environment['CONEST_MESH_BOTS_NATIVE'];
+    if (mode != null) expect(MeshOwner.isBotBindingsNative, mode == '1');
+    ({int retire, int preferences}) select({
+      int presence = 0,
+      int principal = 0,
+      int endpoint = 0,
+      int network = 0,
+    }) => MeshOwner.localBindings(
+      includeBots: true,
+      presence: presence,
+      principal: principal,
+      endpoint: endpoint,
+      network: network,
+      preferences: 3,
+      cursor: 8,
+    );
+    expect(select(principal: 64, endpoint: 128), (retire: 192, preferences: 3));
+    expect(select(presence: 128, principal: 16, endpoint: 1, network: 32), (
+      retire: 177,
+      preferences: 2,
+    ));
+    expect(select(principal: 2, endpoint: 64), (retire: 66, preferences: 1));
+    expect(() => select(presence: 256), throwsStateError);
+    expect(() => select(network: 64), throwsStateError);
+    expect(() => select(endpoint: 8), throwsStateError);
+    expect(() => select(principal: -1), throwsStateError);
+  });
+
   test('M45 batch estimates honor fractional credit and named waits', () {
     final mode = Platform.environment['CONEST_MESH_BURST_NATIVE'];
     if (mode != null) expect(MeshOwner.isBurstNative, mode == '1');

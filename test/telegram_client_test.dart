@@ -256,6 +256,10 @@ void main() {
       expect(TelegramApiKeys.parse('', ''), isNull);
       expect(TelegramApiKeys.parse('123', ''), isNull);
       expect(TelegramApiKeys.parse('0', 'a' * 32), isNull);
+      expect(TelegramApiKeys.parse('0x123', 'a' * 32), isNull);
+      expect(TelegramApiKeys.parse('+123', 'a' * 32), isNull);
+      expect(TelegramApiKeys.parse('2147483648', 'a' * 32), isNull);
+      expect(TelegramApiKeys.parse('2147483647', 'a' * 32)?.apiId, 2147483647);
       expect(TelegramApiKeys.parse('123', 'xyz'), isNull);
       expect(TelegramApiKeys.parse('123', 'A' * 32), isNull);
       expect(TelegramApiKeys.parse('123', 'a' * 32)?.apiId, 123);

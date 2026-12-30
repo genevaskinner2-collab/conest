@@ -1,3 +1,4 @@
+import 'package:conest/src/app_locales.dart';
 import 'package:conest/src/messenger_controller.dart';
 import 'package:conest/src/transfer/own_device_sync_policy.dart';
 import 'package:conest/src/ui/own_sync_status.dart';
@@ -5,6 +6,48 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets(
+    'metered history hold explains the wait and keeps usage visible',
+    (tester) async {
+      const status = OwnSyncStatus(
+        SyncPermission(allowed: false, limit: SyncLimit.historyAccounting),
+        SyncPermission(allowed: false, limit: SyncLimit.filesMetered),
+        [],
+        quota: (
+          day: 1,
+          receivedHistory: 0,
+          sentHistory: 7 << 20,
+          receivedFile: 0,
+          sentFile: 0,
+          historyLimit: null,
+          fileLimit: 1024 << 20,
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showOwnSyncStatus(context, status),
+              child: const Text('Show'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Show'));
+      await tester.pumpAndSettle();
+      final strings = l10nForCode('en');
+      expect(find.text(strings.devicesSyncHistoryAccounting), findsOneWidget);
+      expect(find.text(strings.devicesSyncMetered), findsOneWidget);
+      expect(find.text('7 MiB'), findsOneWidget);
+      expect(find.text(strings.devicesSyncPauseHint), findsNothing);
+      expect(
+        find.text(strings.devicesSyncHistorySpeed(strings.devicesSyncSteady)),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('linked-usage-locked')), findsNothing);
+    },
+  );
+
   testWidgets('usage distinguishes directional limits and exact final bytes', (
     tester,
   ) async {

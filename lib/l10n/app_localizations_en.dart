@@ -7541,4 +7541,30 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get matrixCopyConfirm => 'Check and download';
+
+  @override
+  String get groupMembershipConflict =>
+      'Membership updates conflict. Device approvals are paused.';
+
+  @override
+  String get xmppCopyUpload => 'Offer an XMPP copy';
+
+  @override
+  String get xmppCopyDownload => 'Download via XMPP';
+
+  @override
+  String get xmppCopyUploadInfo =>
+      'Upload an encrypted copy to this XMPP service and send the recipient a private link. The service may keep the copy. Conest cannot delete it.';
+
+  @override
+  String get xmppCopyDownloadInfo =>
+      'Download this encrypted copy from your XMPP file service. The service can see when you connect. Conest checks the file before saving it.';
+
+  @override
+  String get xmppCopyUnavailable =>
+      'The XMPP copy could not be confirmed. The regular transfer is still available.';
+
+  @override
+  String get devicesSyncHistoryAccounting =>
+      'Automatic history sync is waiting for a verified data allowance. You can use an unmetered network.';
 }

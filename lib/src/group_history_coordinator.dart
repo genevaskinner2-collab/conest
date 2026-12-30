@@ -347,7 +347,7 @@ class GroupHistoryCoordinator {
 
   bool? supportsMessageMutations(String groupId, String peer) =>
       _wires[groupId]?.supportsMessageMutations(peer);
-  final _replicas = <String, Future<GroupHistoryReplica>>{};
+  final _replicas = <String, FutureOr<GroupHistoryReplica>>{};
   final _writes = <String, Future<void>>{};
   final _wires = <String, GroupHistoryWire>{};
   final _pulls = <String, Future<int>>{};
@@ -356,6 +356,15 @@ class GroupHistoryCoordinator {
 
   /// An interrupted pull can make earlier pages available too.
   Object? pageRevision(String id) => _revisions[id];
+
+  /// Report only the verified journal already open in this session. A
+  /// presentation read never starts a restore or queues a journal write.
+  bool loadedMembershipConflict(String id) {
+    final replica = _replicas[id];
+    return !_closed &&
+        replica is GroupHistoryReplica &&
+        replica.hasMembershipConflict;
+  }
 
   Future<String?> projectOlderPage(String id, {String? beforeEventId}) async {
     if (_closed) return null;
@@ -395,7 +404,9 @@ class GroupHistoryCoordinator {
     final opening = _openReplica(id);
     _replicas[id] = opening;
     try {
-      return await opening;
+      final replica = await opening;
+      if (!_closed && identical(_replicas[id], opening)) _replicas[id] = replica;
+      return replica;
     } catch (_) {
       if (identical(_replicas[id], opening)) _replicas.remove(id);
       rethrow;

@@ -780,6 +780,7 @@ class GroupResolution {
     required this.pendingDeviceIds,
     required this.compromisedAccountIds,
     this.unverifiedAccountIds = const [],
+    this.membershipConflict = false,
   });
 
   /// Accounts whose id is one this device knows with another account key (a
@@ -797,6 +798,22 @@ class GroupResolution {
 
   /// Accounts that have no effective device here (fork detected).
   final List<String> compromisedAccountIds;
+
+  /// Competing signed group updates. Independent of a conflict between
+  /// the device lists of a single member account.
+  final bool membershipConflict;
+
+  GroupResolution withMembershipConflict(bool value) =>
+      membershipConflict == value
+      ? this
+      : GroupResolution(
+          group: group,
+          unverifiedDeviceIds: unverifiedDeviceIds,
+          pendingDeviceIds: pendingDeviceIds,
+          compromisedAccountIds: compromisedAccountIds,
+          unverifiedAccountIds: unverifiedAccountIds,
+          membershipConflict: value,
+        );
 }
 
 /// Builds the group this device acts on: the signed record plus the effective

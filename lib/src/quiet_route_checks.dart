@@ -25,7 +25,11 @@ final class QuietRouteChecks {
 
   bool due(String deviceId, DateTime now) {
     final last = _checkedAt[deviceId];
-    return last == null || now.difference(last) >= _cooldown;
+    // A wall-clock correction must not leave the contact waiting for a
+    // future timestamp. The next claim starts its normal cooldown again.
+    return last == null ||
+        now.isBefore(last) ||
+        now.difference(last) >= _cooldown;
   }
 
   bool claim(String deviceId, DateTime now) {
@@ -64,8 +68,12 @@ final class QuietRouteChecks {
       _pending = reason;
       return;
     }
-    final turn = _active = _generation;
-    bool current() => identical(turn, _generation) && allowed();
+    final network = _generation;
+    final turn = _active = Object();
+    bool current() =>
+        identical(turn, _active) &&
+        identical(network, _generation) &&
+        allowed();
     try {
       await run(reason, current);
     } finally {
@@ -122,9 +130,12 @@ final class RouteRefresh<T> {
     bool current() => identical(owner, _owner) && allowed();
 
     Future<void> run(T peer) async {
+      var active = true;
       try {
-        await Future<void>.sync(() => check(peer, current));
+        // A late callback must not borrow a sibling's still active turn.
+        await Future<void>.sync(() => check(peer, () => active && current()));
       } finally {
+        active = false;
         _busy--;
         _resume?.call();
       }

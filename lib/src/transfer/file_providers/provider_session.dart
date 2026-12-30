@@ -156,6 +156,11 @@ final class RetainedProviderSource {
     required Uri slot,
     required bool Function(Uri, ProviderDescriptor) authenticatesSlot,
     required HttpClient Function() newClient,
+    Future<Uint8List?> Function(
+      Future<Uint8List?> Function() issue,
+      Future<void> cancelled,
+    )?
+    pace,
   }) => RetainedProviderSource._(
     'xmpp',
     owner.ownedBy,
@@ -172,11 +177,9 @@ final class RetainedProviderSource {
             identical(object, descriptor) && url == slot && current(),
       );
       attempt.abort = io.cancel;
-      return io.fetch(
-        slot,
-        descriptor: descriptor,
-        advertisedLimit: owner.limit,
-      );
+      Future<Uint8List?> issue() =>
+          io.fetch(slot, descriptor: descriptor, advertisedLimit: owner.limit);
+      return pace == null ? issue() : pace(issue, attempt.stop.future);
     },
   );
 }

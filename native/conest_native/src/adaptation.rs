@@ -264,6 +264,44 @@ pub extern "C" fn conest_relay_timing_v1(previous: i64, sample: i64) -> i64 {
     value.min(i64::MAX as u64) as i64
 }
 
+/// Low byte is the next streak, high byte is the delay in seconds.
+/// Only an empty fetch supplies an elapsed duration.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_relay_retry_v1(event: u32, previous: u32, elapsed_us: i64) -> i32 {
+    use conest_core::adaptation::{RelayFeedback, relay_retry};
+    if previous > 6 || elapsed_us < 0 || (event != 0 && elapsed_us != 0) {
+        return -1;
+    }
+    let response = match event {
+        0 => RelayFeedback::Empty {
+            elapsed_us: elapsed_us as u64,
+        },
+        1 => RelayFeedback::SlowConsumer,
+        2 => RelayFeedback::OutstandingLease,
+        3 => RelayFeedback::Acknowledged,
+        _ => return -1,
+    };
+    let (streak, delay) = relay_retry(previous as u8, response);
+    i32::from(streak) | (i32::from(delay) << 8)
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::conest_relay_retry_v1 as retry;
+
+    #[test]
+    fn retry_wire_values_and_invalid_samples() {
+        assert_eq!(retry(0, 0, 0), 0x101);
+        assert_eq!(retry(0, 5, 1_000_000), 0);
+        assert_eq!(retry(1, 6, 0), 0x3c06);
+        assert_eq!(retry(2, 4, 0), 4);
+        assert_eq!(retry(3, 4, 0), 0);
+        for (event, count, elapsed) in [(0, 0, -1), (0, 7, 0), (1, 2, 1), (4, 0, 0)] {
+            assert_eq!(retry(event, count, elapsed), -1);
+        }
+    }
+}
+
 /// # Safety
 /// Caller supplies count readable, aligned pairs of i64 for this call.
 #[unsafe(no_mangle)]

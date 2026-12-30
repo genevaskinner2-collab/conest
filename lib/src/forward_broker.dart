@@ -420,14 +420,20 @@ extension _ForwardRequests on MessengerController {
       );
     }
     if (_snapshot.pendingForwards.isEmpty) return;
+    // Both directions belong to the same pair. On a reply the contact
+    // who granted consent is the recipient, and the original destination
+    // is in the sealed envelope, not in the reporting endpoint.
+    bool keep(PendingForward entry) {
+      final reply = _forwardReply(entry);
+      final requester = reply ? entry.toDeviceId : entry.fromDeviceId;
+      final target = reply ? entry.envelope.senderDeviceId : entry.toDeviceId;
+      return !withdraw(requester, entry.ownerBinding) &&
+          (!destinations || !removed(target));
+    }
+
     final retained = [
       for (final entry in _snapshot.pendingForwards)
-        if (!(destinations && removed(entry.toDeviceId)) &&
-            !withdraw(
-              _forwardReply(entry) ? entry.toDeviceId : entry.fromDeviceId,
-              entry.ownerBinding,
-            ))
-          entry,
+        if (keep(entry)) entry,
     ];
     if (retained.length != _snapshot.pendingForwards.length) {
       _snapshot = _snapshot.copyWith(pendingForwards: retained);
@@ -605,6 +611,17 @@ extension _ForwardRequests on MessengerController {
     final permitted = _forwardPermission(sender, reply: reply);
     if (permitted == null) return null;
     if (!_forwardDestinationAllowed(entry.toDeviceId)) return null;
+    // A reply already admitted to the queue survives a restart without
+    // an in-memory return grant. Recheck the original destination even for
+    // a legacy row whose vault predates owner bindings.
+    final remoteId = entry.envelope.senderDeviceId;
+    final origin = reply ? _contactByDeviceId(remoteId) : null;
+    if (reply &&
+        (!_forwardDestinationAllowed(remoteId) ||
+            (origin != null &&
+                origin.accountId != entry.envelope.senderAccountId))) {
+      return null;
+    }
     if (!_bindingCurrent(entry)) return null;
     final via = _bindingCarrier(entry.ownerBinding);
     if (via == null &&
@@ -620,6 +637,7 @@ extension _ForwardRequests on MessengerController {
     final address = via == null ? null : sender.carrierAddress(via);
     final target = _contactByDeviceId(entry.toDeviceId);
     final devices = identity?.accountDeviceList;
+    final removals = _snapshot.contactRemovalTombstones;
     final settings = identity?.connectivity;
     final instance = defaultTransportInstance(TransportKind.iroh);
     final registration = _transportRegistry?.registrationFor(instance);
@@ -628,8 +646,30 @@ extension _ForwardRequests on MessengerController {
         : null;
     owner.active.add(entry);
 
+    bool sameParty(ContactRecord? initial, ContactRecord? live) {
+      if (initial == null) return live == null;
+      return live != null &&
+          live.canSendOutbound &&
+          !live.isArchived &&
+          live.ownDevice == initial.ownDevice &&
+          !isOwnDeviceUnconfirmed(live) &&
+          MessengerController._sameKeys(live, initial) &&
+          live.accountId == initial.accountId &&
+          live.pairingRequestId == initial.pairingRequestId &&
+          live.revivedAt == initial.revivedAt;
+    }
+
+    bool membershipChanged() =>
+        !identical(devices, identity?.accountDeviceList) ||
+        !identical(removals, _snapshot.contactRemovalTombstones);
+
     bool current() {
       if (!(ingress?.current ?? permitted())) return false;
+      if (reply &&
+          (!sameParty(origin, _contactByDeviceId(remoteId)) ||
+              (membershipChanged() && !_forwardDestinationAllowed(remoteId)))) {
+        return false;
+      }
       if (via != null &&
           address != _contactByDeviceId(sender.deviceId)?.carrierAddress(via)) {
         return false;
@@ -641,24 +681,15 @@ extension _ForwardRequests on MessengerController {
     }
 
     bool destinationCurrent() {
-      if (!identical(devices, identity?.accountDeviceList) &&
+      if (membershipChanged() &&
           !_forwardDestinationAllowed(entry.toDeviceId)) {
         return false;
       }
       final live = _contactByDeviceId(entry.toDeviceId);
-      if (target == null) return live == null;
-      return live != null &&
-          live.canSendOutbound &&
-          !live.isArchived &&
-          live.ownDevice == target.ownDevice &&
-          !isOwnDeviceUnconfirmed(live) &&
-          MessengerController._sameKeys(live, target) &&
-          live.accountId == target.accountId &&
-          live.pairingRequestId == target.pairingRequestId &&
-          live.revivedAt == target.revivedAt &&
-          live.peerContentRefusals == target.peerContentRefusals &&
-          identical(live.routing, target.routing) &&
-          live.irohEndpointId == target.irohEndpointId;
+      return sameParty(target, live) &&
+          live?.peerContentRefusals == target?.peerContentRefusals &&
+          identical(live?.routing, target?.routing) &&
+          live?.irohEndpointId == target?.irohEndpointId;
     }
 
     void check({bool iroh = false}) {

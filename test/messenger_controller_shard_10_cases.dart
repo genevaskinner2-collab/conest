@@ -32,6 +32,7 @@ class _HistoryDisk extends VaultStore {
           enableSavedDeletionTrial: trial,
           enableSyncAccountingTrial: const bool.fromEnvironment(
             'CONEST_M33_ACCOUNTING_TRIAL',
+            defaultValue: true,
           ),
           enrollFreshSavedProfiles: fresh,
           vaultFileProvider: () async => File('${folder.path}/vault'),
@@ -6789,7 +6790,16 @@ void registerMessengerControllerShard10() {
               await File('${root.path}/vault').readAsBytes(),
               key: await key.readOrCreateKey(),
             );
-            expect(utf8.decode(raw) == expected, isTrue, reason: 'Stored rows differ');
+            if (disk.enableSyncAccountingTrial) {
+              // VaultStore adds the authenticated generation after capture.
+              final marker = data.syncAccountingMarker as List;
+              expect(marker[0], 2);
+              expect(marker[6], hashes.sha256.convert(utf8.encode(jsonEncode([
+                direct['syncQuotaV1'], direct['historyServiceV1'],
+              ]))).toString());
+              direct['syncAccountingV2'] = marker;
+            }
+            expect(utf8.decode(raw) == jsonEncode(direct), isTrue, reason: 'Stored rows differ');
             // Emit lengths only, never actual vault contents.
             // ignore: avoid_print
             print('M33_LENGTHS ${jsonEncode({
@@ -6978,6 +6988,84 @@ void registerMessengerControllerShard10() {
       });
 
       test(
+        'M33 missing metered evidence preserves direct messages and Wi-Fi history',
+        () async {
+          final root = _tempDirRemovedAfterTest('m33-metered-');
+          final disk = VaultStore(
+            vaultFileProvider: () async => File('${root.path}/vault'),
+            keyProvider: FileVaultKeyProvider(
+              fileProvider: () async => File('${root.path}/key'),
+            ),
+          );
+          final (alice, bob, phone, network, relay, _) = await linkedPair(
+            aliceVault: disk,
+          );
+          await idleHistory(alice, phone);
+          final me = alice.identity!;
+          final sibling = phone.identity!;
+          final peer = sibling.deviceId;
+          network.blockedPairs.addAll([
+            (me.irohEndpointId!, sibling.irohEndpointId!),
+            (sibling.irohEndpointId!, me.irohEndpointId!),
+          ]);
+          relay.shouldFailStore = (_, _, _, target, _) => target == peer;
+          Future<void> deliver(String id) async {
+            alice.forgetHistoryAsksForTesting();
+            alice.askHistoryForTesting(peer);
+            final row = ChatMessage(
+              id: id,
+              conversationId: 'self',
+              body: id,
+              senderDeviceId: me.deviceId,
+              recipientDeviceId: me.deviceId,
+              outbound: true,
+              state: DeliveryState.delivered,
+              createdAt: me.createdAt,
+            );
+            final page = await historyEnvelope(phone, me.deviceId, id, {
+              'type': 'history_page',
+              'chat': 'saved',
+              'more': false,
+              'rid': ?alice.historyRequestIdForTesting(peer, 'saved'),
+              'messages': [jsonEncode(row.toJson())],
+            });
+            await alice.processEnvelopesForTesting(
+              [page], failOnProcessingError: true,
+            );
+            await alice.flushPendingChanges();
+          }
+
+          await deliver('before-loss');
+          final marker = (await disk.load()).syncAccountingMarker as List;
+          await File('${root.path}/vault.sync-bound/${marker[1]}').delete();
+          await alice.initialize();
+          alice.onConnectivityChanged(interfaceLabel: 'mobile');
+          expect(alice.ownSyncStatus().history.allowed, isFalse);
+          expect(alice.ownSyncStatus().quota!.historyLimit, isNull);
+          await deliver('held-on-mobile');
+          expect(alice.messagesFor(me.deviceId).map((m) => m.id),
+              isNot(contains('held-on-mobile')));
+          await alice.sendMessage(
+            contact: alice.contactByDeviceId(bob.identity!.deviceId)!,
+            body: 'ordinary direct while held',
+          );
+          await _waitForIroh(() {
+            unawaited(bob.pollNow());
+            return bob.messagesFor(me.deviceId)
+                .any((m) => m.body == 'ordinary direct while held');
+          });
+          alice.onConnectivityChanged(interfaceLabel: 'wifi');
+          expect(alice.ownSyncStatus().history.allowed, isTrue);
+          await deliver('restored-on-wifi');
+          final ids = alice.messagesFor(me.deviceId).map((m) => m.id);
+          expect(ids, containsAll(['before-loss', 'restored-on-wifi']));
+          expect(ids, isNot(contains('held-on-mobile')));
+          alice.onConnectivityChanged(interfaceLabel: 'mobile');
+          expect(alice.ownSyncStatus().history.allowed, isFalse);
+        },
+      );
+
+      test(
         'M33 authenticated history quota survives restart and rolls over only once',
         () async {
           final root = await Directory.systemTemp.createTemp('m33-daily-');
@@ -7031,13 +7119,15 @@ void registerMessengerControllerShard10() {
             alice.messagesFor(me.deviceId).any((m) => m.id == 'day-one'),
             isTrue,
           );
-          // An existing other sibling has already spent the account ceiling.
+          // Keep the first peer's actual charge. A second sibling has
+          // exhausted the remaining bytes of the shared account ceiling.
           final exhausted = [
             1,
             record[1],
             record[2],
             [
-              ['a' * 64, 32 * 1024 * 1024, 0, 0, 0],
+              row,
+              ['a' * 64, (32 << 20) - (row[1] as int), 0, 0, 0],
             ],
           ];
           await disk.save(snapshot.copyWith(syncQuota: exhausted));
@@ -14392,6 +14482,196 @@ void registerMessengerControllerShard10() {
         }
       });
 
+      Future<void> checkReceivedReplay(int slots) async {
+        final saved = MessengerController.maxQueuedReceived;
+        MessengerController.maxQueuedReceived = slots;
+        addTearDown(() => MessengerController.maxQueuedReceived = saved);
+        final (alice, bob, phone, network, relay, advance) = await linkedPair(
+          useRatchet: true,
+        );
+        await idleHistory(alice, phone);
+        final chat = bob.identity!.deviceId;
+        final peer = phone.identity!.deviceId;
+        final me = alice.identity!.deviceId;
+        // Either endpoint can offer first. Wait for both sessions and
+        // exchange traffic before asking one endpoint to reset its session.
+        for (var round = 0; round < 40; round++) {
+          if (await alice.hasRatchetSessionForTesting(peer) &&
+              await phone.hasRatchetSessionForTesting(me)) {
+            break;
+          }
+          for (final controller in [alice, phone]) {
+            await controller.retryUnacknowledgedMessagesNow();
+            await controller.pollNow();
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(await alice.hasRatchetSessionForTesting(peer), isTrue);
+        expect(await phone.hasRatchetSessionForTesting(me), isTrue);
+        await phone.sendAccountSyncForTesting(me, {
+          'type': 'reach',
+          'heard': {'handshake': 1},
+        });
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice.ownReachForTesting(peer)?['handshake'] == 1;
+        });
+        Map<String, Object> received(String id) => {
+          'type': 'rx',
+          'chat': chat,
+          'from': chat,
+          'id': id,
+          'createdAt': DateTime.now().toUtc().toIso8601String(),
+          'payload': id,
+        };
+        alice.queueOwnSyncForTesting(peer, received('prior'));
+        final notes = alice.savedMessagesContact!;
+        await alice.sendMessage(contact: notes, body: 'replay sentinel');
+        final marker = alice.messagesFor(notes.deviceId).single.id;
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return alice.recentSentForTesting(peer).contains(marker) &&
+              phone.messagesFor(chat).any((m) => m.id == 'prior');
+        }, reason: 'initial controls did not reach the linked device');
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        advance(const Duration(minutes: 3));
+        alice.queueOwnSyncForTesting(peer, received('newer'));
+        expect(alice.queuedReceivedSyncForTesting, 1);
+        await phone.forgetRatchetSessionsForTesting(me);
+        await alice.sendAccountSyncBatchForTesting(peer, [
+          {'type': 'reach', 'heard': {'probe': 1}},
+        ]);
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return alice.queuedSyncEventsForTesting('sent', peer)
+              .any((e) => e['id'] == marker);
+        }, reason: 'the session reset did not replay the unrelated control');
+        Iterable<Object?> queued() =>
+            alice.queuedSyncEventsForTesting('rx', peer).map((e) => e['id']);
+        expect(queued(), unorderedEquals([if (slots == 2) 'prior', 'newer']));
+        if (slots == 1) return;
+
+        // A replay admitted into spare capacity must still be the first
+        // row retired when a fresh direct message arrives later.
+        final phoneEndpoint = phone.identity!.irohEndpointId!;
+        relay.shouldFailStore = (_, _, _, target, _) => target == peer;
+        for (final other in [alice, bob]) {
+          final endpoint = other.identity!.irohEndpointId!;
+          network.blockedPairs
+            ..add((endpoint, phoneEndpoint))
+            ..add((phoneEndpoint, endpoint));
+        }
+        await bob.sendMessage(contact: bob.contacts.single, body: 'fresh');
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice.messagesFor(chat).any((m) => m.body == 'fresh');
+        });
+        final fresh = alice.messagesFor(chat).singleWhere((m) => m.body == 'fresh');
+        expect(queued(), ['newer', fresh.id]);
+      }
+
+      for (final slots in [1, 2]) {
+        test(
+          'a session reset cannot displace newer received messages, slots=$slots',
+          () => checkReceivedReplay(slots),
+        );
+      }
+
+      test('received queue pressure protects mixed and nested legacy events', () async {
+        final saved = MessengerController.maxQueuedReceived;
+        MessengerController.maxQueuedReceived = 1;
+        addTearDown(() => MessengerController.maxQueuedReceived = saved);
+        final vault = _MemoryVaultStore();
+        final (alice, bob, phone, network, relay, _) = await linkedPair(
+          aliceVault: vault,
+        );
+        await idleHistory(alice, phone);
+        final chat = bob.identity!.deviceId;
+        final peer = phone.identity!.deviceId;
+        final phoneEndpoint = phone.identity!.irohEndpointId!;
+        relay.shouldFailStore = (_, _, _, target, _) => target == peer;
+        for (final other in [alice, bob]) {
+          final endpoint = other.identity!.irohEndpointId!;
+          network.blockedPairs
+            ..add((endpoint, phoneEndpoint))
+            ..add((phoneEndpoint, endpoint));
+        }
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await alice.flushPendingChanges();
+        final now = DateTime.now().toUtc();
+        final rx = {'type': 'rx', 'chat': chat, 'id': 'earlier'};
+        PendingAckDelivery queued(String id, Map<String, Object> body) {
+          final text = jsonEncode(body);
+          return PendingAckDelivery(
+            targetDeviceId: peer,
+            acknowledgedMessageId: id,
+            conversationId: 'sync-$peer',
+            kind: PendingAckKind.accountSync,
+            attempts: 0,
+            lastAttemptedAt: now,
+            payload: QueuedEnvelopePayload(
+              kind: 'account_sync',
+              messageId: id,
+              conversationId: 'sync-$peer',
+              createdAt: now,
+              plaintext: id == 'singleton'
+                  ? text.replaceFirst(':"rx"', ': "rx"')
+                  : text,
+            ),
+          );
+        }
+        final protected = [
+          queued('mixed', {'events': [rx, {'type': 'read', 'chat': chat}]}),
+          queued('nested', {'events': [{'type': 'digest', 'extra': rx}]}),
+          queued('wrapped', {'events': [rx], 'extra': true}),
+        ];
+        vault._snapshot = vault._snapshot.copyWith(
+          pendingAckDeliveries: [
+            ...protected,
+            queued('singleton', {'events': [rx]}),
+          ],
+        );
+        await alice.initialize();
+        void checkProtected() {
+          final held = alice.pendingAckDeliveriesForTesting;
+          for (final row in protected) {
+            expect(
+              held.any((e) => e.payload?.plaintext == row.payload?.plaintext),
+              isTrue,
+              reason: row.acknowledgedMessageId,
+            );
+          }
+        }
+
+        Future<void> receive(String body) async {
+          await bob.sendMessage(contact: bob.contacts.single, body: body);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.messagesFor(chat).any((m) => m.body == body);
+          });
+        }
+        checkProtected();
+        expect(alice.queuedReceivedSyncForTesting, 1);
+        await receive('new receipt queue row');
+        checkProtected();
+        final held = alice.pendingAckDeliveriesForTesting;
+        expect(held.any((e) => e.acknowledgedMessageId == 'singleton'), isFalse);
+        expect(alice.queuedReceivedSyncForTesting, 1);
+        final retained = held.singleWhere((e) =>
+            e.kind == PendingAckKind.accountSync &&
+            e.targetDeviceId == peer &&
+            !protected.any((row) =>
+                e.acknowledgedMessageId == row.acknowledgedMessageId) &&
+            (e.payload?.plaintext.startsWith('{"events":[{"type":"rx",') ?? false));
+        MessengerController.maxQueuedReceived = 0;
+        await receive('no pass-on slots');
+        checkProtected();
+        expect(alice.queuedReceivedSyncForTesting, 1);
+        expect(alice.pendingAckDeliveriesForTesting, contains(retained));
+      });
+
       test('linked outbox preserves a mixed legacy envelope under pressure', () async {
         final vault = _MemoryVaultStore();
         final (alice, _, phone, _, _, _) = await linkedPair(aliceVault: vault);
@@ -14401,7 +14681,7 @@ void registerMessengerControllerShard10() {
         Map<String, Object> position(int turn) =>
             {'type': 'read', 'chat': 'example', 'turn': turn};
         await alice.flushPendingChanges();
-        final now = DateTime.now().toUtc();
+        final now = DateTime.now().toUtc().subtract(const Duration(minutes: 5));
         final conversation = 'sync-$id';
         final seeded = vault._snapshot.copyWith(
           pendingAckDeliveries: [
@@ -14442,6 +14722,19 @@ void registerMessengerControllerShard10() {
           alice.queuedSyncEventsForTesting('read', id).map((e) => e['turn']),
           [0, 2, null],
         );
+        // All seeded controls have the same age. Another admission retires
+        // the first surviving control. A fresh copy of the next control
+        // replaces only its own slot, even after its key has been cached.
+        alice.queueOwnSyncForTesting(id, {'type': 'read', 'chat': 'another'});
+        alice.queueOwnSyncForTesting(id, {
+          'type': 'state', 'chat': 'saved', 'id': 'row-4', 'turn': 3,
+        });
+        final states = alice.queuedSyncEventsForTesting('state', id);
+        expect(states, hasLength(496));
+        expect(states.first['id'], 'row-5');
+        expect(states.last['id'], 'row-4');
+        expect(states.last['turn'], 3);
+        expect(alice.queuedSyncForTesting('read', id), 4);
       });
 
       test('failed local settings wait for a committed retry', () async {

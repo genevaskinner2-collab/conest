@@ -7547,4 +7547,30 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get matrixCopyConfirm => 'Periksa dan unduh';
+
+  @override
+  String get groupMembershipConflict =>
+      'Perubahan anggota grup saling bertentangan. Persetujuan perangkat dijeda.';
+
+  @override
+  String get xmppCopyUpload => 'Tawarkan salinan XMPP';
+
+  @override
+  String get xmppCopyDownload => 'Unduh melalui XMPP';
+
+  @override
+  String get xmppCopyUploadInfo =>
+      'Unggah salinan terenkripsi ke layanan XMPP ini dan kirim tautan pribadi kepada penerima. Layanan mungkin menyimpan salinan. Conest tidak dapat menghapusnya.';
+
+  @override
+  String get xmppCopyDownloadInfo =>
+      'Unduh salinan terenkripsi ini dari layanan berkas XMPP Anda. Layanan dapat melihat saat Anda terhubung. Conest memeriksa berkas sebelum menyimpannya.';
+
+  @override
+  String get xmppCopyUnavailable =>
+      'Salinan XMPP tidak dapat dikonfirmasi. Transfer biasa tetap tersedia.';
+
+  @override
+  String get devicesSyncHistoryAccounting =>
+      'Sinkronisasi riwayat otomatis menunggu kuota data yang terverifikasi. Anda dapat menggunakan jaringan tanpa kuota.';
 }

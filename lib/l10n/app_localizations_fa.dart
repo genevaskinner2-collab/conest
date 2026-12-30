@@ -7544,4 +7544,30 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get matrixCopyConfirm => 'بررسی و بارگیری';
+
+  @override
+  String get groupMembershipConflict =>
+      'تغییرات عضویت گروه با هم تداخل دارند. تأیید دستگاه‌ها موقتاً متوقف شده است.';
+
+  @override
+  String get xmppCopyUpload => 'پیشنهاد نسخه از طریق XMPP';
+
+  @override
+  String get xmppCopyDownload => 'دریافت از طریق XMPP';
+
+  @override
+  String get xmppCopyUploadInfo =>
+      'یک نسخه رمزگذاری‌شده در این سرویس XMPP بارگذاری و پیوند خصوصی آن را برای گیرنده ارسال کنید. سرویس ممکن است نسخه را نگه دارد. Conest نمی‌تواند آن را حذف کند.';
+
+  @override
+  String get xmppCopyDownloadInfo =>
+      'این نسخه رمزگذاری‌شده را از سرویس فایل XMPP دریافت کنید. سرویس می‌تواند زمان اتصال شما را ببیند. Conest پیش از ذخیره، فایل را بررسی می‌کند.';
+
+  @override
+  String get xmppCopyUnavailable =>
+      'تأیید نسخه XMPP ممکن نشد. انتقال معمول همچنان در دسترس است.';
+
+  @override
+  String get devicesSyncHistoryAccounting =>
+      'همگام‌سازی خودکار تاریخچه در انتظار تأیید سهمیه داده است. می‌توانید از شبکه بدون محدودیت داده استفاده کنید.';
 }

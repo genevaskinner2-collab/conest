@@ -555,6 +555,7 @@ class TelegramService extends ChangeNotifier {
     final folder = slot.folder(root);
     late final TelegramClient client;
     client = TelegramClient(
+      canAuthenticate: () => ownsClient(client),
       canAutoRecover: () =>
           (canAutoRecover?.call() ?? true) && ownsClient(client),
       pausedBridgeLogin: sameSession() ? _pausedLogin : null,

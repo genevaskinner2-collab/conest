@@ -187,11 +187,13 @@ class TelegramClient extends ChangeNotifier {
     TelegramMods? mods,
     this.languageCode = 'en',
     this.log,
+    bool Function()? canAuthenticate,
     bool Function()? canAutoRecover,
     TelegramBridgeLogin? pausedBridgeLogin,
     TelegramPausedDrafts? pausedDrafts,
   }) : _resumingLogin = pausedBridgeLogin,
        _pausedDrafts = pausedDrafts,
+       _canAuthenticate = canAuthenticate,
        _canAutoRecover = canAutoRecover,
        mods = mods ?? TelegramMods();
 
@@ -245,6 +247,8 @@ class TelegramClient extends ChangeNotifier {
 
   /// Only fixed provider error names are safe to retain or render.
   String? authError;
+  final bool Function()? _canAuthenticate;
+  int? _authInFlight;
   TelegramBridgeLogin? _resumingLogin;
   TelegramBridgeLogin? _login;
   bool _loggingOut = false;
@@ -481,7 +485,7 @@ class TelegramClient extends ChangeNotifier {
       ? null
       : _retryChats;
   final Set<int> _fullyLoaded = {};
-  final _historyTurns = <int, Object>{};
+  final _historyTurns = <int, _TelegramHistoryPage>{};
   // A chat-list snapshot may be older than the next history reply. A
   // live preview update, however, can announce an as yet unloaded row.
   final _pendingPreview = <int, int>{};
@@ -771,17 +775,39 @@ class TelegramClient extends ChangeNotifier {
     'application_version': 'Conest',
   });
 
-  Future<void> _authStep(Map<String, Object?> request) async {
+  Future<void> _authStep(Map<String, Object?> request, {int? revision}) async {
+    // A provider can advance to the next challenge before acknowledging
+    // the previous request. Serialize only requests for the same challenge.
+    final generation = _startupGeneration;
+    final manualPhone =
+        auth == TgAuth.waitPhone ||
+        auth == TgAuth.waitQr ||
+        auth == TgAuth.noAccount;
+    final allowed = switch (request['@type']) {
+      'setAuthenticationPhoneNumber' => manualPhone,
+      'requestQrCodeAuthentication' => manualPhone || auth == TgAuth.waitCode,
+      'setAuthenticationEmailAddress' => auth == TgAuth.waitEmail,
+      'checkAuthenticationEmailCode' => auth == TgAuth.waitEmailCode,
+      'checkAuthenticationCode' => auth == TgAuth.waitCode,
+      'checkAuthenticationPassword' => auth == TgAuth.waitPassword,
+      _ => false,
+    };
     if (_closed ||
         _loggingOut ||
-        auth == TgAuth.loggedOut ||
-        auth == TgAuth.closed) {
+        !allowed ||
+        (revision != null && revision != challengeRevision) ||
+        _authInFlight == generation ||
+        _canAuthenticate?.call() == false) {
       throw StateError('Telegram sign-in changed. Please retry.');
     }
-    final generation = _startupGeneration;
+    _authInFlight = generation;
     authError = null;
     try {
       await engine.send(request);
+      // The reply and an already queued authorization update can arrive
+      // in either order. Dispatch that update before a chained submission
+      // checks its expected stage. Never assume a successful reply changed it.
+      if (generation == _startupGeneration) await Future<void>.value();
     } on TdError catch (error) {
       final reason = switch (error.message) {
         'PHONE_NUMBER_INVALID' ||
@@ -794,49 +820,47 @@ class TelegramClient extends ChangeNotifier {
         'PASSWORD_HASH_INVALID' => error.message,
         _ => null,
       };
-      if (!_closed && generation == _startupGeneration) {
+      if (!_closed &&
+          generation == _startupGeneration &&
+          _canAuthenticate?.call() != false) {
         authError = reason;
         notifyListeners();
       }
       throw TdError(error.code, reason ?? 'SIGN_IN_FAILED');
+    } finally {
+      if (_authInFlight == generation) _authInFlight = null;
     }
   }
 
-  Future<void> submitPhone(String phone) => _authStep({
+  Future<void> submitPhone(String phone, {int? revision}) => _authStep({
     '@type': 'setAuthenticationPhoneNumber',
     'phone_number': phone.trim(),
-  });
+  }, revision: revision);
 
-  Future<void> submitEmail(int revision, String address) async {
-    if (auth != TgAuth.waitEmail || revision != challengeRevision) {
-      throw StateError('Telegram sign-in changed. Please retry.');
-    }
-    await _authStep({
-      '@type': 'setAuthenticationEmailAddress',
-      'email_address': address.trim(),
-    });
-  }
+  Future<void> submitEmail(int revision, String address) => _authStep({
+    '@type': 'setAuthenticationEmailAddress',
+    'email_address': address.trim(),
+  }, revision: revision);
 
-  Future<void> submitEmailCode(int revision, String code) async {
-    if (auth != TgAuth.waitEmailCode || revision != challengeRevision) {
-      throw StateError('Telegram sign-in changed. Please retry.');
-    }
-    await _authStep({
-      '@type': 'checkAuthenticationEmailCode',
-      'code': {'@type': 'emailAddressAuthenticationCode', 'code': code.trim()},
-    });
-  }
+  Future<void> submitEmailCode(int revision, String code) => _authStep({
+    '@type': 'checkAuthenticationEmailCode',
+    'code': {'@type': 'emailAddressAuthenticationCode', 'code': code.trim()},
+  }, revision: revision);
 
-  Future<void> submitCode(String code) =>
-      _authStep({'@type': 'checkAuthenticationCode', 'code': code.trim()});
+  Future<void> submitCode(String code, {int? revision}) => _authStep({
+    '@type': 'checkAuthenticationCode',
+    'code': code.trim(),
+  }, revision: revision);
 
-  Future<void> submitPassword(String password) =>
-      _authStep({'@type': 'checkAuthenticationPassword', 'password': password});
+  Future<void> submitPassword(String password, {int? revision}) => _authStep({
+    '@type': 'checkAuthenticationPassword',
+    'password': password,
+  }, revision: revision);
 
-  Future<void> requestQrLogin() => _authStep({
+  Future<void> requestQrLogin({int? revision}) => _authStep({
     '@type': 'requestQrCodeAuthentication',
     'other_user_ids': <int>[],
-  });
+  }, revision: revision);
 
   /// Invalidate a retained chat or sign-in control as soon as the user
   /// leaves this session, even while the service is waiting to close TDLib.
@@ -1250,6 +1274,7 @@ class TelegramClient extends ChangeNotifier {
         _set(TgAuth.starting);
         unawaited(_sendParameters());
       case 'authorizationStateWaitEncryptionKey':
+        _set(TgAuth.starting);
         unawaited(
           _startupRequest({
             '@type': 'checkDatabaseEncryptionKey',
@@ -1260,8 +1285,18 @@ class TelegramClient extends ChangeNotifier {
         qrLink = null;
         _set(TgAuth.waitPhone);
       case 'authorizationStateWaitOtherDeviceConfirmation':
-        qrLink = tdText(fields['link'], 512);
-        _set(TgAuth.waitQr);
+        final link = fields['link'];
+        if (link is String &&
+            link.length <= 512 &&
+            RegExp(
+              r'^tg://login\?token=[A-Za-z0-9_-]+={0,2}$',
+            ).hasMatch(link)) {
+          qrLink = link;
+          _set(TgAuth.waitQr);
+        } else {
+          // A truncated or malformed link cannot authenticate the user.
+          _set(TgAuth.waitPhone);
+        }
       case 'authorizationStateWaitEmailAddress':
         _set(TgAuth.waitEmail);
       case 'authorizationStateWaitEmailCode':
@@ -2058,8 +2093,7 @@ class TelegramClient extends ChangeNotifier {
     void refresh(List<TgMessage> rows, int index) {
       final message = rows[index];
       final pending = _historyTurns[message.chatId];
-      if (pending != null &&
-          (pending is! _TelegramHistoryPage || !pending.record(next))) {
+      if (pending != null && !pending.record(next)) {
         _historyTurns.remove(message.chatId);
       }
       rows[index] = _withFileProgress(message, next);
@@ -2171,7 +2205,7 @@ class TelegramClient extends ChangeNotifier {
     const limit = 50;
     final id = chat.id;
     final generation = _startupGeneration;
-    final turn = Object();
+    final turn = _TelegramHistoryPage();
     _historyTurns[id] = turn;
     _unreadAnchors.remove(id);
 
@@ -2204,7 +2238,7 @@ class TelegramClient extends ChangeNotifier {
         return false;
       }
       final rows = <TgMessage>[for (final json in page) ?_historyRow(json, id)];
-      if (rows.isEmpty) return false;
+      if (rows.isEmpty || !current()) return false;
       var plan = rows.length == page.length
           ? TelegramUnread.plan(marker, rows)
           : TelegramUnread.invalid;
@@ -2326,38 +2360,47 @@ class TelegramClient extends ChangeNotifier {
 
   void _mergeHistoryPage(
     TgChat chat,
-    List<TgMessage> rows, {
+    List<TgMessage?> rows, {
     required bool valid,
     required bool latest,
+    TelegramSelection? selection,
   }) {
     final id = chat.id;
     // Publish a single non-live history batch. Do not relay any rows or
     // let observers act on a partial page. Keep the same newest-first cap.
     final cached = _messages[id] ?? const <TgMessage>[];
-    final plan = TelegramPolicy.history([
-      for (final row in cached) row.id,
-      for (final row in rows) row.id,
-    ]);
-    final merged = [
-      for (final at in plan.positions)
-        at < cached.length ? cached[at] : rows[at - cached.length],
-    ];
+    final plan =
+        selection ??
+        TelegramPolicy.history([
+          for (final row in cached) row.id,
+          for (final row in rows) row!.id,
+        ]);
+    final files = _historyTurns[id]!.files;
+    TgMessage materialize(int at) {
+      if (at < cached.length) return cached[at];
+      final row = rows[at - cached.length]!;
+      final progress = files[row.content.file?.id];
+      return progress == null ? row : _withFileProgress(row, progress);
+    }
+
+    final merged = [for (final at in plan.positions) materialize(at)];
     if (plan.more) _fullyLoaded.remove(id);
     _fileLocations.clear();
     // A stale opening page can contain a perfectly valid unread marker
     // while omitting the known latest row. Keep its useful display rows,
     // but do not use that page as proof of the current unread window.
     final hasTail =
-        identical(merged.last, rows.first) &&
-        (_pendingPreview[id] ?? 0) <= rows.first.id;
+        plan.positions.last == cached.length &&
+        (_pendingPreview[id] ?? 0) <= merged.last.id;
     if (latest && valid && hasTail) _pendingPreview.remove(id);
     if (!valid || (latest ? !hasTail : _needsLatest(id))) {
       _partialHistory[merged] = true;
     }
     _fileIndex.replace(id, merged);
     _messages[id] = merged;
-    for (final row in rows) {
-      if (row.id >= (chat.lastMessage?.id ?? 0)) chat.lastMessage = row;
+    if (plan.positions.last >= cached.length &&
+        merged.last.id >= (chat.lastMessage?.id ?? 0)) {
+      chat.lastMessage = merged.last;
     }
   }
 
@@ -2409,45 +2452,31 @@ class TelegramClient extends ChangeNotifier {
           page.length > requested) {
         return false;
       }
-      if (page.isEmpty) {
-        if (latest) return false;
+      final rows = [for (final raw in page) _historyRow(raw, chatId)];
+      if (!current() || !identical(_historyTurns[chatId], turn)) return false;
+      final cached = _messages[chatId] ?? const <TgMessage>[];
+      final plan = TelegramPolicy.historyPage(
+        [
+          for (final row in cached) row.id,
+          for (final row in rows) row?.id ?? 0,
+        ],
+        cached: cached.length,
+        requested: requested,
+        refresh: latest,
+      );
+      if (plan == null) return false;
+      if (plan.window.positions.isEmpty) {
         _fullyLoaded.add(chatId);
         return !_needsLatest(chatId);
       }
-      final rows = <TgMessage>[];
-      var valid = true;
-      var repeatedCursor = false;
-      for (var index = 0; index < page.length; index++) {
-        var message = _historyRow(page[index], chatId);
-        if (message == null) {
-          valid = false;
-          continue;
-        }
-        final progress = turn.files[message.content.file?.id];
-        if (progress != null) message = _withFileProgress(message, progress);
-        // TDLib can repeat the cursor first. An overlapping answer can
-        // also carry unseen rows. Display those once, without replacing
-        // newer cached content or treating the page as a read boundary.
-        if (oldest > 0 && message.id >= oldest) {
-          if (index == 0 && message.id == oldest) {
-            repeatedCursor = true;
-            continue;
-          }
-          valid = false;
-          final cached = _messages[chatId]!;
-          final at = _position(cached, message.id);
-          if (at < cached.length && cached[at].id == message.id) continue;
-        }
-        if (rows.isNotEmpty && message.id >= rows.last.id) valid = false;
-        rows.add(message);
-      }
-      if (valid && repeatedCursor && rows.isEmpty && requested > 1) {
-        _fullyLoaded.add(chatId);
-        return !_needsLatest(chatId);
-      }
-      if (rows.isEmpty) return false;
       _unreadAnchors.remove(chatId);
-      _mergeHistoryPage(chat, rows, valid: valid, latest: oldest == 0);
+      _mergeHistoryPage(
+        chat,
+        rows,
+        valid: plan.valid,
+        latest: oldest == 0,
+        selection: plan.window,
+      );
       notifyListeners();
       return current() &&
           identical(_historyTurns[chatId], turn) &&

@@ -189,6 +189,176 @@ pub fn account_delivery(states: u8) -> Option<AccountDelivery> {
     Some(AccountDelivery { best, gateways })
 }
 
+/// One verified account as seen by up to sixteen competing membership
+/// heads. The caller orders heads by descending Lamport time, then record
+/// id. Device ordinals are local to each head's list; decisions from all
+/// heads are mapped onto each list before choosing a pin.
+pub const ACCOUNT_MERGE_WORDS: usize = 1 + 3 * 16;
+
+/// Return zero to leave a conflict for the owner, or a one-based list
+/// index, account role (bits 5..6), approvals (8..23) and devices eligible
+/// to stay projected (24..39). Malformed evidence is never a decision.
+pub fn merge_account(input: &[i64]) -> Option<i64> {
+    let (&policy, body) = input.split_first()?;
+    let (rows, extra) = body.as_chunks::<3>();
+    let prior = policy & 7; // 4 when the common ancestor did not hold it.
+    let mode = (policy >> 3) & 3; // off, retained, newly enabled.
+    let compromised = policy & 32 != 0;
+    let exclusions = policy >> 6;
+    if !(4..=ACCOUNT_MERGE_WORDS).contains(&input.len())
+        || !extra.is_empty()
+        || !(0..=256).contains(&exclusions)
+        || prior > 4
+        || mode > 2
+    {
+        return None;
+    }
+
+    let mut unresolved = exclusions > 16;
+    let mut role = prior;
+    let mut newest = 0;
+    let mut selected = 0;
+    for (index, row) in rows.iter().enumerate() {
+        let version = row[0] >> 4;
+        let listed = row[1] & 0xffff;
+        let approved = row[1] >> 16;
+        let excluded = row[2] & 0xffff;
+        let revoked = row[2] >> 16;
+        if !(1..=1 << 30).contains(&version)
+            || listed & (listed + 1) != 0
+            || (approved | excluded | revoked) & !listed != 0
+            || i64::from(excluded.count_ones()) > exclusions
+        {
+            return None;
+        }
+        // Distinct keys or admission epochs cannot authorize one another.
+        unresolved |= row[0] & 12 != 0;
+        if role == prior {
+            role = row[0] & 3;
+        }
+        if version > newest {
+            selected = index;
+            newest = version;
+        }
+    }
+    let chosen = &rows[selected];
+    let listed = chosen[1] & 0xffff;
+    let excluded = chosen[2] & 0xffff;
+    let revoked = chosen[2] >> 16;
+    let present = listed & !(excluded | revoked);
+    // A concurrent role edit can still carry the old approvals after
+    // confirmation is disabled. They are illegal in a non-confirming group.
+    let approved = if mode == 0 {
+        0
+    } else {
+        (chosen[1] >> 16) & !excluded
+    };
+    if unresolved || (mode == 2 && approved != present) {
+        // Never invent an approval for a sibling added on another branch.
+        return Some(0);
+    }
+    let eligible = if compromised {
+        0
+    } else if mode == 0 {
+        present
+    } else {
+        present & approved
+    };
+    Some((selected as i64 + 1) | (role << 5) | (approved << 8) | (eligible << 24))
+}
+
+/// One header and one row per device, with at most fifteen different
+/// non-owners on each of the sixteen branches and their common ancestor.
+pub const DEVICE_MERGE_WORDS: usize = 1 + 1 + 15 * 17;
+
+/// The caller orders unique device rows by ancestor then newest addition.
+/// A role is absent (0), member (1), moderator (2), admin (3) or owner (4).
+/// Each row packs the ancestor and merged account role, removal, identity
+/// and grant conflicts, account capability, then one role per sorted head.
+/// On success return the selected size and replace rows with roles. A
+/// conflict returns zero without publishing any part of the roster.
+pub fn merge_devices(words: &mut [i64]) -> Option<usize> {
+    const DENIED: i64 = 5;
+    const REMOVED: i64 = 1 << 6;
+    const IDENTITY_CONFLICT: i64 = 1 << 7;
+    const GRANT_CONFLICT: i64 = 1 << 8;
+    const CAPABLE: i64 = 1 << 9;
+    if !(2..=DEVICE_MERGE_WORDS).contains(&words.len()) {
+        return None;
+    }
+    let (header, rows) = words.split_first_mut()?;
+    let heads = (*header & 31) as usize;
+    let accounts = *header & 32 != 0;
+    if *header >> 6 != 0 || !(2..=16).contains(&heads) || rows.len() > 1 + 15 * (heads + 1) {
+        return None;
+    }
+    let mut sizes = [0_usize; 17];
+    let mut output = [0_u8; DEVICE_MERGE_WORDS - 1];
+    let mut count = 0;
+    let mut conflict = false;
+    for (index, &word) in rows.iter().enumerate() {
+        let prior = word & 7;
+        let account = (word >> 3) & 7;
+        if word >> (10 + 3 * heads) != 0
+            || prior > 4
+            || (prior == 4) != (index == 0)
+            || account > DENIED
+            || (!accounts && account != 0 && account != DENIED)
+        {
+            return None;
+        }
+        let mut drop = account == DENIED || word & REMOVED != 0;
+        let mut role = prior;
+        let mut seen = 0_u8;
+        sizes[0] += usize::from(prior != 0);
+        for (i, size) in sizes[1..=heads].iter_mut().enumerate() {
+            let next = (word >> (10 + 3 * i)) & 7;
+            if next > 4 || (next == 4) != (index == 0) {
+                return None;
+            }
+            if next == 0 {
+                // A missing incumbent was removed on this branch. An
+                // addition can be absent on all but its introducing branch.
+                drop |= prior != 0;
+                continue;
+            }
+            *size += 1;
+            seen |= 1 << next;
+            if role == prior {
+                role = next;
+            }
+        }
+        if seen == 0 && prior == 0 {
+            return None;
+        }
+        if drop || count == 16 {
+            conflict |= index == 0;
+            continue;
+        }
+        if account != 0 {
+            role = account;
+        }
+        // An old grant's role edit must not follow a new admission. For
+        // projected devices the merged account grant determines the role.
+        conflict |= word & IDENTITY_CONFLICT != 0
+            || (account == 0 && word & GRANT_CONFLICT != 0 && !seen.is_power_of_two())
+            || (accounts && role >= 3 && word & CAPABLE == 0)
+            || (role == 4) != (index == 0);
+        output[index] = role as u8;
+        count += 1;
+    }
+    if sizes[..=heads].iter().any(|&size| size > 16) {
+        return None;
+    }
+    if conflict {
+        return Some(0);
+    }
+    for (row, role) in rows.iter_mut().zip(output) {
+        *row = i64::from(role);
+    }
+    Some(count)
+}
+
 /// One page of already verified, visible mutations for the same target.
 /// Order is ascending (lamport, device, sequence, event). Keep the last
 /// eligible edit and deletion independently, so a later edit cannot undo
@@ -655,6 +825,100 @@ impl Roles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_merge_separates_new_roles_from_old_or_conflicting_grants() {
+        let owner = 4 | (4 << 10) | (4 << 13);
+        let role = 1 | (1 << 10) | (3 << 13);
+        let mut words = [2, owner, role, 1 | (1 << 10), 2 << 13];
+        assert_eq!(merge_devices(&mut words), Some(3));
+        assert_eq!(words, [2, 4, 3, 0, 2]);
+        for conflict in [1 << 7, 1 << 8] {
+            let mut rows = [2, owner, role | conflict];
+            let before = rows;
+            assert_eq!(merge_devices(&mut rows), Some(0));
+            assert_eq!(rows, before);
+        }
+        let capable = owner | (1 << 9);
+        assert_eq!(merge_devices(&mut [34, capable, role]), Some(0));
+        let mut assigned = [34, capable, role | (2 << 3) | (1 << 8)];
+        assert_eq!(merge_devices(&mut assigned), Some(2));
+        assert_eq!(assigned, [34, 4, 2]);
+        assert_eq!(merge_devices(&mut [34, capable | (5 << 3), role]), Some(0));
+        assert_eq!(merge_devices(&mut [2, owner, role | (1 << 16)]), None);
+        assert_eq!(merge_devices(&mut [2, owner, 4 << 13]), None);
+        assert_eq!(merge_devices(&mut [2, owner, 0]), None);
+        assert_eq!(merge_devices(&mut [2, owner, -1]), None);
+    }
+
+    #[test]
+    fn device_merge_bounds_every_head_and_keeps_the_first_sixteen_survivors() {
+        let mut words = [0; DEVICE_MERGE_WORDS];
+        words[0] = 16;
+        words[1] = 4;
+        words[2..17].fill(1); // The ancestor's fifteen members all left.
+        for i in 0..16 {
+            let offset = 10 + 3 * i;
+            words[1] |= 4 << offset;
+            words[17 + 15 * i..32 + 15 * i].fill(1 << offset);
+        }
+        let mut invalid = words;
+        invalid[2] |= 1 << 10;
+        assert_eq!(merge_devices(&mut invalid), None);
+        assert_eq!(merge_devices(&mut words), Some(16));
+        assert_eq!(words[1], 4);
+        assert_eq!(words[2..17], [0; 15]);
+        assert_eq!(words[17..32], [1; 15]);
+        assert!(words[32..].iter().all(|&role| role == 0));
+    }
+
+    #[test]
+    fn account_merge_picks_role_and_pin_independently_and_preserves_deny() {
+        // Confirming. The latest title edit carries the old member role.
+        // A moderator promotion and a newer pin were on separate branches.
+        let mut rows = [8 | 64, 16, 0x30003, 0, 17, 0x30003, 0, 32, 0x7000f, 0x40002];
+        let expected = 3 | (1 << 5) | (5 << 8) | (1 << 24);
+        assert_eq!(merge_account(&rows), Some(expected));
+        rows[0] |= 32;
+        assert_eq!(merge_account(&rows), Some(expected & 0xffffff));
+        rows[0] = 64;
+        assert_eq!(merge_account(&rows), Some(3 | (1 << 5) | (9 << 24)));
+        rows[0] = 16 | 64;
+        assert_eq!(merge_account(&rows), Some(0));
+    }
+
+    #[test]
+    fn account_merge_refuses_ambiguous_evidence_or_malformed_ordinals() {
+        for conflict in [4, 8, 12] {
+            assert_eq!(merge_account(&[4, 18, 1, 0, 16 | conflict, 1, 0]), Some(0));
+        }
+        assert_eq!(merge_account(&[17 << 6, 16, 1, 0]), Some(0));
+        for bad in [
+            [5, 16, 1, 0],
+            [24, 16, 1, 0],
+            [-1, 16, 1, 0],
+            [0, 0, 1, 0],
+            [0, (1 << 34) + 16, 1, 0],
+            [0, 16, 5, 0],
+            [0, 16, 0x20001, 0],
+            [0, 16, 1, 1],
+            [64, 16, 1, 2],
+            [0, 16, 1, 0x20000],
+            [0, 16, -1, 0],
+            [0, 16, 1, -1],
+        ] {
+            assert_eq!(merge_account(&bad), None);
+        }
+        assert_eq!(merge_account(&[]), None);
+        assert_eq!(merge_account(&[0, 16, 1, 0, 16]), None);
+        let mut full = vec![16 | 4];
+        for _ in 0..16 {
+            full.extend([1 << 34 | 2, 0xffff_ffff, 0]);
+        }
+        assert_eq!(merge_account(&full), Some(1 | 64 | (0xffff_ffff << 8)));
+        full.extend([16, 1, 0]);
+        assert_eq!(merge_account(&full), None);
+    }
 
     #[test]
     fn group_receipts_select_a_single_progress_state_and_only_live_gateways() {

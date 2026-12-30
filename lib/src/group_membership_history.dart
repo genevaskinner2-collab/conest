@@ -395,17 +395,19 @@ class GroupMembershipHistory {
 
   /// A record has at most 16 parents and 16 active members (see
   /// [GroupMembershipRecord.fromEvent]).
-  static const int maxMergeParents = 16;
-  static const int maxMergedMembers = 16;
+  static const int maxMergeParents = GroupDeviceMerge.maxBranches;
+  static const int maxMergedMembers = GroupDeviceMerge.maxMembers;
 
-  String? _effectiveKey;
+  (int, int?)? _effectiveKey;
   List<String> _effectiveCache = const [];
 
   List<String> get _effectiveHeads {
+    // Every head change appends a verified record. Read-only observers
+    // can reuse this projection without sorting all heads or joining IDs.
+    final key = (_records.length, view?.epoch);
+    if (_effectiveKey == key) return _effectiveCache;
     final all = _heads.toList()..sort();
     if (all.length < 2) return all;
-    final key = '${all.join(',')}|${view?.epoch}';
-    if (_effectiveKey == key) return _effectiveCache;
     // What a record on a branch since the fork shows about its author, over
     // every head's ancestry.
     final union = <String, AccountFacts>{};
@@ -557,7 +559,9 @@ class GroupMembershipHistory {
   Set<String> accountIdsAt(String membershipId) {
     final record = _records[membershipId];
     if (record == null) return const {};
-    return {for (final entry in groupOf(record).memberAccounts) entry.accountId};
+    return {
+      for (final entry in groupOf(record).memberAccounts) entry.accountId,
+    };
   }
 
   /// Devices that are members in some current head.
@@ -637,8 +641,8 @@ class GroupMembershipHistory {
   /// - every account at its newest pinned list; projected devices that list
   ///   and the revocations no longer allow are dropped.
   /// Branches signed by a revoked device are no heads (see [hasConflict]).
-  /// Null when there is no fork or the heads do not share an owner (a
-  /// handoff in one of them needs its own resolution).
+  /// Null for incompatible grants or identities, a dissolved head or
+  /// an ownership handoff requiring a separate resolution.
   GroupRecord? mergedHeads() {
     final parents = heads;
     if (parents.length < 2) return null;
@@ -651,7 +655,9 @@ class GroupMembershipHistory {
     }
     final base = groupOf(authority);
     final groups = [for (final record in records) groupOf(record)];
-    if (groups.any((group) => group.ownerDeviceId != base.ownerDeviceId)) {
+    if (groups.any(
+      (group) => group.isDissolved || group.ownerDeviceId != base.ownerDeviceId,
+    )) {
       return null;
     }
     // Latest head first: its copy of a member and its changes win.
@@ -668,199 +674,91 @@ class GroupMembershipHistory {
       return baseValue;
     }
 
-    // Devices.
-    final baseActive = base.activeMemberDeviceIds.toSet();
-    final removedNow = <String>{};
-    final removedIds = <String>{};
-    final readded = <String>{};
-    for (final group in groups) {
-      final active = group.activeMemberDeviceIds.toSet();
-      removedNow.addAll(baseActive.difference(active));
-      for (final id in group.removedDeviceIds) {
-        if (!base.removedDeviceIds.contains(id)) {
-          removedNow.add(id);
-          removedIds.add(id);
-        }
-      }
-    }
-    for (final group in groups) {
-      for (final id in base.removedDeviceIds) {
-        if (group.hasActiveMember(id)) readded.add(id);
-      }
-    }
-    final active = <String>[
-      for (final id in base.memberDeviceIds)
-        if (baseActive.contains(id) && !removedNow.contains(id)) id,
-    ];
-    for (final i in order) {
-      for (final id in groups[i].activeMemberDeviceIds) {
-        if (!baseActive.contains(id) &&
-            !removedNow.contains(id) &&
-            !active.contains(id)) {
-          active.add(id);
-        }
-      }
-    }
-    GroupMemberProfile? profileOf(String id) {
-      for (final i in order) {
-        if (groups[i].hasActiveMember(id)) {
-          return groups[i].memberProfileFor(id);
-        }
-      }
-      return base.memberProfileFor(id);
-    }
-
-    GroupMemberRole? roleIn(GroupRecord group, String id) =>
-        group.hasActiveMember(id) ? group.roleFor(id) : null;
-    GroupMemberRole roleOf(String id) {
-      if (baseActive.contains(id)) {
-        final before = roleIn(base, id);
-        for (final i in order) {
-          final role = roleIn(groups[i], id);
-          if (role != null && role != before) return role;
-        }
-        return before ?? GroupMemberRole.member;
-      }
-      for (final i in order) {
-        final role = roleIn(groups[i], id);
-        if (role != null) return role;
-      }
-      return GroupMemberRole.member;
-    }
-
     // Accounts: kept when some branch holds them and none removed them.
+    final previous = {
+      for (final entry in base.memberAccounts) entry.accountId: entry,
+    };
     final goneAccounts = <String>{};
     for (final group in groups) {
-      for (final entry in base.memberAccounts) {
-        if (!group.memberAccounts.any((e) => e.accountId == entry.accountId)) {
-          goneAccounts.add(entry.accountId);
-        }
-      }
+      final held = {for (final entry in group.memberAccounts) entry.accountId};
+      goneAccounts.addAll(previous.keys.where((id) => !held.contains(id)));
     }
-    final accountIds = <String>[
-      for (final entry in base.memberAccounts)
-        if (!goneAccounts.contains(entry.accountId)) entry.accountId,
-    ];
+    final branches = <String, List<GroupAccountBranch>>{
+      for (final id in previous.keys)
+        if (!goneAccounts.contains(id)) id: [],
+    };
     for (final i in order) {
       for (final entry in groups[i].memberAccounts) {
-        if (!accountIds.contains(entry.accountId) &&
-            !goneAccounts.contains(entry.accountId)) {
-          accountIds.add(entry.accountId);
-        }
+        if (goneAccounts.contains(entry.accountId)) continue;
+        final list = lists.get(entry.listDigest);
+        if (list == null) return null;
+        (branches[entry.accountId] ??= []).add((
+          entry: entry,
+          list: list,
+          admission: records[i].accountAdmission(entry),
+        ));
       }
     }
+    if (branches.length > maxGroupAccounts) return null;
     final confirm = pick(base.confirmNewDevices, (g) => g.confirmNewDevices);
     final entries = <GroupAccountMember>[];
-    final drop = <String>{};
-    for (final accountId in accountIds) {
-      final baseEntry = base.memberAccounts
-          .where((e) => e.accountId == accountId)
-          .firstOrNull;
-      final holders = [
-        for (final i in order)
-          ?groups[i].memberAccounts
-              .where((e) => e.accountId == accountId)
-              .firstOrNull,
-      ];
-      var chosen = holders.first;
-      for (final held in holders) {
-        if (held.listVersion > chosen.listVersion) chosen = held;
-      }
-      final role = baseEntry == null
-          ? holders.first.role
-          : holders
-                    .map((e) => e.role)
-                    .where((r) => r != baseEntry.role)
-                    .firstOrNull ??
-                baseEntry.role;
-      final excluded = {for (final h in holders) ...h.excludedDeviceIds};
-      var approved = {
-        for (final h in holders) ...h.approvedDeviceIds,
-      }.difference(excluded);
-      final list = lists.get(chosen.listDigest);
-      var facts = AccountFacts.empty;
+    final keys = <String>{};
+    final grants = <String, GroupDeviceGrant>{};
+    // Each parent pins identities independently. Check every pin before
+    // constructing a proposal, including certificates outside the roster.
+    bool agrees(String id, _Ident expected) {
       for (final record in records) {
-        facts = facts.merge(accountFacts(record.id, chosen.accountKeyBase64));
+        final pin = _facts[record.id]!.identities[id];
+        if (pin != null && pin != expected) return false;
       }
-      if (list != null) {
-        approved = {
-          for (final id in approved)
-            if (list.deviceFor(id) != null) id,
-        };
-      }
-      final entry = chosen.copyWith(
-        role: role,
-        approvedDeviceIds: approved.toList()..sort(),
-        excludedDeviceIds: excluded.toList()..sort(),
-      );
-      entries.add(entry);
-      for (final id in active) {
-        final profile = profileOf(id);
-        if (profile == null || profile.accountId != accountId) continue;
-        if (list == null ||
-            list.deviceFor(id) == null ||
-            facts.compromised ||
-            facts.revoked.contains(id) ||
-            excluded.contains(id) ||
-            (confirm && !approved.contains(id))) {
-          drop.add(id);
-        }
-      }
-    }
-    // Devices of an account that is gone leave with it.
-    for (final id in active) {
-      final profile = profileOf(id);
-      if (profile != null && goneAccounts.contains(profile.accountId)) {
-        drop.add(id);
-      }
-    }
-    if (drop.contains(base.ownerDeviceId)) return null;
-    // A record holds at most 16 active members: when the branches together
-    // added more, the later additions wait (the base members come first).
-    final kept = [
-      for (final id in active)
-        if (!drop.contains(id)) id,
-    ].take(maxMergedMembers).toList();
-    final profiles = [for (final id in kept) ?profileOf(id)];
-    // A projected device has its account's role; the others the merged one.
-    String? accountRole(String id) {
-      final accountId = profileOf(id)?.accountId;
-      for (final entry in entries) {
-        if (entry.accountId == accountId) {
-          return entry.role == GroupAccountRole.owner
-              ? 'admin'
-              : entry.role.name;
-        }
-      }
-      return null;
+      return true;
     }
 
-    final admins = <String>[];
-    final moderators = <String>[];
-    for (final id in kept) {
-      if (id == base.ownerDeviceId) continue;
-      final byAccount = accountRole(id);
-      final role = byAccount == null
-          ? roleOf(id)
-          : switch (byAccount) {
-              'admin' => GroupMemberRole.admin,
-              'moderator' => GroupMemberRole.moderator,
-              _ => GroupMemberRole.member,
-            };
-      if (role == GroupMemberRole.admin) admins.add(id);
-      if (role == GroupMemberRole.moderator) moderators.add(id);
+    for (final branch in branches.entries) {
+      final accountId = branch.key;
+      final key = branch.value.first.entry.accountKeyBase64;
+      if (!keys.add(key)) return null;
+      var facts = AccountFacts.empty;
+      for (final record in records) {
+        facts = facts.merge(accountFacts(record.id, key));
+      }
+      final merged = GroupAuthorityCore.mergeAccount(
+        branches: branch.value,
+        prior: previous[accountId]?.role,
+        previouslyConfirmed: base.confirmNewDevices,
+        confirm: confirm,
+        compromised: facts.compromised,
+        revoked: facts.revoked,
+      );
+      if (merged == null) return null;
+      for (final cert in lists.get(merged.entry.listDigest)!.devices) {
+        if (!agrees(cert.deviceId, _Ident.ofCert(cert))) return null;
+      }
+      entries.add(merged.entry);
+      grants[accountId] = (role: merged.entry.role, eligible: merged.eligible);
     }
+    final roster = GroupDeviceMerge.select(
+      base: base,
+      branches: [
+        for (final i in order)
+          (group: groups[i], admissions: records[i].admissions),
+      ],
+      accounts: grants,
+      goneAccounts: goneAccounts,
+      identityAgrees: (profile) =>
+          agrees(profile.deviceId, _Ident.ofProfile(profile)),
+    );
+    if (roster == null) return null;
     return base.copyWith(
       title: pick(base.title, (g) => g.title),
       confirmNewDevices: confirm,
-      memberDeviceIds: kept,
-      memberProfiles: profiles,
-      adminDeviceIds: admins,
-      moderatorDeviceIds: moderators,
-      removedDeviceIds: {
-        ...base.removedDeviceIds,
-        ...removedIds,
-      }.difference(readded.difference(removedNow)).toList(),
+      memberDeviceIds: [
+        for (final profile in roster.profiles) profile.deviceId,
+      ],
+      memberProfiles: roster.profiles,
+      adminDeviceIds: roster.admins,
+      moderatorDeviceIds: roster.moderators,
+      removedDeviceIds: roster.removed,
       memberAccounts: entries,
       membershipVersion: nextVersion,
     );
@@ -954,7 +852,8 @@ class GroupMembershipHistory {
         confirmNewDevices: headGroup.confirmNewDevices,
         pins: this.lists,
       )) {
-        if (_siblingProfile(head, cert.deviceId)?.accountId == entry.accountId) {
+        if (_siblingProfile(head, cert.deviceId)?.accountId ==
+            entry.accountId) {
           result.add(cert.deviceId);
         }
       }
@@ -1130,9 +1029,7 @@ class GroupMembershipHistory {
   /// Whether [deviceId] is active in every head (during a fork).
   bool activeInEveryHead(String deviceId) =>
       _heads.isNotEmpty &&
-      _effectiveHeads.every(
-        (id) => _mayReceive(_records[id]!, deviceId),
-      );
+      _effectiveHeads.every((id) => _mayReceive(_records[id]!, deviceId));
 
   /// A candidate index can be validated before its proof is flushed, then
   /// published only after the journal append succeeds.
@@ -2183,9 +2080,9 @@ class GroupMembershipHistory {
         final account = _facts[head.id]?.identities[author]?.accountId;
         if (account == null ||
             !removal.value.any(
-              (id) => groupOf(_records[id]!).memberAccounts.any(
-                (entry) => entry.accountId == account,
-              ),
+              (id) => groupOf(
+                _records[id]!,
+              ).memberAccounts.any((entry) => entry.accountId == account),
             )) {
           continue;
         }
@@ -2305,8 +2202,8 @@ class GroupMembershipHistory {
       final facts = lists.factsFor(entry);
       final local = lists.knows(entry) ? lists.current(accountId) : null;
       final pinned = this.lists.pinnedListFor(entry);
-      final newest = pinned != null &&
-              (local == null || pinned.version > local.version)
+      final newest =
+          pinned != null && (local == null || pinned.version > local.version)
           ? pinned
           : local;
       return lists.compromisedWith(entry, this.lists) ||

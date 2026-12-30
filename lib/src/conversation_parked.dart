@@ -7,15 +7,40 @@ final _parkedSizes = Expando<int>();
 int _parkedEnvelopeBytes(HeldEnvelope row) =>
     _parkedSizes[row] ??= utf8.encode(row.envelopeJson).length;
 
+// UTF-8 cannot be shorter than the number of UTF-16 code units. Reject a
+// corrupt oversized row without allocating a second copy.
+int _parkedAdmissionBytes(HeldEnvelope row) => row.envelopeJson.length > 65536
+    ? row.envelopeJson.length
+    : _parkedEnvelopeBytes(row);
+
 ParkedAction _parkedAction(HeldEnvelope row, DateTime now, {int? replays}) =>
     parkedAction(
-      // Reject a corrupt oversized row before allocating a second copy.
-      row.envelopeJson.length > 65536
-          ? row.envelopeJson.length
-          : _parkedEnvelopeBytes(row),
+      _parkedAdmissionBytes(row),
       now.difference(row.receivedAt),
       replays ?? row.replays,
     );
+
+List<HeldEnvelope>? _retainedParked(
+  List<HeldEnvelope> rows,
+  DateTime now, {
+  HeldEnvelope? incoming,
+}) => retainParked(
+  rows,
+  incoming: incoming,
+  facts: (row) => (
+    sender: row.senderDeviceId,
+    bytes: _parkedAdmissionBytes(row),
+    age: now.difference(row.receivedAt),
+    replays: row.replays,
+    // A repeat keeps the exact ingress, replay allowance and original
+    // lifetime. Matching the sender alone cannot renew another key's lease.
+    duplicate:
+        incoming != null &&
+        row.senderDeviceId == incoming.senderDeviceId &&
+        row.peerKey == incoming.peerKey &&
+        row.envelopeJson == incoming.envelopeJson,
+  ),
+);
 
 class _ParkedFlight {
   _ParkedFlight(this.owner, this.peer);
@@ -37,12 +62,14 @@ extension _ConversationParked on MessengerController {
   bool _expireParked() {
     final rows = _snapshot.parkedUnreadable;
     if (rows.isEmpty) return false;
+    final owner = appModeOwner;
     final now = _now().toUtc();
-    final kept = [
-      for (final row in rows)
-        if (_parkedAction(row, now) == ParkedAction.retain) row,
-    ];
-    if (rows.length == kept.length) return false;
+    if (!identical(owner, appModeOwner) ||
+        !identical(rows, _snapshot.parkedUnreadable)) {
+      return false;
+    }
+    final kept = _retainedParked(rows, now)!;
+    if (identical(rows, kept)) return false;
     _snapshot = _snapshot.copyWith(parkedUnreadable: kept);
     return true;
   }
@@ -69,7 +96,9 @@ extension _ConversationParked on MessengerController {
       return false;
     }
     final now = _now().toUtc();
-    if (!identical(owner, appModeOwner)) return false;
+    if (!identical(owner, appModeOwner) || _historyInactive) return false;
+    final live = _ratchetPeer(envelope.senderDeviceId);
+    if (live == null || !contact.sameRecipientAs(live)) return false;
     final encoded = jsonEncode(envelope.toJson());
     final incoming = HeldEnvelope(
       senderDeviceId: contact.deviceId,
@@ -79,43 +108,12 @@ extension _ConversationParked on MessengerController {
       peerKey: contact.publicKeyBase64,
       lanIngress: lanIngress,
     );
-    if (_parkedAction(incoming, now) != ParkedAction.retain) return false;
     final rows = _snapshot.parkedUnreadable;
-    for (final row in rows) {
-      // Repeated leases retry the durable save, preserving original
-      // ingress permission, lifetime and remaining replay allowance.
-      if (row.senderDeviceId == contact.deviceId &&
-          row.peerKey == incoming.peerKey &&
-          row.envelopeJson == encoded &&
-          _parkedAction(row, now) == ParkedAction.retain) {
-        return true;
-      }
+    final kept = _retainedParked(rows, now, incoming: incoming);
+    if (kept == null) return false;
+    if (!identical(rows, kept)) {
+      _snapshot = _snapshot.copyWith(parkedUnreadable: kept);
     }
-    final kept = <HeldEnvelope>[incoming];
-    var total = _parkedEnvelopeBytes(incoming);
-    final used = <String, int>{contact.deviceId: total};
-    for (final row in rows.reversed) {
-      final id = row.senderDeviceId;
-      final sender = used[id] ?? 0;
-      if (sender < 0 || row.envelopeJson.length > 65536) continue;
-      final bytes = _parkedEnvelopeBytes(row);
-      final action = parkedAction(
-        bytes,
-        now.difference(row.receivedAt),
-        row.replays,
-        senderBytes: sender,
-        totalBytes: total,
-      );
-      if (action == ParkedAction.queueFull) break;
-      if (action == ParkedAction.senderFull) used[id] = -1;
-      if (action != ParkedAction.retain) continue;
-      used[id] = sender + bytes;
-      total += bytes;
-      kept.add(row);
-    }
-    _snapshot = _snapshot.copyWith(
-      parkedUnreadable: kept.reversed.toList(growable: false),
-    );
     return true;
   }
 

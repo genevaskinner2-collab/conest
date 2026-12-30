@@ -8,6 +8,175 @@ class _TrialVault extends _MemoryVaultStore {
   bool get enableProviderReservationTrial => enabled;
 }
 
+void _disposeAfterTrialSaves(MessengerController controller) {
+  addTearDown(() async {
+    try {
+      // The temporary key and journal must outlive the final asynchronous
+      // write after a profile is reopened or a file is paused.
+      await controller.flushPendingChanges();
+    } finally {
+      controller.dispose();
+    }
+  });
+}
+
+/// Two real controllers and a file-backed sender vault. Only the server
+/// sockets and the XMPP service's private HTTPS storage are faked.
+class _XmppCopyPair {
+  final network = FakeXmppServer()
+    ..addAccount('sender', 'synthetic')
+    ..addAccount('receiver', 'synthetic')
+    ..addAccount('other', 'synthetic');
+  final http = FakeXmppUpload();
+  final relay = _FakeRelayClient();
+  late MessengerController sender;
+  late MessengerController receiver;
+  late VaultStore vault;
+  late Uint8List bytes;
+  late String id;
+  int requests = 0;
+  Duration elapsed = Duration.zero;
+  DateTime get now => DateTime.now().toUtc().add(elapsed);
+
+  ChatMessage get row => sender
+      .messagesFor(receiver.identity!.deviceId)
+      .singleWhere((message) => message.attachment?.id == id);
+
+  Future<void> start({
+    int size = 71023,
+    int? limit = 131088,
+    bool enabled = true,
+    bool receiverEnabled = true,
+    bool differentLogin = false,
+    EnergyPolicy? senderEnergy,
+    EnergyPolicy? receiverEnergy,
+  }) async {
+    final old = MessengerController.blobLeaveDelay;
+    MessengerController.blobLeaveDelay = const Duration(minutes: 2);
+    addTearDown(() => MessengerController.blobLeaveDelay = old);
+    network.providerUploadLimit = limit;
+    final root = _tempDirRemovedAfterTest('conest-xmpp-copy-');
+    vault = VaultStore(
+      enableProviderReservationTrial: enabled,
+      vaultFileProvider: () async => File('${root.path}/vault'),
+      keyProvider: FileVaultKeyProvider(
+        fileProvider: () async => File('${root.path}/key'),
+      ),
+    );
+    addTearDown(vault.closeGroupHistory);
+    Future<MessengerController> open(String name, VaultStore store) async {
+      final controller = await _createController(
+        relayClient: relay,
+        vaultStore: store,
+        displayName: name,
+        nowProvider: () => now,
+        lanAddresses: const [],
+        energyPolicy:
+            (identical(store, vault) ? senderEnergy : receiverEnergy) ??
+            EnergyPolicy.fixed(EnergyMode.unconstrained),
+        xmppNetwork: XmppNetwork(
+          connector: network.connect,
+          webSocketConnector: network.connectWebSocket,
+          webSocketLookup: null,
+        ),
+      );
+      _disposeAfterTrialSaves(controller);
+      return controller;
+    }
+
+    sender = await open('Sender', vault);
+    receiver = await open('Receiver', _TrialVault(receiverEnabled));
+    await _pairControllers(sender, receiver);
+    await receiver.updateGlobalConnectivity(
+      receiver.identity!.connectivity.copyWith(
+        autoDownloadPreset: AutoDownloadPreset.custom,
+      ),
+    );
+    for (final device in [sender, receiver]) {
+      final name = device == sender ? 'sender' : 'receiver';
+      await device.enableXmppCarrier(
+        jid: '$name@xmpp.test',
+        password: 'synthetic',
+      );
+      if (device == sender && differentLogin) {
+        await device.enableXmppChats(
+          jid: 'other@xmpp.test',
+          password: 'synthetic',
+        );
+      } else {
+        await device.enableXmppChats();
+      }
+      await _waitForIroh(
+        () =>
+            device.xmppChannel?.state == XmppCarrierState.connected &&
+            device.xmppChatClient?.canSendFiles == true,
+      );
+      await device.flushPendingChanges();
+    }
+    relay.shouldFailStore = (_, _, _, _, envelope) {
+      if (envelope.kind == 'attachment_chunk_request') {
+        requests++;
+        return true;
+      }
+      return envelope.kind == 'attachment_chunk';
+    };
+    bytes = Uint8List(size)..last = 29;
+    await sender.sendAttachment(
+      contact: sender.contacts.single,
+      bytes: bytes,
+      fileName: 'report.bin',
+    );
+    id = sender
+        .messagesFor(receiver.identity!.deviceId)
+        .singleWhere((message) => message.hasAttachment)
+        .attachment!
+        .id;
+    await _waitForIroh(() {
+      unawaited(receiver.pollNow());
+      return receiver.attachmentAwaitingAcceptance(id) &&
+          (row.state == DeliveryState.relayed ||
+              row.state == DeliveryState.local);
+    });
+  }
+
+  Future<bool> upload() async {
+    final action = sender.reviewXmppCopy(id);
+    expect(action, isNotNull);
+    expect(action!.outbound, isTrue);
+    expect(action.account, 'sender@xmpp.test');
+    expect(action.service, network.uploadDomain);
+    return http.run(action.confirm);
+  }
+
+  Future<void> arrive() async {
+    await _waitForIroh(() {
+      unawaited(receiver.pollNow());
+      return receiver.canReviewXmppCopy(id);
+    }, reason: 'Missing authenticated XMPP copy notice');
+  }
+
+  Future<bool> download() => http.run(receiver.reviewXmppCopy(id)!.confirm);
+
+  Future<void> waitForDelivery() async {
+    final elapsed = Stopwatch()..start();
+    do {
+      await Future.wait([sender.pollNow(), receiver.pollNow()]);
+      if (row.state == DeliveryState.delivered ||
+          row.state == DeliveryState.read) {
+        expect(receiver.attachmentBytesFor(id), bytes);
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    } while (elapsed.elapsed < const Duration(seconds: 5));
+    fail(
+      'No verified file completion. Sender ${row.state}, '
+      'receiver local ${receiver.attachmentAvailableLocally(id)}, '
+      'peer requests $requests, '
+      'stored ${relay.storedEnvelopes.map((e) => e.kind).toSet()}',
+    );
+  }
+}
+
 class _StoredPieceMedia extends FakeMatrixNative {
   _StoredPieceMedia() : super(FakeMatrixHub()) {
     rooms = [
@@ -112,8 +281,10 @@ class _TrialTransfer implements ProviderAccess {
       vaultStore: vault,
       mailConnector: trialMailbox ?? server?.connect,
     );
-    addTearDown(sender.dispose);
-    if (vault != null) {
+    if (vault == null) {
+      addTearDown(sender.dispose);
+    } else {
+      _disposeAfterTrialSaves(sender);
       if (trialMailbox == null) {
         await sender.enableChatmailCarrier('chat.test');
       } else {
@@ -432,6 +603,531 @@ class _IndependentRelays extends _FakeRelayClient {
 }
 
 void registerProviderControllerCases() {
+  group('M53 XMPP retained copy', () {
+    testWidgets('Transfers asks before disclosure and retires a stale choice', (
+      tester,
+    ) async {
+      final pair = _XmppCopyPair();
+      await tester.runAsync(pair.start);
+      final updates = _createUpdateService();
+      final theme = app.ConestThemeController.memory();
+      addTearDown(updates.dispose);
+      addTearDown(theme.dispose);
+
+      Future<void> open(MessengerController controller, String action) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            key: ValueKey(controller),
+            home: ListenableBuilder(
+              listenable: controller,
+              builder: (context, _) => app.HomeScreen(
+                controller: controller,
+                updateService: updates,
+                buildInfo: _createBuildInfo(),
+                themeController: theme,
+                palette: app.ConestPalette(),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.byIcon(Icons.menu).first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        final transfers = find.descendant(
+          of: find.byType(Drawer),
+          matching: find.text('Transfers'),
+        );
+        await tester.ensureVisible(transfers);
+        await tester.tap(transfers);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        final button = find.text(action);
+        expect(button, findsOneWidget);
+        await tester.ensureVisible(button);
+        await tester.tap(button);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byType(AlertDialog), findsOneWidget);
+        expect(find.text('upload.xmpp.test'), findsOneWidget);
+        expect(find.textContaining('piece.bin'), findsNothing);
+        // The transfer tile underneath may show its ordinary relay route.
+        // The dialog exposes no URL, and the private slot appears nowhere.
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.textContaining('https://'),
+          ),
+          findsNothing,
+        );
+        expect(find.textContaining('https://upload.xmpp.test'), findsNothing);
+        expect(find.widgetWithText(FilledButton, action), findsOneWidget);
+      }
+
+      Future<void> dismiss() async {
+        await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byType(AlertDialog), findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+
+      await open(pair.sender, 'Offer an XMPP copy');
+      expect(find.text('sender@xmpp.test'), findsOneWidget);
+      expect(find.textContaining('service may keep'), findsOneWidget);
+      await dismiss();
+      expect(pair.network.uploads, isEmpty);
+      expect(pair.http.opened, 0);
+      await tester.runAsync(() async {
+        expect(await pair.upload(), isTrue);
+        await pair.arrive();
+      });
+      await open(pair.receiver, 'Download via XMPP');
+      expect(find.text('receiver@xmpp.test'), findsOneWidget);
+      expect(find.textContaining('see when you connect'), findsOneWidget);
+      await tester.runAsync(pair.receiver.disableXmppChats);
+      await tester.pump();
+      expect(
+        find.textContaining('regular transfer is still available'),
+        findsOneWidget,
+      );
+      final button = tester.widget<FilledButton>(
+        find.widgetWithText(FilledButton, 'Download via XMPP'),
+      );
+      expect(button.onPressed, isNull);
+      await dismiss();
+      expect(pair.http.gets, 0);
+      expect(pair.receiver.attachmentAwaitingAcceptance(pair.id), isTrue);
+    });
+
+    test(
+      'a notice needs the authenticated dispatcher and exact offer',
+      () async {
+        final pair = _XmppCopyPair();
+        await pair.start();
+        final sender = pair.sender.identity!;
+        final recipient = pair.receiver.identity!.deviceId;
+        final now = pair.now.millisecondsSinceEpoch;
+        final fields = <String, dynamic>{
+          'transfer': pair.id,
+          'object': 'block0',
+          'message': pair.row.id,
+          'recipient': recipient,
+          'length': pair.bytes.length + 16,
+          'digest': 'a' * 64,
+          'expiresAtMs': now + 600000,
+          'url': 'https://upload.xmpp.test/get/opaque?key=private',
+        };
+        // The deployed relay handler by itself conveys no peer authority.
+        pair.receiver.handleBlobAnnouncementForTesting(sender.deviceId, {
+          'retainedXmppV1': fields,
+        });
+        expect(pair.receiver.canReviewXmppCopy(pair.id), isFalse);
+
+        final crypto = CryptoService(identityProvider: () => sender);
+        var index = 0;
+        for (final change in <Map<String, dynamic>>[
+          {'recipient': sender.deviceId},
+          {'object': 'other'},
+          {'message': 'other'},
+          {'transfer': 'other'},
+          {'length': pair.bytes.length},
+          {'digest': 'a' * 63},
+          {'expiresAtMs': now - 1},
+          {'expiresAtMs': now + 3600000},
+          {'url': 'http://upload.xmpp.test/get/opaque'},
+          {'url': 'https://other.test/get/opaque'},
+          {'url': 'https://upload.xmpp.test:444/get/opaque'},
+          {'url': 'https://sender@upload.xmpp.test/get/opaque'},
+          {'url': 'https://upload.xmpp.test/get/opaque#extra'},
+          {'url': 'https://upload.xmpp.test/get/opaque\n'},
+          {'extra': 'field'},
+          {},
+        ]) {
+          final envelope = await crypto.encryptPayloadEnvelope(
+            kind: 'attachment_blobs',
+            messageId: 'ablob-case-${index++}',
+            conversationId: crypto.conversationIdFor(recipient),
+            senderAccountId: sender.accountId,
+            senderDeviceId: sender.deviceId,
+            recipientDeviceId: recipient,
+            contact: pair.sender.contacts.single,
+            plaintext: jsonEncode({
+              'retainedXmppV1': {...fields, ...change},
+              if (change.isEmpty) 'attachmentId': pair.id,
+            }),
+          );
+          expect(await pair.receiver.processEnvelopesForTesting([envelope]), 1);
+          expect(
+            pair.receiver.canReviewXmppCopy(pair.id),
+            isFalse,
+            reason: 'case $index',
+          );
+        }
+        expect(pair.http.opened, 0);
+        expect(pair.receiver.attachmentAwaitingAcceptance(pair.id), isTrue);
+        expect(await pair.upload(), isTrue);
+        await pair.arrive();
+        expect(pair.http.gets, 0);
+        expect(pair.relay.blobGets, 0);
+      },
+    );
+
+    test('only an approved encrypted notice can deliver the file', () async {
+      final pair = _XmppCopyPair();
+      const read = 'https://upload.xmpp.test/get/opaque?key=private';
+      pair.network.providerGetUrl = read;
+      await pair.start();
+      expect(await pair.upload(), isTrue);
+      expect(pair.network.uploads, [(read, 'piece.bin')]);
+      expect(pair.http.puts, 1);
+      expect(pair.http.putUrl.toString(), 'https://upload.xmpp.test/put/0');
+      expect(pair.http.putHeaders, {'authorization': 'Basic token0'});
+      expect(pair.http.stored, hasLength(pair.bytes.length + 16));
+      expect(pair.http.stored!.take(pair.bytes.length), isNot(pair.bytes));
+      expect(pair.sender.canReviewXmppCopy(pair.id), isFalse);
+      expect(pair.row.state.awaitsRecipientAck, isTrue);
+      await pair.arrive();
+      final notices = pair.relay.storedEnvelopes
+          .where((e) => e.kind == 'attachment_blobs')
+          .toList();
+      expect(notices, isNotEmpty);
+      for (final notice in notices) {
+        expect(notice.ciphertextBase64, isNotEmpty);
+        expect(notice.payloadBase64, isNull);
+        expect(jsonEncode(notice), isNot(contains('private')));
+      }
+      expect(pair.sender.xmppChats.chats, isEmpty);
+      expect(pair.receiver.xmppChats.chats, isEmpty);
+      expect(pair.receiver.attachmentAwaitingAcceptance(pair.id), isTrue);
+      final review = pair.receiver.reviewXmppCopy(pair.id)!;
+      expect(review.outbound, isFalse);
+      expect(review.account, 'receiver@xmpp.test');
+      expect(review.service, 'upload.xmpp.test');
+      expect(review.fileName, 'report.bin');
+      review.cancel();
+      expect(await pair.http.run(review.confirm), isFalse);
+      expect(pair.http.gets, 0);
+      expect(pair.requests, 0);
+      expect(await pair.download(), isTrue);
+      await pair.waitForDelivery();
+      expect(pair.http.gets, 1);
+      expect(pair.http.getUrl.toString(), read);
+      expect(pair.http.getHeaders, isEmpty);
+      expect(pair.http.closed, 2);
+      expect(pair.receiver.canReviewXmppCopy(pair.id), isFalse);
+      expect(pair.relay.blobGets, 0);
+    });
+
+    test('a receiver outside the trial keeps only the peer offer', () async {
+      final pair = _XmppCopyPair();
+      await pair.start(receiverEnabled: false);
+      expect(await pair.upload(), isTrue);
+      await pair.receiver.pollNow();
+      expect(pair.receiver.canReviewXmppCopy(pair.id), isFalse);
+      expect(pair.receiver.attachmentAwaitingAcceptance(pair.id), isTrue);
+      pair.relay.shouldFailStore = null;
+      await pair.receiver.acceptIncomingAttachment(pair.id);
+      await pair.waitForDelivery();
+      expect(pair.http.gets, 0);
+      expect(pair.relay.blobGets, 0);
+    });
+
+    for (final change in ['expiry', 'account change', 'policy withdrawal']) {
+      test('consent cannot revive a notice after $change', () async {
+        final pair = _XmppCopyPair();
+        await pair.start();
+        expect(await pair.upload(), isTrue);
+        await pair.arrive();
+        final receiver = pair.receiver;
+        final review = receiver.reviewXmppCopy(pair.id)!;
+        if (change == 'expiry') {
+          pair.elapsed += const Duration(minutes: 16);
+        } else if (change == 'account change') {
+          await receiver.disableXmppChats();
+          await receiver.enableXmppChats();
+        } else {
+          final initial = receiver.identity!.connectivity;
+          await receiver.updateGlobalConnectivity(
+            initial.copyWith(
+              contentRefusals: initial.contentRefusals.withRefused(
+                TransportKind.xmpp,
+                ContentClass.fileSmall,
+                true,
+              ),
+            ),
+          );
+          await receiver.updateGlobalConnectivity(initial);
+        }
+        expect(await pair.http.run(review.confirm), isFalse);
+        review.cancel();
+        expect(receiver.canReviewXmppCopy(pair.id), isFalse);
+        expect(receiver.attachmentAwaitingAcceptance(pair.id), isTrue);
+        expect(pair.http.gets, 0);
+      });
+    }
+
+    for (final refusal in ['redirect', 'damaged ciphertext', 'peer offline']) {
+      test('$refusal releases the slot to the ordinary peer', () async {
+        final pair = _XmppCopyPair();
+        await pair.start();
+        expect(await pair.upload(), isTrue);
+        await pair.arrive();
+        if (refusal == 'redirect') {
+          pair.http.getStatus = HttpStatus.temporaryRedirect;
+        } else {
+          pair.http.stored!.last ^= 1;
+        }
+        if (refusal != 'peer offline') {
+          pair.relay.shouldFailStore = (_, _, _, _, envelope) {
+            if (envelope.kind == 'attachment_chunk_request') pair.requests++;
+            return false;
+          };
+        }
+        expect(await pair.download(), isTrue);
+        await _waitForIroh(() => pair.http.closed == 2 && pair.requests > 0);
+        expect(pair.receiver.attachmentAvailableLocally(pair.id), isFalse);
+        expect(pair.row.state.awaitsRecipientAck, isTrue);
+        if (refusal == 'peer offline') {
+          // Also lose the first peer request. A fresh route after the
+          // cooldown must be able to finish without a second private GET.
+          pair.relay.shouldFailStore = null;
+          pair.elapsed += const Duration(seconds: 45);
+          await pair.receiver.pauseAttachment(pair.id);
+          await pair.sender.pollNow();
+          await pair.receiver.resumeAttachment(pair.id);
+        }
+        await pair.waitForDelivery();
+        expect(pair.http.gets, 1);
+        expect(pair.relay.blobGets, 0);
+      });
+    }
+
+    test('pausing a pending download discards late private bytes', () async {
+      final pair = _XmppCopyPair();
+      await pair.start();
+      expect(await pair.upload(), isTrue);
+      await pair.arrive();
+      final wait = pair.http.waitAfterGet = Completer<void>();
+      expect(await pair.download(), isTrue);
+      await pair.http.reading.future.timeout(const Duration(seconds: 5));
+      await pair.receiver.pauseAttachment(pair.id);
+      expect(pair.http.closed, 2);
+      wait.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(pair.receiver.attachmentAvailableLocally(pair.id), isFalse);
+      expect(pair.row.state.awaitsRecipientAck, isTrue);
+      pair.relay.shouldFailStore = null;
+      await pair.receiver.resumeAttachment(pair.id);
+      await pair.waitForDelivery();
+      expect(pair.http.gets, 1);
+    });
+
+    test(
+      'an interrupted PUT never publishes or repeats after restart',
+      () async {
+        final pair = _XmppCopyPair();
+        final wait = pair.http.waitAfterPut = Completer<void>();
+        await pair.start();
+        final pending = pair.upload();
+        await pair.http.submitted.future.timeout(const Duration(seconds: 5));
+        await pair.sender.pauseAttachment(pair.id);
+        expect(await pending.timeout(const Duration(seconds: 1)), isFalse);
+        wait.complete();
+        await pair.sender.resumeAttachment(pair.id);
+        await pair.receiver.pollNow();
+        expect(pair.http.puts, 1);
+        expect(pair.http.closed, 1);
+        expect(pair.receiver.canReviewXmppCopy(pair.id), isFalse);
+        expect(pair.sender.canReviewXmppCopy(pair.id), isFalse);
+        expect(pair.row.state.awaitsRecipientAck, isTrue);
+        expect(
+          pair.relay.storedEnvelopes.where((e) => e.kind == 'attachment_blobs'),
+          isEmpty,
+        );
+        await pair.sender.flushPendingChanges();
+        await pair.sender.initialize(requireUnlock: true);
+        await pair.sender.resumeAttachment(pair.id);
+        await _waitForIroh(
+          () =>
+              pair.sender.xmppChannel?.state == XmppCarrierState.connected &&
+              pair.sender.xmppChatClient?.canSendFiles == true,
+          reason: 'Fresh account did not finish service discovery',
+        );
+        // Reopening reconstructs the transfer and resets transient attempts.
+        // Only durable vault evidence still prevents a second submission.
+        expect(await pair.upload(), isFalse);
+        expect(pair.http.puts, 1);
+        expect(pair.network.uploads, hasLength(1));
+        expect(pair.sender.canReviewXmppCopy(pair.id), isFalse);
+        expect(pair.row.state.awaitsRecipientAck, isTrue);
+      },
+    );
+
+    for (final denied in [
+      'disabled',
+      'wrong account',
+      'missing limit',
+      'below sealed length',
+      'two blocks',
+    ]) {
+      test('$denied cannot start a retained handoff', () async {
+        final pair = _XmppCopyPair();
+        await pair.start(
+          enabled: denied != 'disabled',
+          differentLogin: denied == 'wrong account',
+          size: denied == 'two blocks' ? 131073 : 71023,
+          limit: switch (denied) {
+            'missing limit' => null,
+            'below sealed length' => 71038,
+            _ => 999999,
+          },
+        );
+        expect(pair.sender.reviewXmppCopy(pair.id), isNull);
+        expect(pair.network.uploads, isEmpty);
+        expect(pair.row.state.awaitsRecipientAck, isTrue);
+      });
+    }
+
+    test('cancel before confirmation leaves both accounts alone', () async {
+      final pair = _XmppCopyPair();
+      await pair.start();
+      final action = pair.sender.reviewXmppCopy(pair.id)!;
+      expect(pair.sender.reviewXmppCopy(pair.id), isNull);
+      action.cancel();
+      expect(await pair.http.run(action.confirm), isFalse);
+      expect(pair.sender.canReviewXmppCopy(pair.id), isTrue);
+      expect(pair.receiver.canReviewXmppCopy(pair.id), isFalse);
+      expect(pair.network.uploads, isEmpty);
+      expect(pair.http.opened, 0);
+    });
+
+    for (final put in [true, false]) {
+      test(
+        'unapproved ${put ? 'PUT' : 'GET'} origin blocks the upload',
+        () async {
+          final pair = _XmppCopyPair();
+          if (put) {
+            pair.network.providerPutUrl = 'https://other.test/put';
+          } else {
+            pair.network.providerGetUrl = 'https://other.test/get';
+          }
+          await pair.start();
+          expect(await pair.upload(), isFalse);
+          expect(pair.network.uploads, hasLength(1));
+          expect(pair.http.opened, 0);
+          expect(pair.row.state.awaitsRecipientAck, isTrue);
+        },
+      );
+    }
+
+    for (final direction in ['review', 'PUT', 'GET']) {
+      test('a saver transition retires a pending $direction', () async {
+        final pair = _XmppCopyPair();
+        const plugged = PowerState(charging: true, hasBattery: true);
+        final power = _MutablePower(plugged);
+        final energy = EnergyPolicy(source: power, isPhone: false);
+        await energy.refresh(force: true);
+        await pair.start(
+          senderEnergy: direction == 'GET' ? null : energy,
+          receiverEnergy: direction == 'GET' ? energy : null,
+        );
+        final gate = Completer<void>();
+        Future<bool>? sending;
+        final review = direction == 'review'
+            ? pair.sender.reviewXmppCopy(pair.id)!
+            : null;
+        if (direction == 'GET') {
+          expect(await pair.upload(), isTrue);
+          await pair.arrive();
+          pair.http.waitAfterGet = gate;
+          expect(await pair.download(), isTrue);
+          await pair.http.reading.future.timeout(const Duration(seconds: 5));
+        } else if (direction == 'PUT') {
+          pair.http.waitBeforePut = gate;
+          sending = pair.upload();
+          await pair.http.opening.future.timeout(const Duration(seconds: 5));
+        }
+        power.state = const PowerState(
+          charging: true,
+          hasBattery: true,
+          batterySaver: true,
+        );
+        await energy.refresh(force: true);
+        expect(energy.modeFor(NetworkCostClass.unmetered), EnergyMode.saver);
+        power.state = plugged;
+        await energy.refresh(force: true);
+        expect(
+          energy.modeFor(NetworkCostClass.unmetered),
+          EnergyMode.unconstrained,
+        );
+        // A PUT closes via its cancellation future. Drain that callback
+        // without allowing the delayed HTTP operation to finish first.
+        await Future<void>.delayed(Duration.zero);
+        final closed = pair.http.closed;
+        gate.complete();
+        if (review != null) {
+          expect(review.available, isFalse);
+          expect(await pair.http.run(review.confirm), isFalse);
+          expect(pair.network.uploads, isEmpty);
+        }
+        if (sending != null) {
+          expect(await sending, isFalse);
+          expect(pair.http.puts, 0);
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          closed,
+          direction == 'GET'
+              ? 2
+              : direction == 'PUT'
+              ? 1
+              : 0,
+        );
+        expect(pair.receiver.attachmentAvailableLocally(pair.id), isFalse);
+        expect(pair.row.state.awaitsRecipientAck, isTrue);
+      });
+    }
+
+    for (final change in ['pause', 'sign out', 'policy']) {
+      test('$change retires a pending PUT before any bytes leave', () async {
+        final pair = _XmppCopyPair();
+        final wait = pair.http.waitBeforePut = Completer<void>();
+        await pair.start();
+        final pending = pair.upload();
+        await pair.http.opening.future.timeout(const Duration(seconds: 5));
+        final sender = pair.sender;
+        if (change == 'pause') {
+          await sender.pauseAttachment(pair.id);
+          await sender.resumeAttachment(pair.id);
+        } else if (change == 'sign out') {
+          await sender.disableXmppChats();
+          await sender.enableXmppChats();
+        } else {
+          final initial = sender.identity!.connectivity;
+          await sender.updateGlobalConnectivity(
+            initial.copyWith(
+              contentRefusals: initial.contentRefusals.withRefused(
+                TransportKind.xmpp,
+                ContentClass.fileSmall,
+                true,
+              ),
+            ),
+          );
+          await sender.updateGlobalConnectivity(initial);
+        }
+        expect(await pending.timeout(const Duration(seconds: 1)), isFalse);
+        wait.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(pair.http.closed, 1);
+        expect(pair.http.puts, 0);
+        expect(sender.canReviewXmppCopy(pair.id), isFalse);
+        expect(pair.receiver.canReviewXmppCopy(pair.id), isFalse);
+      });
+    }
+  });
+
   Future<({String id, MessengerController sender})> startReplicatedUpload(
     _IndependentRelays relay, {
     _MemoryVaultStore? vault,

@@ -1,6 +1,7 @@
 part of 'messenger_controller_test.dart';
 
 void registerMessengerControllerShard13() {
+  _registerConversationCacheControllerTests();
   group('lab devices link into one account through files', () {
     Future<(Map, Map, MessengerController, MessengerController)> link({
       required bool sameCode,

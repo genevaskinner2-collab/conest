@@ -125,6 +125,20 @@ final class HistoryChange {
     T replacement,
   ) => _Pages<T>.replace(rows, index, replacement);
 
+  /// Patch one immutable snapshot with one page table and at most one
+  /// private copy of each touched page, including its partial tail.
+  static List<T> replaceOrdinals<T extends Object>(
+    List<T> rows,
+    Map<int, T> changes,
+  ) {
+    if (changes.isEmpty) return rows;
+    if (changes.length == 1) {
+      final entry = changes.entries.single;
+      return replaceOrdinal(rows, entry.key, entry.value);
+    }
+    return _Pages<T>.replaceMany(rows, changes);
+  }
+
   /// Materialize one complete immutable snapshot without changing its
   /// source. A trusted append may share a prefix. Rewrites drop all
   /// duplicate IDs, including those after the first indexed hit.
@@ -180,21 +194,55 @@ final class _Pages<T> extends ListBase<T> {
     return _Pages._(before._prefix, before._pages, tail, before.length + 1);
   }
 
+  factory _Pages._materialize(List<T> before) {
+    final pages = <List<T>>[];
+    var offset = 0;
+    while (offset + _size < before.length) {
+      pages.add(before.sublist(offset, offset + _size));
+      offset += _size;
+    }
+    return _Pages._(<T>[], pages, before.sublist(offset), before.length);
+  }
+
+  factory _Pages.replaceMany(List<T> before, Map<int, T> changes) {
+    final share =
+        before is _Pages<T> &&
+        !changes.keys.any((index) => index < before._prefix.length);
+    final base = share ? before : _Pages<T>._materialize(before);
+    var pages = base._pages;
+    var tail = base._tail;
+    for (final entry in changes.entries) {
+      RangeError.checkValidIndex(entry.key, before);
+      final offset = entry.key - base._prefix.length;
+      final page = offset >> _shift;
+      if (page == pages.length) {
+        if (share && identical(tail, base._tail)) {
+          tail = List<T>.of(tail, growable: false);
+        }
+        tail[offset & (_size - 1)] = entry.value;
+      } else {
+        if (share && identical(pages, base._pages)) {
+          pages = List<List<T>>.of(pages, growable: false);
+        }
+        if (share && identical(pages[page], base._pages[page])) {
+          pages[page] = List<T>.of(pages[page], growable: false);
+        }
+        pages[page][offset & (_size - 1)] = entry.value;
+      }
+    }
+    return _Pages._(base._prefix, pages, tail, base.length);
+  }
+
   factory _Pages.replace(List<T> before, int index, T replacement) {
     RangeError.checkValidIndex(index, before);
     if (before is! _Pages<T> || index < before._prefix.length) {
       // The first edit to a decoded prefix pays for paging it once. Later
       // edits copy only the page table and a single affected 128-row page.
-      final pages = <List<T>>[];
-      var offset = 0;
-      while (offset + _size < before.length) {
-        pages.add(before.sublist(offset, offset + _size));
-        offset += _size;
-      }
-      final tail = before.sublist(offset);
-      final page = index < offset ? pages[index >> _shift] : tail;
+      final base = _Pages<T>._materialize(before);
+      final slot = index >> _shift;
+      final page = slot < base._pages.length ? base._pages[slot] : base._tail;
       page[index & (_size - 1)] = replacement;
-      return _Pages._(<T>[], pages, tail, before.length);
+      return base;
     }
     final offset = index - before._prefix.length;
     final page = offset >> _shift;

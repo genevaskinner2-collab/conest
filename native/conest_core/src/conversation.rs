@@ -374,6 +374,118 @@ pub fn admit_receipt(flags: u8, state: u8) -> ReceiptAction {
     Record
 }
 
+/// One primary ID plus at most 64 inspected additional IDs. The primary
+/// may already be included in that list, as on current senders.
+pub const MAX_DELIVERIES: usize = 65;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ReceiptDelivery {
+    Reject,
+    Control,
+    Preserve,
+    Settle,
+    Delivered,
+    Read,
+}
+
+/// A delivered envelope never advances a whole read boundary. Each row
+/// has independent evidence from that reader about a prior read and its
+/// arrival time. Retain the scalar semantics for attempts already settled
+/// by a later direct read and for incomplete or failed files.
+pub fn delivered_batch(rows: &mut [u8], group: bool, bound: bool) -> bool {
+    if !(1..=MAX_DELIVERIES).contains(&rows.len()) || rows.iter().any(|&row| row > 127) {
+        return false;
+    }
+    for (index, row) in rows.iter_mut().enumerate() {
+        let current = *row & 7;
+        let flags = u8::from(group)
+            | (u8::from(index == 0) << 1)
+            | (u8::from(bound) << 3)
+            | ((*row & 56) << 1); // known, outbound, file
+        let covered = *row & 64 != 0;
+        *row = match admit_receipt(flags, current) {
+            ReceiptAction::Reject | ReceiptAction::PriorOnly => ReceiptDelivery::Reject,
+            ReceiptAction::Control => ReceiptDelivery::Control,
+            ReceiptAction::Record => {
+                let change = if group {
+                    let file = if *row & 32 != 0 { FILE } else { 0 };
+                    transition(
+                        current,
+                        DELIVERED,
+                        GROUP | file | if covered { COVERED } else { 0 },
+                    )
+                } else if covered {
+                    transition(current, READ, THROUGH)
+                } else {
+                    transition(current, DELIVERED, 0)
+                };
+                match change {
+                    Some(DELIVERED) => ReceiptDelivery::Delivered,
+                    Some(READ) => ReceiptDelivery::Read,
+                    Some(UNCHANGED) if !group && !covered => ReceiptDelivery::Settle,
+                    Some(UNCHANGED) => ReceiptDelivery::Preserve,
+                    _ => return false,
+                }
+            }
+        } as u8;
+    }
+    true
+}
+
+#[cfg(test)]
+mod delivered_tests {
+    use super::*;
+    use ReceiptDelivery::*;
+
+    fn plan(mut rows: Vec<u8>, group: bool, bound: bool) -> Vec<u8> {
+        assert!(delivered_batch(&mut rows, group, bound));
+        rows
+    }
+
+    #[test]
+    fn direct_controls_must_be_primary_and_direct_files_require_completion() {
+        let rows = vec![7, 7, 24, 56, 88, 8, 24 | READ, 88 | READ, 88 | FAILED];
+        let expected = [
+            Control, Reject, Delivered, Reject, Read, Reject, Settle, Preserve, Preserve,
+        ];
+        assert_eq!(plan(rows.clone(), false, true), expected.map(|a| a as u8));
+        assert_eq!(plan(rows, false, false), [Reject as u8; 9]);
+    }
+
+    #[test]
+    fn group_receipts_require_member_state_and_do_not_confuse_files_with_text() {
+        let rows = vec![
+            7,
+            24 | UNCHANGED,
+            24,
+            56,
+            120,
+            8,
+            24 | READ,
+            88 | READ,
+            88 | FAILED,
+        ];
+        let expected = [
+            Reject, Reject, Delivered, Delivered, Read, Reject, Preserve, Preserve, Read,
+        ];
+        assert_eq!(plan(rows.clone(), true, true), expected.map(|a| a as u8));
+        assert_eq!(plan(rows, true, false), [Reject as u8; 9]);
+    }
+
+    #[test]
+    fn invalid_or_excess_facts_do_not_apply_a_prefix() {
+        assert!(!delivered_batch(&mut [], false, true));
+        assert!(delivered_batch(&mut [24; MAX_DELIVERIES], false, true));
+        let mut excess = [24; MAX_DELIVERIES + 1];
+        assert!(!delivered_batch(&mut excess, true, true));
+        assert_eq!(excess, [24; MAX_DELIVERIES + 1]);
+        let mut malformed = [24, 128];
+        assert!(!delivered_batch(&mut malformed, false, true));
+        assert_eq!(malformed, [24, 128]);
+    }
+}
+
 /// Host-provided facts about one selected row. Timestamps are Unix
 /// microseconds. A missing timestamp uses i64::MIN so epoch edits remain
 /// distinguishable from messages that have never been changed.

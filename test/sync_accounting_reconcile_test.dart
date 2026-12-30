@@ -25,6 +25,11 @@ void main() {
     () {
       final mode = Platform.environment['CONEST_ACCOUNTING_NATIVE'];
       if (mode != null) expect(NativeAccounting.available, mode == '1');
+      final recovery =
+          Platform.environment['CONEST_ACCOUNTING_RECOVERY_NATIVE'];
+      if (recovery != null) {
+        expect(NativeAccounting.supportsRecovery, recovery == '1');
+      }
     },
   );
 

@@ -15,6 +15,7 @@ import 'package:cryptography/cryptography.dart'
     show Chacha20, SecretBox, SecretKey;
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../support/fake_xmpp_upload.dart';
 import 'fake_xmpp_slot.dart';
 
 const _mailbox = 'sender@example.org';
@@ -338,6 +339,72 @@ void main() {
         await initialize();
         await session.discover();
       });
+
+      for (final status in [200, 201, 204, 202, 302, 307, 401, 503]) {
+        test(
+          'the single HTTPS PUT accepts explicit success only ($status)',
+          () async {
+            final http = FakeXmppUpload()..putStatus = status;
+            final attempt = submit();
+            final accepted = const [200, 201, 204].contains(status);
+            expect(
+              await http.run(() => attempt.submit(_bytes)),
+              accepted ? SlotSession.get : null,
+            );
+            expect(
+              http.putUrl.toString(),
+              '${SlotSession.origin}/upload?uploadonly=1',
+            );
+            expect(http.puts, 1);
+            expect(http.stored, _bytes);
+            expect(http.opened, 1);
+            expect(http.closed, 1);
+            expect(attempt.uncertain, !accepted);
+            await reopen();
+            expect(
+              await claims().inspect(direct),
+              accepted
+                  ? ProviderClaimState.accepted
+                  : ProviderClaimState.uncertain,
+            );
+            expect(await http.run(() => submit().submit(_bytes)), isNull);
+            expect(session.slots, 1);
+            expect(http.puts, 1);
+          },
+        );
+      }
+
+      for (final sent in [true, false]) {
+        test(
+          'cancellation closes the client during a paused PUT (sent=$sent)',
+          () async {
+            final gate = Completer<void>();
+            final http = FakeXmppUpload()
+              ..waitBeforePut = sent ? null : gate
+              ..waitAfterPut = sent ? gate : null;
+            final attempt = submit();
+            final response = http.run(() => attempt.submit(_bytes));
+            await (sent ? http.submitted : http.opening).future.timeout(
+              const Duration(seconds: 5),
+            );
+            attempt.cancel();
+            expect(await response.timeout(const Duration(seconds: 1)), isNull);
+            expect(http.closed, 1);
+            gate.complete();
+            await Future<void>.delayed(Duration.zero);
+            expect(http.puts, sent ? 1 : 0);
+            expect(http.closed, 1);
+            expect(attempt.uncertain, isTrue);
+            await reopen();
+            expect(
+              await claims().inspect(direct),
+              ProviderClaimState.uncertain,
+            );
+            expect(await http.run(() => submit().submit(_bytes)), isNull);
+            expect(session.slots, 1);
+          },
+        );
+      }
 
       test(
         'one claim admits one negotiation and only the GET reference',

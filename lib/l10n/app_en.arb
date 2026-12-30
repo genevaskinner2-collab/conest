@@ -10565,5 +10565,33 @@
   "matrixCopyUnavailable": "This copy could not be verified. Choose another file or use the regular download.",
   "@matrixCopyUnavailable": {"description": "Reuse a local Matrix download. This copy could not be verified. Choose another file or use the regular download."},
   "matrixCopyConfirm": "Check and download",
-  "@matrixCopyConfirm": {"description": "Reuse a local Matrix download. Check and download"}
+  "@matrixCopyConfirm": {"description": "Reuse a local Matrix download. Check and download"},
+  "groupMembershipConflict": "Membership updates conflict. Device approvals are paused.",
+  "xmppCopyUpload": "Offer an XMPP copy",
+  "xmppCopyDownload": "Download via XMPP",
+  "xmppCopyUploadInfo": "Upload an encrypted copy to this XMPP service and send the recipient a private link. The service may keep the copy. Conest cannot delete it.",
+  "xmppCopyDownloadInfo": "Download this encrypted copy from your XMPP file service. The service can see when you connect. Conest checks the file before saving it.",
+  "xmppCopyUnavailable": "The XMPP copy could not be confirmed. The regular transfer is still available.",
+  "@groupMembershipConflict": {
+    "description": "Group details when competing signed membership updates block device approval."
+  },
+  "@xmppCopyUpload": {
+    "description": "Action to offer a separately approved encrypted copy through the current XMPP file service."
+  },
+  "@xmppCopyDownload": {
+    "description": "Action to download a separately approved encrypted copy from the current XMPP file service."
+  },
+  "@xmppCopyUploadInfo": {
+    "description": "Disclosure shown before uploading an encrypted retained copy to an XMPP service."
+  },
+  "@xmppCopyDownloadInfo": {
+    "description": "Disclosure shown before downloading and verifying an encrypted retained copy from XMPP."
+  },
+  "@xmppCopyUnavailable": {
+    "description": "Status when an optional XMPP copy is unavailable while ordinary transfer remains usable."
+  },
+  "devicesSyncHistoryAccounting": "Automatic history sync is waiting for a verified data allowance. You can use an unmetered network.",
+  "@devicesSyncHistoryAccounting": {
+    "description": "Own-device history status while authenticated metered accounting recovery is required; ordinary messaging and unmetered sync remain available."
+  }
 }

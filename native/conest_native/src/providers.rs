@@ -1,5 +1,36 @@
 use conest_core::providers::{Submission, plan};
 
+/// The caller pins the read secret, server and recipient. The grant's
+/// remaining lifetime is optional for legacy relay announcements only.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_read_v1(flags: i64, remaining_ms: i64, pause_us: i64) -> i64 {
+    if !(0..=7).contains(&flags) || pause_us < 0 || (flags & 4 == 0 && remaining_ms != 0) {
+        return 0;
+    }
+    conest_core::providers::read_window(
+        flags & 1 != 0,
+        flags & 2 != 0,
+        (flags & 4 != 0).then_some(remaining_ms),
+        pause_us as u64,
+    ) as i64
+}
+
+#[test]
+fn read_windows_reject_invalid_flags_and_unrepresentable_waits() {
+    let plan = conest_provider_read_v1;
+    assert_eq!(plan(1, 0, 0), 1);
+    assert_eq!(plan(1, 0, 1), 2);
+    assert_eq!(plan(7, 1, 1), 3);
+    assert_eq!(plan(7, 2, 1), 4);
+    for flags in [-1, 0, 2, 4, 6, 8, 257, i64::MAX] {
+        assert_eq!(plan(flags, 0, 0), 0);
+    }
+    assert_eq!(plan(1, 1, 0), 0);
+    assert_eq!(plan(3, -1, 1), 0);
+    assert_eq!(plan(7, -1, 1), 0);
+    assert_eq!(plan(7, 1, -1), 0);
+}
+
 /// Only public numeric limits cross the host boundary. Zero denies a
 /// mutation. The selected registration is kept by the relay client.
 #[unsafe(no_mangle)]

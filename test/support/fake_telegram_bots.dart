@@ -79,6 +79,7 @@ class _FakeBotApi implements TelegramBotApi {
   final FakeTelegramBots hub;
   final String token;
   bool _closed = false;
+  Completer<void>? _ownPoll;
 
   FakeBot _bot(String method) {
     final bot = hub._byToken[token];
@@ -94,6 +95,7 @@ class _FakeBotApi implements TelegramBotApi {
     Map<String, Object?> parameters = const {},
     Duration timeout = const Duration(seconds: 30),
   ]) async {
+    if (_closed) throw StateError('Bot API is closed.');
     hub.calls.add('${token.split(':').first} $method');
     final bot = _bot(method);
     if (bot.failNext.isNotEmpty) throw bot.failNext.removeAt(0);
@@ -118,7 +120,7 @@ class _FakeBotApi implements TelegramBotApi {
               'Conflict: terminated by other getUpdates request',
             );
           }
-          final wake = bot._wake = Completer<void>();
+          final wake = _ownPoll = bot._wake = Completer<void>();
           try {
             await wake.future.timeout(
               Duration(seconds: (parameters['timeout'] as int?) ?? 0),
@@ -127,6 +129,7 @@ class _FakeBotApi implements TelegramBotApi {
           } finally {
             bot.pollers--;
             bot._wake = null;
+            _ownPoll = null;
           }
         }
         return List<Map<String, Object?>>.of(bot._updates);
@@ -170,5 +173,9 @@ class _FakeBotApi implements TelegramBotApi {
   }
 
   @override
-  void close() => _closed = true;
+  void close() {
+    _closed = true;
+    final poll = _ownPoll;
+    if (poll != null && !poll.isCompleted) poll.complete();
+  }
 }

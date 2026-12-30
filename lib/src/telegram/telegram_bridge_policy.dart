@@ -5,12 +5,67 @@ typedef _BridgeNative =
 typedef _BridgeOrder =
     int Function(Pointer<Int64>, int, int, int, Pointer<Uint32>);
 typedef _BridgeDelivery = ({BridgedMessage message, String title, bool saved});
+typedef _BatchesNative = Int64 Function(Pointer<Uint32>, Size, Size, Uint32);
+typedef _Batches = int Function(Pointer<Uint32>, int, int, int);
 
 /// The native call handles one chat from a single envelope. The wire and
 /// saved representations continue to use decimal string IDs.
 abstract final class TelegramBridgePolicy {
   static final _native = _load();
   static bool get native => _native != null;
+
+  static final _plan = _loadBatches();
+  static bool get nativeBatches => _plan != null;
+  static const _shell = 25; // {"type":"tgx","items":[]}
+
+  static _Batches? _loadBatches() {
+    const symbol = 'conest_telegram_bridge_batches_v1';
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_BatchesNative, _Batches>(
+      symbol,
+      isLeaf: true,
+    );
+  }
+
+  /// One bit per row ends a batch. Only wire sizes cross the native boundary,
+  /// and every row still needs its live grant at the actual handoff.
+  static int _batches(Queue<_BridgeItem> queue, int limit, int budget) {
+    const capacity = TelegramBridgeBatcher.maxReceivedItems;
+    final count = queue.length.clamp(1, capacity);
+    final plan = _plan;
+    if (plan != null && budget <= 0xffffffff) {
+      return using((arena) {
+        final sizes = arena<Uint32>(count);
+        var index = 0;
+        for (final item in queue.take(count)) {
+          sizes[index++] = item.bytes;
+        }
+        final ends = plan(sizes, count, limit, budget);
+        if (ends <= 0 || ends.bitLength != count) {
+          throw StateError('Invalid Telegram bridge batch plan.');
+        }
+        return ends;
+      });
+    }
+
+    // Compatibility with a package from before the outbound planner.
+    var ends = 1 << (count - 1);
+    var used = _shell;
+    var rows = 0;
+    var index = 0;
+    for (final item in queue.take(count)) {
+      if (rows != 0 && (rows == limit || used + 1 + item.bytes > budget)) {
+        ends |= 1 << (index - 1);
+        used = _shell;
+        rows = 0;
+      }
+      used += item.bytes + (rows == 0 ? 0 : 1);
+      rows++;
+      index++;
+    }
+    return ends;
+  }
 
   static _BridgeOrder? _load() {
     const symbol = 'conest_telegram_bridge_v1';

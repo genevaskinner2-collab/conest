@@ -43,6 +43,11 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
   );
   MatrixHistorySearch? _results;
   MatrixHistoryMatch? _selected;
+  MatrixHistoryFilter _filter = MatrixHistoryFilter.all;
+  MatrixRoomPins? _pins;
+  Object? _pinRevision;
+  bool get _hasCriteria =>
+      _filter != MatrixHistoryFilter.all || _query.text.trim().isNotEmpty;
   int _limit = 80;
   Object _generation = Object();
   bool _searching = false;
@@ -70,6 +75,7 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
   void dispose() {
     widget.client.removeListener(_changed);
     _timer?.cancel();
+    _pins?.close();
     _query.dispose();
     super.dispose();
   }
@@ -78,9 +84,23 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
     if (!mounted) return;
     final timeline = _timeline;
     final observed = _state(timeline);
-    if (identical(timeline, _source) && _observed == observed) return;
+    final pinsChanged = !identical(_pins?.revision, _pinRevision);
+    if (!pinsChanged && identical(timeline, _source) && _observed == observed) {
+      return;
+    }
     _observed = observed;
+    if (pinsChanged) {
+      _pinRevision = _pins?.revision;
+      _selected = null;
+      _results = null;
+      _generation = Object();
+      _timer?.cancel();
+      _searching = false;
+    }
     if (timeline == null || !identical(timeline, _source)) {
+      _pins?.close();
+      _pins = null;
+      _pinRevision = null;
       _source = timeline;
       _selected = null;
       _results = null;
@@ -93,7 +113,7 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
     }
     if (timeline != null &&
         !_searching &&
-        _query.text.trim().isNotEmpty &&
+        _hasCriteria &&
         _results?.upToDate != true) {
       _schedule();
     }
@@ -109,7 +129,7 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
       _limit = 80;
     }
     _failed = false;
-    _searching = _query.text.trim().isNotEmpty && _timeline != null;
+    _searching = _hasCriteria && _timeline != null;
     if (!_searching) return;
     _timer = Timer(
       immediate ? Duration.zero : const Duration(milliseconds: 150),
@@ -125,10 +145,19 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
     bool current() =>
         identical(generation, _generation) && identical(_timeline, timeline);
     try {
+      Set<String>? pinned;
+      if (_filter == MatrixHistoryFilter.pinned) {
+        final pins = _pins ??= widget.client.openRoomPins(widget.roomId);
+        _pinRevision = pins.revision;
+        pinned = await pins.read();
+        if (!current()) return;
+      }
       final result = await MatrixHistorySearch.scan(
         timeline,
         _query.text,
         previous: _results,
+        filter: _filter,
+        pinnedEventIds: pinned,
         limit: _limit,
         current: current,
         yieldFrame: () => WidgetsBinding.instance.endOfFrame,
@@ -175,6 +204,31 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
         hit.current(timeline)) {
       Navigator.of(context).pop((match: hit, reply: reply));
     }
+  }
+
+  Widget _filterChip(MatrixHistoryFilter filter, IconData icon, String name) {
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(end: 8),
+      child: ChoiceChip(
+        key: ValueKey('matrix-history-${filter.name}'),
+        avatar: Icon(icon, size: 18),
+        label: Text(name),
+        selected: _filter == filter,
+        onSelected: (chosen) {
+          if (!_visible) return;
+          FocusScope.of(context).unfocus();
+          setState(() {
+            _filter = chosen ? filter : MatrixHistoryFilter.all;
+            if (_filter != MatrixHistoryFilter.pinned) {
+              _pins?.close();
+              _pins = null;
+              _pinRevision = null;
+            }
+            _schedule(immediate: true, reset: true);
+          });
+        },
+      ),
+    );
   }
 
   String _stamp(MatrixTimelineItem item) {
@@ -269,11 +323,11 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
         ),
       );
     }
-    final hits =
-        _results?.hits
-            .where((hit) => hit.current(timeline))
-            .toList(growable: false) ??
-        const [];
+    // A changed message invalidates the old projection. Build visible rows
+    // directly from an unchanged window, even when many pages are loaded.
+    final results = _results?.contentCurrent == true ? _results : null;
+    final count = results?.length ?? 0;
+    final labels = l10nOf(context);
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.client.room(widget.roomId)?.name ?? widget.roomId),
@@ -298,30 +352,66 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
                 onSubmitted: (_) => setState(() => _schedule(immediate: true)),
               ),
             ),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Row(
+                children: [
+                  if (widget.client.supportsRoomPins)
+                    _filterChip(
+                      MatrixHistoryFilter.pinned,
+                      Icons.push_pin_outlined,
+                      'Pinned',
+                    ),
+                  _filterChip(
+                    MatrixHistoryFilter.files,
+                    Icons.insert_drive_file_outlined,
+                    labels.autoMediaFiles,
+                  ),
+                  _filterChip(
+                    MatrixHistoryFilter.photos,
+                    Icons.photo_outlined,
+                    labels.autoMediaPhotos,
+                  ),
+                  _filterChip(
+                    MatrixHistoryFilter.videos,
+                    Icons.movie_outlined,
+                    labels.autoMediaVideos,
+                  ),
+                  _filterChip(
+                    MatrixHistoryFilter.audio,
+                    Icons.headphones,
+                    '${labels.autoMediaMusic} / ${labels.voiceSettingsTitle}',
+                  ),
+                ],
+              ),
+            ),
             if (_searching || _loading) const LinearProgressIndicator(),
             if (_failed)
               const Text('Could not search this history. Try again.'),
             Expanded(
               child: ListView.builder(
-                key: ValueKey(_results?.query),
-                itemCount: hits.length + 1,
+                key: ValueKey((_filter, results?.query)),
+                itemCount: count + 1,
                 itemBuilder: (context, index) {
-                  if (index == hits.length) {
+                  if (index == count) {
                     return Column(
                       children: [
-                        if (!_searching && hits.isEmpty)
+                        if (!_searching && !_failed && count == 0)
                           Padding(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 20,
                               vertical: 12,
                             ),
                             child: Text(
-                              _query.text.trim().isEmpty
+                              !_hasCriteria
                                   ? 'Search runs on this device using loaded messages.'
+                                  : _filter == MatrixHistoryFilter.pinned
+                                  ? 'No matching pins in loaded messages.'
                                   : 'No matches in loaded messages.',
                             ),
                           ),
-                        if (_results?.more == true)
+                        if (results?.more == true)
                           TextButton(
                             onPressed: _searching
                                 ? null
@@ -342,7 +432,8 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
                       ],
                     );
                   }
-                  final row = hits[index];
+                  final row = results![index];
+                  if (!row.current(timeline)) return const SizedBox.shrink();
                   final item = row.item;
                   return ListTile(
                     key: ValueKey(('matrix-history-hit', item.eventId)),
@@ -358,6 +449,7 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
                     ),
                     onTap: () {
                       if (!_visible ||
+                          !identical(results, _results) ||
                           !identical(timeline, _timeline) ||
                           !row.current(timeline)) {
                         return;

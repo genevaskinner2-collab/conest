@@ -126,7 +126,6 @@ extension _ConversationCache on MessengerController {
     bool Function() live,
   ) async {
     final root = inventory.root;
-    final cacheName = inventory.cacheName;
     final before = _snapshot;
     final mailbox = _deltaLifetime;
     bool current() => live() && _cacheSourceCurrent(before, mailbox);
@@ -140,80 +139,15 @@ extension _ConversationCache on MessengerController {
     }
     final now = _now().toUtc();
 
-    // All id-based legacy cache aliases share the content's protections.
-    // Avoid a linear scan of the transfer queue for every file on disk.
-    final records = <String, List<AttachmentCacheReference>>{};
-    final aliases = <String, String>{};
-    final active = <String>{};
-    final archived = <String>{};
-    if (hasCache) {
-      for (final ref in before.attachmentCacheReferences) {
-        final alias = inventory.idName(ref.attachmentId);
-        final key = ref.fileHashBase64.isEmpty
-            ? alias
-            : cacheName(ref.fileHashBase64);
-        aliases[alias] = key;
-        (records[key] ??= []).add(ref);
-      }
-      for (final session in before.transferSessions) {
-        if (!_activeCacheTransfer(session)) continue;
-        active.add(inventory.idName(session.id));
-        final hash = session.attachment.fileHashBase64;
-        if (hash.isNotEmpty) active.add(cacheName(hash));
-      }
-      archived.addAll(inventory.archivedIds.map(inventory.idName));
-      archived.addAll(inventory.archivedHashes.map(cacheName));
-    }
-    final candidates =
-        <
-          ({
-            File? file,
-            Directory? directory,
-            String? eventId,
-            GroupFileSession? session,
-            int size,
-            DateTime access,
-            Set<String> ids,
-          })
-        >[];
     // Never reopen the directory to discover candidates after observation.
     // Unknown, newly arrived and wrong-length content is left untouched.
-    var total = inventory.unclaimedBytes;
-    if (hasCache) {
-      for (final entry in inventory.verifiedSizes.entries) {
-        final name = entry.key;
-        final size = entry.value;
-        total += size;
-        final key = aliases[name] ?? name;
-        final matching = records[key];
-        if (matching == null ||
-            inventory.protectedKeys.contains(name) ||
-            inventory.protectedKeys.contains(key)) {
-          continue;
-        }
-        final status = cacheRetention(
-          manual: true,
-          pinned: matching.any(
-            (entry) => entry.keepOffline || entry.explicitlySaved,
-          ),
-          archived: archived.contains(name) || archived.contains(key),
-          active: active.contains(name) || active.contains(key),
-        );
-        if (status != CacheRetention.evict) continue;
-        final access = matching
-            .map((entry) => entry.lastAccessedAt)
-            .reduce((a, b) => a.isAfter(b) ? a : b);
-        candidates.add((
-          file: File(p.join(cache.path, name)),
-          directory: null,
-          eventId: null,
-          session: null,
-          size: size,
-          access: access,
-          ids: {for (final entry in matching) entry.attachmentId},
-        ));
-      }
-    }
+    final observed = [
+      for (final entry in inventory.verifiedSizes.entries)
+        CacheObservation.file(entry.key, entry.value),
+    ];
+    final directCount = observed.length;
+    final groupFiles =
+        <({Directory directory, String id, GroupFileSession? session})>[];
 
     // Only whole group files are candidates. A partial manifest may still
     // be resumable before the corresponding session is restored.
@@ -254,23 +188,19 @@ extension _ConversationCache on MessengerController {
             continue;
           }
           final access = (await directory.stat()).modified.toUtc();
-          total += size;
-          candidates.add((
-            file: null,
-            directory: directory,
-            eventId: id,
-            session: session,
-            size: size,
-            access: access,
-            ids: const <String>{},
-          ));
+          groupFiles.add((directory: directory, id: id, session: session));
+          observed.add(CacheObservation.group(access, size));
         }
       }
     }
-    if (!current() || (candidates.isEmpty && inventory.unclaimedBytes == 0)) {
+    if (!current()) return;
+    final plan = await inventory.evictionPlan(before, observed, current);
+    if (!current() ||
+        plan == null ||
+        (plan.oldest.isEmpty && inventory.unclaimedBytes == 0)) {
       return;
     }
-    candidates.sort((a, b) => a.access.compareTo(b.access));
+    var total = plan.used;
     final capacity = await _storageCapacityProvider(root.path);
     if (!current()) return;
     final reserve = capacity == null
@@ -278,11 +208,13 @@ extension _ConversationCache on MessengerController {
         : (capacity.totalBytes * _storageReserveFraction).ceil();
     var free = capacity?.freeBytes ?? (1 << 62);
     final android = !kIsWeb && Platform.isAndroid;
-    for (final candidate in candidates) {
+    for (final choice in plan.oldest) {
       if (!current()) return;
       final action = cacheRetention(
         android: android,
-        age: now.difference(candidate.access),
+        age: Duration(
+          microseconds: now.microsecondsSinceEpoch - choice.accessedUs,
+        ),
         used: total,
         free: free,
         reserve: reserve,
@@ -290,9 +222,13 @@ extension _ConversationCache on MessengerController {
       // Newer entries cannot be expired once the oldest remaining one
       // fits both budgets. Failed deletions never earn free space.
       if (action != CacheRetention.evict) break;
+      final candidate = observed[choice.index];
+      final name = candidate.name;
       try {
-        if (candidate.directory case final directory?) {
-          final id = candidate.eventId!;
+        if (name == null) {
+          final group = groupFiles[choice.index - directCount];
+          final directory = group.directory;
+          final id = group.id;
           if (!await _realDirectory(groups) ||
               !await _realDirectory(directory.parent) ||
               !await _realDirectory(directory)) {
@@ -308,7 +244,7 @@ extension _ConversationCache on MessengerController {
             continue;
           }
           final session = _groupFileSessions[id];
-          if (!identical(session, candidate.session) ||
+          if (!identical(session, group.session) ||
               _activeGroupCache(session)) {
             continue;
           }
@@ -325,7 +261,7 @@ extension _ConversationCache on MessengerController {
             await directory.delete(recursive: true);
           }
         } else {
-          final file = candidate.file!;
+          final file = File(p.join(cache.path, name));
           if (!await _realDirectory(cache) || !current()) return;
           final stat = await file.stat();
           if (!current()) return;
@@ -340,7 +276,8 @@ extension _ConversationCache on MessengerController {
         if (!current()) return;
         total -= candidate.size;
         free += candidate.size;
-        for (final id in candidate.ids) {
+        if (name == null) continue;
+        for (final id in inventory.removed(name)) {
           _locallyAvailableAttachments.remove(id);
           _assembledAttachments.remove(id);
         }

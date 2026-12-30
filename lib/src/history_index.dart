@@ -20,7 +20,13 @@ export 'conversation_reaction.dart'
     show ReactionAction, reactionChange, PendingReactions;
 export 'conversation_revision.dart' show BodyRevision;
 export 'conversation_admission.dart'
-    show ReceiptAction, admitReceipt, receiptTargets;
+    show
+        ReceiptAction,
+        admitReceipt,
+        receiptTargets,
+        ReceiptDelivery,
+        DeliveredFact,
+        deliveredBatch;
 export 'conversation_receipts.dart'
     show ReceiptState, ReceiptScope, receiptScope, conversationTransition, aggregateConversation;
 export 'conversation_preview.dart'
@@ -127,6 +133,34 @@ final class HistoryIndex<T extends Object> {
     }
     if (table.duplicates?.contains(id) == true) return null;
     return table.first[id] ?? -1;
+  }
+
+  /// Resolve the entire receipt against the same immutable snapshot.
+  /// Small and oversized histories use one pass over the requested IDs.
+  /// An ambiguous ID needs the existing duplicate-aware update path.
+  Map<String, int>? uniqueOrdinals(
+    List<T> rows,
+    Iterable<String> ids, {
+    required bool immutable,
+  }) {
+    if (!immutable) return null;
+    final slots = {for (final id in ids) id: -1};
+    if (rows.length >= _minRows && rows.length <= _maxEntries) {
+      for (final id in slots.keys) {
+        final index = uniqueOrdinal(rows, id, immutable: true);
+        if (index == null) return null;
+        slots[id] = index;
+      }
+    } else {
+      for (var i = 0; i < rows.length; i++) {
+        final key = _id(rows[i]);
+        final prior = slots[key];
+        if (prior == null) continue;
+        if (prior != -1) return null;
+        slots[key] = i;
+      }
+    }
+    return slots;
   }
 
   /// Delivery metadata alone changed. All IDs and ordinals are preserved.
@@ -239,6 +273,23 @@ final class HistoryDeliveryCounts<T extends Object> {
     final known = _counts[previous];
     if (known == null) return;
     _counts[next] = _change(known, next.length, previous[index], next[index]);
+  }
+
+  /// The same ordinal map that published the new immutable pages supplies
+  /// the delta. Its keys are unique, even for multiple changes in one page.
+  void replacedMany(List<T> previous, List<T> next, Map<int, T> changes) {
+    var counts = _counts[previous];
+    if (counts == null || previous.length != next.length) return;
+    for (final entry in changes.entries) {
+      final index = entry.key;
+      if (index < 0 ||
+          index >= next.length ||
+          !identical(next[index], entry.value)) {
+        return;
+      }
+      counts = _change(counts!, next.length, previous[index], entry.value);
+    }
+    _counts[next] = counts;
   }
 
   DeliveryTotals _change(

@@ -1,5 +1,30 @@
 part of 'messenger_controller_test.dart';
 
+/// Hold only the deputy's new pinned list. Routine profile and receipt
+/// writes can otherwise consume a barrier before the deputy signs.
+class _HeldDeputyVault extends _MemoryVaultStore {
+  String? revoked;
+  final started = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<void> save(VaultSnapshot snapshot) async {
+    final id = revoked;
+    if (id != null &&
+        !started.isCompleted &&
+        snapshot.pinnedDeviceLists.any(
+          (row) =>
+              row['pinned'] == true &&
+              AccountDeviceList.fromJson(row['list'])?.revoked.containsKey(id) ==
+                  true,
+        )) {
+      started.complete();
+      await release.future;
+    }
+    await super.save(snapshot);
+  }
+}
+
 /// Groups by account (M29) inside the controller.
 void _groupAccountsControllerTests() {
   group('groups by account', () {
@@ -92,6 +117,7 @@ void _groupAccountsControllerTests() {
       Duration? deputyDelay,
       bool confirmFirst = false,
       VaultStore? aliceVault,
+      VaultStore? bobVault,
       bool manageOwner = true,
     }) async {
       final network = _InProcessIrohNetwork();
@@ -102,7 +128,11 @@ void _groupAccountsControllerTests() {
       }) => _createController(
         relayClient: relay,
         displayName: name,
-        vaultStore: name == 'Alice' ? aliceVault : null,
+        vaultStore: switch (name) {
+          'Alice' => aliceVault,
+          'Bob' => bobVault,
+          _ => null,
+        },
         transportRegistryFactory: network.registry,
         nowProvider: clock,
       );
@@ -1396,6 +1426,88 @@ void _groupAccountsControllerTests() {
     );
 
     test(
+      'M29 owner retries a device addition interrupted by a local profile edit',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone(ownerWrites: false);
+        final owner = t.alice;
+        final local = owner.identity!.deviceId;
+        final phone = t.phone.identity!.deviceId;
+        final id = t.groupId;
+        final before = (await owner.currentSignedGroupForTesting(id))!;
+        expect(before.memberDeviceIds, isNot(contains(phone)));
+        expect(owner.groups.single.hasActiveMember(phone), isTrue);
+        // No subsequent list or contact publication can trigger a retry.
+        t.network.holdEnvelope = (envelope) async =>
+            envelope.recipientDeviceId == local;
+        t.relay.shouldFailStore = (_, _, _, target, _) => target == local;
+        owner.setOwnerWriterDelayForTesting(const Duration(milliseconds: 100));
+        const name = 'Owner after linking';
+        final turn = owner.runOwnerWriterForTesting(id);
+        final edit = owner.updateDisplayName(name);
+        expect(owner.identity!.displayName, name);
+        await Future.wait([turn, edit]);
+        await _waitForIroh(
+          () => owner.groups.single.memberDeviceIds.contains(phone),
+          reason: 'The owner lost the interrupted linked-device addition.',
+        );
+        final head = (await owner.currentSignedGroupForTesting(id))!;
+        expect(head.membershipVersion, before.membershipVersion + 1);
+        expect(head.memberProfileFor(local)!.displayName, name);
+        expect(head.memberDeviceIds, contains(phone));
+        expect(
+          head.memberAccounts.single.listVersion,
+          t.bob.accountDevices!.version,
+        );
+      },
+    );
+
+    test(
+      'M29 deputy retries a revocation interrupted by a local profile edit',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final vault = _HeldDeputyVault();
+        final t = await joinedPhone(
+          deputyDelay: const Duration(milliseconds: 100),
+          bobVault: vault,
+        );
+        final id = t.groupId;
+        final bob = t.bob;
+        final desk = bob.identity!.deviceId;
+        final phone = t.phone.identity!.deviceId;
+        final before = (await bob.currentSignedGroupForTesting(id))!;
+        expect(before.hasActiveMember(phone), isTrue);
+        t.alice.setOwnerWriterDelayForTesting(const Duration(days: 1));
+        t.network.holdEnvelope = (envelope) async =>
+            envelope.recipientDeviceId == desk;
+        t.relay.shouldFailStore = (_, _, _, target, _) => target == desk;
+        vault.revoked = phone;
+        await bob.revokeAccountDevice(phone);
+        const name = 'Bob after revocation';
+        final Future<void> edit;
+        try {
+          await vault.started.future.timeout(const Duration(seconds: 5));
+          edit = bob.updateDisplayName(name);
+          expect(bob.identity!.displayName, name);
+          expect(bob.groups.single.membershipVersion, before.membershipVersion);
+        } finally {
+          vault.release.complete();
+        }
+        await edit;
+        await _waitForIroh(
+          () => bob.groups.single.membershipVersion > before.membershipVersion,
+          reason: 'The deputy lost the interrupted revocation.',
+        );
+        final head = (await bob.currentSignedGroupForTesting(id))!;
+        expect(head.membershipVersion, before.membershipVersion + 1);
+        expect(head.memberProfileFor(desk)!.displayName, name);
+        expect(head.hasActiveMember(phone), isFalse);
+        expect(head.memberAccounts.single.listVersion, bob.accountDevices!.version);
+        expect(await bob.hasMembershipConflictForTesting(id), isFalse);
+      },
+    );
+
+    test(
       'a sibling pins the revocation of its own account when the owner is '
       'away',
       timeout: const Timeout(Duration(minutes: 3)),
@@ -1522,6 +1634,9 @@ void _groupAccountsControllerTests() {
           await t.alice.hasMembershipConflictForTesting(t.groupId),
           isTrue,
         );
+        final split = t.alice.groupAccountStatus(t.groupId)!;
+        expect(split.membershipConflict, isTrue);
+        expect(identical(t.alice.groupAccountStatus(t.groupId), split), isTrue);
         // Carol leaves in the middle of the fork.
         await t.carol.leaveGroup(t.groupId);
         await settle(
@@ -1534,6 +1649,7 @@ void _groupAccountsControllerTests() {
           await t.alice.hasMembershipConflictForTesting(t.groupId),
           isFalse,
         );
+        expect(t.alice.groupAccountStatus(t.groupId)!.membershipConflict, isFalse);
         // Merge, then the leave: two records on the two heads.
         expect(of(t.alice).membershipVersion, base + 3);
         // A second merge within the window waits; the first one did not.
@@ -1665,6 +1781,57 @@ void _groupAccountsControllerTests() {
         );
         expect(of(t.bob).membershipVersion, base + 2);
         expect(of(t.bob).hasActiveMember(carolId), isFalse);
+      },
+    );
+
+    test(
+      'M29 a local profile edit preserves a leave under the same admission',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone(ownerWrites: false);
+        final id = t.groupId;
+        final owner = t.alice;
+        final local = owner.identity!.deviceId;
+        final leaving = t.carol.identity!.deviceId;
+        final before = (await owner.currentSignedGroupForTesting(id))!;
+        expect(before.hasActiveMember(leaving), isTrue);
+        const name = 'Owner at departure';
+        await owner.recordDepartureForTesting(
+          id,
+          leaving,
+          () => owner.updateDisplayName(name),
+        );
+        final head = (await owner.currentSignedGroupForTesting(id))!;
+        expect(head.membershipVersion, before.membershipVersion + 1);
+        expect(head.memberProfileFor(local)!.displayName, name);
+        expect(head.hasActiveMember(leaving), isFalse);
+        expect(owner.groups.single.hasActiveMember(leaving), isFalse);
+      },
+    );
+
+    test(
+      'M29 a delayed leave cannot cross a same-profile vault reload',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone(
+          ownerWrites: false,
+          aliceVault: _MemoryVaultStore(),
+        );
+        final owner = t.alice;
+        final local = owner.identity!.deviceId;
+        final leaving = t.carol.identity!.deviceId;
+        final before = (await owner.currentSignedGroupForTesting(t.groupId))!;
+        await owner.flushPendingChanges();
+        await owner.recordDepartureForTesting(
+          t.groupId,
+          leaving,
+          owner.initialize,
+        );
+        expect(owner.identity!.deviceId, local);
+        final head = (await owner.currentSignedGroupForTesting(t.groupId))!;
+        expect(head.membershipVersion, before.membershipVersion);
+        expect(head.hasActiveMember(leaving), isTrue);
+        expect(owner.groups.single.hasActiveMember(leaving), isTrue);
       },
     );
 

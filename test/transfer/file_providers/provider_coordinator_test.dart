@@ -10,6 +10,45 @@ import 'package:conest/src/transfer/verified_blocks.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('relay pause retains live reads and wakes only inside the grant', () {
+    final mode = Platform.environment['CONEST_PROVIDER_READ_NATIVE'];
+    if (mode != null) expect(ProviderCoordinator.nativeRead, mode == '1');
+    for (final pending in [false, true]) {
+      RelayReadWindow step(int? ms, int? us, {bool allowed = true}) =>
+          ProviderCoordinator.readWindow(
+            authorized: allowed,
+            pending: pending,
+            remainingMs: ms,
+            pause: us == null ? null : Duration(microseconds: us),
+          );
+      final retry = pending
+          ? RelayReadWindow.drainAndWait
+          : RelayReadWindow.wait;
+      final finalRead = pending
+          ? RelayReadWindow.drain
+          : RelayReadWindow.withdraw;
+      expect(step(null, null), RelayReadWindow.ready);
+      expect(step(1, null), RelayReadWindow.ready);
+      expect(step(null, 1), retry);
+      expect(step(2, 1000), retry);
+      expect(step(2, 1001), finalRead);
+      expect(step(1, 1), finalRead);
+      expect(step(1, 0x7fffffffffffffff), finalRead);
+      expect(step(0x7fffffffffffffff, 0x7fffffffffffffff), retry);
+      for (final pause in [null, 1, 9000000]) {
+        expect(step(0, pause), RelayReadWindow.withdraw);
+        expect(step(-1, pause), RelayReadWindow.withdraw);
+        expect(step(null, pause, allowed: false), RelayReadWindow.withdraw);
+        expect(step(2, pause, allowed: false), RelayReadWindow.withdraw);
+      }
+      expect(step(null, -1), RelayReadWindow.withdraw);
+      expect(retry.draining, pending);
+      expect(retry.recheck, isTrue);
+      expect(finalRead.draining, pending);
+      expect(finalRead.recheck, isFalse);
+    }
+  });
+
   test('relay renewals stay separate from credential-free duplicate calls', () {
     final mode = Platform.environment['CONEST_PROVIDER_REGISTRATION_NATIVE'];
     if (mode != null) {

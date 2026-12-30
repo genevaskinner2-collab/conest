@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import '../bot_carrier_session.dart';
 import '../carrier.dart';
 import '../limits/network_limiter.dart';
 import '../transport_models.dart';
@@ -103,7 +104,8 @@ class TelegramCarrierChannel
     implements ManagedCarrierChannel, PeerAwareCarrierChannel {
   TelegramCarrierChannel({
     required this.config,
-    required this.api,
+    TelegramBotApi? api,
+    TelegramNetwork? network,
     required this.onFrame,
     this.onStatusChanged,
     this.log,
@@ -113,10 +115,14 @@ class TelegramCarrierChannel
     this.maxRateRetries = 3,
     this.onRateLimited,
     Future<void> Function(Duration delay)? wait,
-  }) : _wait = wait ?? Future<void>.delayed;
+  }) : assert((api == null) != (network == null)),
+       _open = network == null
+           ? (() => api!)
+           : (() => network.botApi(config.token)),
+       _wait = wait;
 
   final TelegramBotConfig config;
-  final TelegramBotApi api;
+  final TelegramBotApi Function() _open;
   final void Function(String sender, Uint8List frame) onFrame;
   final void Function()? onStatusChanged;
   final void Function(String line)? log;
@@ -135,7 +141,7 @@ class TelegramCarrierChannel
   /// Told of every wait Telegram asks for (FLOOD_WAIT), so the account's
   /// limiter rests that long for every chat, not just this send.
   final void Function(Duration wait)? onRateLimited;
-  final Future<void> Function(Duration delay) _wait;
+  final Future<void> Function(Duration delay)? _wait;
 
   static final int _maxFrameChars =
       (telegramFraming.chunkBytes + 16) * 4 ~/ 3 + 8;
@@ -143,13 +149,8 @@ class TelegramCarrierChannel
 
   TelegramCarrierState _state = TelegramCarrierState.stopped;
   String? _lastError;
-  bool _running = false;
+  BotCarrierSession<TelegramBotApi>? _session;
   int _offset = 0;
-  Future<void> _sendQueue = Future.value();
-
-  /// Sends resting for a server's named wait (inside the send slot).
-  int _resting = 0;
-  int _queued = 0;
   final Random _random = Random.secure();
 
   TelegramCarrierState get state => _state;
@@ -170,17 +171,30 @@ class TelegramCarrierChannel
 
   @override
   void start() {
-    if (_running) return;
-    _running = true;
+    if (_session != null) return;
+    // Online and carrier policy changes stop and restart this same channel.
+    // Never attempt another poll on the HTTP client closed by the last stop.
+    final session = _session = BotCarrierSession(
+      api: _open(),
+      label: 'Telegram',
+      spacing: sendSpacing,
+      wait: _wait,
+    );
     _set(TelegramCarrierState.connecting);
-    unawaited(_poll());
+    if (session.active) unawaited(_poll(session));
   }
 
   @override
   Future<void> stop() async {
-    _running = false;
-    _set(TelegramCarrierState.stopped);
-    api.close();
+    _retire(TelegramCarrierState.stopped);
+  }
+
+  void _retire(TelegramCarrierState state, [String? error]) {
+    final session = _session;
+    _session = null;
+    session?.close();
+    session?.api.close();
+    if (_session == null) _set(state, error);
   }
 
   /// Any bot may send a first request, as on the other carriers; frames
@@ -188,35 +202,37 @@ class TelegramCarrierChannel
   @override
   void updatePeers(Set<String> addresses) {}
 
-  Future<void> _poll() async {
+  Future<void> _poll(BotCarrierSession<TelegramBotApi> session) async {
     var failures = 0;
-    while (_running) {
+    while (session.active) {
       try {
-        final result = await api.call('getUpdates', {
-          'offset': _offset,
-          // The first call answers at once, so the state is known.
-          'timeout': _state == TelegramCarrierState.connected
-              ? pollTimeout.inSeconds
-              : 0,
-          'limit': 50,
-          'allowed_updates': ['message'],
-        }, pollTimeout + const Duration(seconds: 15));
-        if (!_running) return;
+        final result = await session.request(
+          () => session.api.call('getUpdates', {
+            'offset': _offset,
+            // The first call answers at once, so the state is known.
+            'timeout': _state == TelegramCarrierState.connected
+                ? pollTimeout.inSeconds
+                : 0,
+            'limit': 50,
+            'allowed_updates': ['message'],
+          }, pollTimeout + const Duration(seconds: 15)),
+        );
+        if (!session.active) return;
+        if (result is! List) throw StateError('Invalid Telegram update list.');
         failures = 0;
         _set(TelegramCarrierState.connected);
-        if (result is List) {
-          for (final update in result.take(100)) {
-            if (update is! Map) continue;
-            final id = update['update_id'];
-            if (id is int && id >= _offset) _offset = id + 1;
-            _onUpdate(update);
-          }
+        for (final update in result.take(100)) {
+          if (!session.active) return;
+          if (update is! Map) continue;
+          final id = update['update_id'];
+          if (id is! int || id < _offset || id >= 0x7fffffffffffffff) continue;
+          _offset = id + 1;
+          _onUpdate(update);
         }
       } on TelegramBotException catch (error) {
-        if (!_running) return;
+        if (!session.active) return;
         if (error.unauthorized) {
-          _running = false;
-          _set(
+          _retire(
             TelegramCarrierState.failed,
             'Telegram no longer accepts the bot token.',
           );
@@ -224,8 +240,7 @@ class TelegramCarrierChannel
         }
         if (error.conflict) {
           // Another program polls the same bot: it would steal updates.
-          _running = false;
-          _set(
+          _retire(
             TelegramCarrierState.failed,
             'Another program is reading this bot. Use a bot only Conest uses.',
           );
@@ -233,19 +248,19 @@ class TelegramCarrierChannel
         }
         failures++;
         _set(TelegramCarrierState.failed, _scrub(error));
-        if (error.rateLimited) {
+        if (session.active && error.rateLimited) {
           onRateLimited?.call(Duration(seconds: error.retryAfter ?? 0));
         }
-        await _wait(
+        await session.pause(
           error.retryAfter != null
               ? Duration(seconds: min(error.retryAfter!, 3600))
               : _backoff(failures),
         );
       } catch (error) {
-        if (!_running) return;
+        if (!session.active) return;
         failures++;
         _set(TelegramCarrierState.failed, _scrub(error));
-        await _wait(_backoff(failures));
+        await session.pause(_backoff(failures));
       }
     }
   }
@@ -287,85 +302,64 @@ class TelegramCarrierChannel
 
   @override
   Future<void> sendFrame(String address, Uint8List frame) {
-    if (!_running) throw StateError('Telegram is not running.');
+    final session = _session;
+    if (session == null) throw StateError('Telegram is not running.');
     if (!isValidTelegramBotUsername(address)) {
       throw ArgumentError('Not a Telegram bot name.');
     }
     if (address == config.username) {
       throw ArgumentError('That is this bot.');
     }
-    // Bound what waits for the one-a-second send slot.
-    if (_queued >= 64) throw StateError('Telegram sending is backed up.');
-    _queued++;
     final text = base64.encode(frame);
-    final done = Completer<void>();
-    // Waiting for the send slot is not the route hanging.
-    // Only a send ahead of it resting for a server's named wait excuses
-    // this one; a send ahead stuck in a network call does not.
-    final leaveQueue = LimiterWaitProbe.enter(whileTrue: () => _resting > 0);
-    final sender = Zone.current[LimiterWaitProbe.zoneKey];
-    _sendQueue = _sendQueue.then((_) async {
-      leaveQueue();
-      if (sender is LimiterWaitProbe && sender.abandoned) {
-        // The registry gave this send up while it queued: no network call.
-        done.completeError(StateError('Telegram: no longer needed.'));
-        _queued--;
-        return;
-      }
+    return session.enqueue((sender) async {
       try {
-        await _sendOne(address, text, sender);
-        done.complete();
-      } on LimiterRefused catch (error) {
-        done.completeError(error);
+        await _sendOne(session, address, text, sender);
+      } on LimiterRefused {
+        rethrow;
       } on TelegramBotException catch (error) {
-        done.completeError(
-          TelegramBotException(
-            error.method,
-            error.code,
-            error.description.replaceAll(config.token, '***'),
-            retryAfter: error.retryAfter,
-          ),
+        throw TelegramBotException(
+          error.method,
+          error.code,
+          error.description.replaceAll(config.token, '***'),
+          retryAfter: error.retryAfter,
         );
       } catch (error) {
-        done.completeError(StateError(_scrub(error)));
-      } finally {
-        _queued--;
+        throw StateError(_scrub(error));
       }
-      if (sendSpacing > Duration.zero) await _wait(sendSpacing);
     });
-    return done.future;
   }
 
-  Future<void> _sendOne(String address, String text, Object? sender) async {
+  Future<void> _sendOne(
+    BotCarrierSession<TelegramBotApi> session,
+    String address,
+    String text,
+    LimiterWaitProbe? sender,
+  ) async {
     for (var attempt = 0; ; attempt++) {
       try {
-        await api.call('sendMessage', {
-          'chat_id': '@$address',
-          'text': text,
-          'disable_notification': true,
-          'protect_content': true,
-        });
+        await session.request(
+          () => session.api.call('sendMessage', {
+            'chat_id': '@$address',
+            'text': text,
+            'disable_notification': true,
+            'protect_content': true,
+          }),
+        );
         return;
       } on TelegramBotException catch (error) {
+        if (!session.active) rethrow;
         if (error.rateLimited) {
           onRateLimited?.call(Duration(seconds: error.retryAfter ?? 0));
         }
         // A short wait is retried here; a long one is left to the account's
         // limiter (it rests that long and the send is tried again later).
         if (error.rateLimited &&
-            !(sender is LimiterWaitProbe && sender.abandoned) &&
+            sender?.abandoned != true &&
             attempt < maxRateRetries &&
             (error.retryAfter ?? 1) <= _inChannelRetryMax) {
-          _resting++;
-          try {
-            await LimiterWaitProbe.hold(
-              _wait(Duration(seconds: min(error.retryAfter ?? 1, 30))),
-            );
-          } finally {
-            _resting--;
-          }
+          await session.rest(Duration(seconds: min(error.retryAfter ?? 1, 30)));
           // Given up on during the rest: no further call.
-          if (sender is LimiterWaitProbe && sender.abandoned) rethrow;
+          if (sender?.abandoned == true) rethrow;
           continue;
         }
         // Longer than a blip: not waited for here, where the envelope would

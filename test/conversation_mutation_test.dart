@@ -2,6 +2,73 @@ import 'package:conest/src/conversation_mutation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'one delivery patch preserves the shared prefix, pages and old tails',
+    () {
+      final prefix = List<int>.unmodifiable(List.generate(130, (i) => i));
+      var before = prefix;
+      for (var i = 130; i < 520; i++) {
+        before = HistoryChange.plan(
+          i,
+          -1,
+          immutable: true,
+        ).apply(before, (_) => false, insert: i);
+      }
+      final first = HistoryChange.replaceOrdinals(before, {
+        130: -1,
+        131: -2,
+        257: -3,
+        258: -4,
+        519: -5,
+        518: -6,
+      });
+      final second = HistoryChange.replaceOrdinals(first, {
+        0: -7,
+        127: -8,
+        128: -9,
+        130: -10,
+        519: -11,
+      });
+      final third = HistoryChange.replaceOrdinals(second, {
+        0: -12,
+        1: -13,
+        129: -14,
+        518: -15,
+        519: -16,
+      });
+      expect(before, List.generate(520, (i) => i));
+      expect(prefix.last, 129);
+      expect(
+        [
+          first[130],
+          first[131],
+          first[257],
+          first[258],
+          first[519],
+          first[518],
+        ],
+        [-1, -2, -3, -4, -5, -6],
+      );
+      expect(
+        [second[0], second[127], second[128], second[130], second[519]],
+        [-7, -8, -9, -10, -11],
+      );
+      expect(
+        [third[0], third[1], third[129], third[518], third[519]],
+        [-12, -13, -14, -15, -16],
+      );
+      expect(
+        HistoryChange.replaceOrdinals(third, const <int, int>{}),
+        same(third),
+      );
+      expect(
+        () => HistoryChange.replaceOrdinals(third, {0: -17, 520: -18}),
+        throwsRangeError,
+      );
+      expect(third.first, -12);
+    },
+  );
+
   test('receipt pages preserve every older snapshot and append boundary', () {
     final seed = List<int>.unmodifiable(List<int>.generate(131, (i) => i));
     var rows = seed;

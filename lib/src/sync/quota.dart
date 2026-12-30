@@ -213,7 +213,10 @@ class QuotaTicket {
     final stamp = now.millisecondsSinceEpoch;
     if (!durable || stamp < 0) return false;
     final today = stamp ~/ Duration.millisecondsPerDay;
-    if (!_owner._acceptsDay(today)) return false;
+    if (!_owner._acceptsDay(today) ||
+        (rate == QuotaRate.metered && _owner.meteredHeld(now))) {
+      return false;
+    }
     return SyncQuota._backend.permit(
           _rate.index,
           rate.index,
@@ -230,11 +233,15 @@ class QuotaTicket {
   bool get current => !_settled && _active;
   // Later reservations cannot force this ticket to extend an older write.
   // An earlier refund may instead reduce the total still in flight.
-  bool get durable => current && _cell.durable >= min(_required, _cell.spent);
+  bool get _blocked =>
+      _rate == QuotaRate.metered && _owner._heldOn(_owner._day);
+
+  bool get durable =>
+      current && !_blocked && _cell.durable >= min(_required, _cell.spent);
 
   // Share an in-flight write only when it actually covered the request.
   Future<bool> ensure(Future<void> Function() persist) async {
-    while (current && !durable) {
+    while (current && !_blocked && !durable) {
       // Vault capture may synchronously request another reservation.
       // Publish the in-flight write before any application code runs.
       var write = _cell.writing;
@@ -262,22 +269,32 @@ class QuotaTicket {
     return true;
   }
 
-  void commit() {
-    if (!current) return;
-    if (_flow == QuotaFlow.receivedFile) _owner._pendingFileReceipts--;
-    _owner._pendingTickets--;
-    _owner._lastCommittedDay = _owner._day;
-    _owner._fresh = false;
-    _owner._previous = null;
-    _settled = true;
-  }
+  void commit() => _settle(false);
 
-  void refund() {
-    if (!current) return;
+  void refund() => _settle(true);
+
+  void _settle(bool refund) {
+    final state = NativeAccounting.settle(
+      (_settled ? 1 : 0) | (_owner._closed ? 2 : 0) | (refund ? 4 : 0),
+      _generation,
+      _owner._generation,
+      _cell.spent,
+      _cell.covered,
+      _cell.durable,
+      _bytes,
+    );
+    if (state == -1) return;
+    if (state < 0) throw StateError('Invalid quota settlement.');
     _settled = true;
     if (_flow == QuotaFlow.receivedFile) _owner._pendingFileReceipts--;
     _owner._pendingTickets--;
-    _cell.spent -= _bytes;
+    if (!refund) {
+      _owner._lastCommittedDay = _owner._day;
+      _owner._fresh = false;
+      _owner._previous = null;
+      return;
+    }
+    _cell.spent = state >> 32;
     final range = _range;
     if (range != null && range.leases > 0) {
       range.receiving = false;
@@ -285,7 +302,7 @@ class QuotaTicket {
     }
     // Keep confirmed prepayment reusable until a clean flush. A failed
     // write must not hold any unconfirmed capacity from another peer.
-    _owner._shrink(_cell, _flow.index, max(_cell.spent, _cell.durable));
+    _owner._shrink(_cell, _flow.index, state & 0xffffffff);
     _owner._restoreUnusedDay();
   }
 }
@@ -295,7 +312,14 @@ class QuotaTicket {
 /// The vault stores conservative upper bounds. An interrupted application
 /// loses unused credit instead of receiving an extra allowance on restart.
 class SyncQuota {
-  SyncQuota(this.owner, Object? saved) : _fresh = saved == null {
+  SyncQuota(
+    this.owner,
+    Object? saved, {
+    int? Function()? meteredHold,
+    void Function(List<Object>)? captured,
+  }) : _meteredHold = meteredHold,
+       _captured = captured,
+       _fresh = saved == null {
     if (saved == null) return;
     if (saved is! List ||
         saved.length != 4 ||
@@ -400,6 +424,19 @@ class SyncQuota {
   static const _mib = 1024 * 1024;
   static final _hash = RegExp(r'^[a-f0-9]{64}$');
   final String owner;
+  // The vault can discover missing evidence during an in-flight write.
+  // Read its live decision again at handoff, even for prepaid grants.
+  final int? Function()? _meteredHold;
+  final void Function(List<Object>)? _captured;
+
+  bool _heldOn(int day) {
+    final through = _meteredHold?.call();
+    return through != null && day <= through;
+  }
+
+  bool meteredHeld(DateTime now) =>
+      _heldOn(now.millisecondsSinceEpoch ~/ Duration.millisecondsPerDay);
+
   // Once a funded turn is retired it may have reached the network.
   // Restoring that checkpoint clears durable credit, never its provenance.
   bool _fresh;
@@ -441,7 +478,11 @@ class SyncQuota {
       sentHistory: spent[QuotaFlow.sentHistory.index],
       receivedFile: spent[QuotaFlow.receivedFile.index],
       sentFile: spent[QuotaFlow.sentFile.index],
-      historyLimit: history == QuotaRate.held ? null : _limits[history.index],
+      historyLimit:
+          history == QuotaRate.held ||
+              (history == QuotaRate.metered && meteredHeld(now))
+          ? null
+          : _limits[history.index],
       fileLimit: _limits[QuotaRate.file.index],
     );
   }
@@ -604,7 +645,8 @@ class SyncQuota {
   List<Object>? get snapshot {
     if (_closed || _day < 0) return null;
     // Identity acknowledges the whole record, including each peer row.
-    return _cached ??= List<Object>.unmodifiable([
+    if (_cached != null) return _cached;
+    final result = _cached = List<Object>.unmodifiable([
       1,
       owner,
       _day,
@@ -617,6 +659,8 @@ class SyncQuota {
         ),
       ),
     ]);
+    _captured?.call(result);
+    return result;
   }
 
   void saved(Object? record) {
@@ -770,6 +814,7 @@ class SyncQuota {
     final column = flow.index;
     if (_closed ||
         rate == QuotaRate.held ||
+        (rate == QuotaRate.metered && meteredHeld(now)) ||
         bytes <= 0 ||
         bytes > 1024 * _mib ||
         peer.length != 64 ||

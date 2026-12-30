@@ -52,6 +52,10 @@ pub fn history(ids: &[i64], indices: &mut [u32]) -> Option<Selection> {
     for (i, slot) in order.iter_mut().enumerate() {
         *slot = i as u32;
     }
+    Some(select_history(ids, order))
+}
+
+fn select_history(ids: &[i64], order: &mut [u32]) -> Selection {
     order.sort_unstable_by_key(|&i| (ids[i as usize], i));
     let mut unique = 0;
     for i in 0..order.len() {
@@ -63,9 +67,106 @@ pub fn history(ids: &[i64], indices: &mut [u32]) -> Option<Selection> {
     }
     let skip = unique.saturating_sub(HISTORY_WINDOW);
     order.copy_within(skip..unique, 0);
-    Some(Selection {
+    Selection {
         count: unique - skip,
         more: skip != 0,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HistoryPage {
+    /// Indices into the cache followed by the raw reply. Zero rows means
+    /// the request proved exhaustion. A rejected request returns None.
+    pub window: Selection,
+    /// Salvaged rows are displayable but cannot establish a read boundary.
+    pub valid: bool,
+}
+
+/// Validate the live chat's next page and select its complete new window.
+/// The cache is ascending. The TDLib reply is descending, with zero retaining
+/// the slot of any row the adapter could not decode for this chat.
+pub fn history_page(
+    ids: &[i64],
+    cached: usize,
+    requested: usize,
+    refresh: bool,
+    indices: &mut [u32],
+) -> Option<HistoryPage> {
+    if cached > HISTORY_WINDOW
+        || !(1..=100).contains(&requested)
+        || ids.len() > cached + requested
+        || indices.len() < ids.len()
+    {
+        return None;
+    }
+    let (cache, page) = ids.split_at_checked(cached)?;
+    if !cache.windows(2).all(|pair| pair[0] < pair[1]) {
+        return None;
+    }
+    let before = if refresh {
+        0
+    } else {
+        cache.first().copied().unwrap_or(0)
+    };
+    if page.is_empty() || (before > 0 && page == [before]) {
+        // A single-slot request leaves no room after an inclusive anchor.
+        // An empty refresh cannot prove that the *older* side is exhausted.
+        return (!refresh && (page.is_empty() || requested > 1)).then_some(HistoryPage {
+            window: Selection {
+                count: 0,
+                more: false,
+            },
+            valid: true,
+        });
+    }
+
+    // The usual older page is disjoint after skipping an optional anchor.
+    // Assemble the ascending window directly, without sorting the cache.
+    if let Some((skip, _)) = cursor(before, None, page) {
+        let accepted = page.len() - usize::from(skip);
+        let keep = accepted.min(HISTORY_WINDOW - cached);
+        for (i, slot) in indices[..keep].iter_mut().enumerate() {
+            *slot = (cached + usize::from(skip) + keep - 1 - i) as u32;
+        }
+        for (i, slot) in indices[keep..keep + cached].iter_mut().enumerate() {
+            *slot = i as u32;
+        }
+        return Some(HistoryPage {
+            window: Selection {
+                count: cached + keep,
+                more: keep < accepted,
+            },
+            valid: true,
+        });
+    }
+
+    // Refreshes can replace old revisions. An overlapping older reply can
+    // fill a gap, but must never overwrite a newer copy already in the chat.
+    let mut valid = before == 0;
+    let mut previous = MAX_USER + 1;
+    let mut count = cached;
+    for (i, &id) in page.iter().enumerate() {
+        if !(1..=MAX_USER).contains(&id) {
+            valid = false;
+            continue;
+        }
+        if before > 0 && id >= before && cache.binary_search(&id).is_ok() {
+            continue;
+        }
+        valid &= id < previous;
+        previous = id;
+        indices[count] = (cached + i) as u32;
+        count += 1;
+    }
+    if count == cached {
+        return None;
+    }
+    for (i, slot) in indices[..cached].iter_mut().enumerate() {
+        *slot = i as u32;
+    }
+    Some(HistoryPage {
+        window: select_history(ids, &mut indices[..count]),
+        valid,
     })
 }
 
@@ -864,6 +965,36 @@ pub const BRIDGE_WINDOW: usize = 200;
 pub const BRIDGE_BATCH: usize = 50;
 pub const BRIDGE_HEADER: usize = 4;
 pub const BRIDGE_UNREAD: u32 = 1 << 8;
+
+/// Mark the last item of each outbound envelope. The input is the encoded
+/// byte length of each immutable event, without the wrapper or commas.
+/// A single event larger than a custom budget still travels on its own.
+pub fn bridge_batches(lengths: &[u32], limit: usize, budget: u32) -> Option<i64> {
+    const SHELL: u64 = br#"{"type":"tgx","items":[]}"#.len() as u64;
+    if !(1..=BRIDGE_BATCH).contains(&lengths.len())
+        || !(1..=BRIDGE_BATCH).contains(&limit)
+        || budget == 0
+    {
+        return None;
+    }
+    let mut ends = 1_i64 << (lengths.len() - 1);
+    let mut used = SHELL;
+    let mut rows = 0;
+    for (index, &size) in lengths.iter().enumerate() {
+        if size == 0 {
+            return None;
+        }
+        let bytes = u64::from(size);
+        if rows != 0 && (rows == limit || used + 1 + bytes > u64::from(budget)) {
+            ends |= 1_i64 << (index - 1);
+            rows = 0;
+            used = SHELL;
+        }
+        used += bytes + u64::from(rows != 0);
+        rows += 1;
+    }
+    Some(ends)
+}
 
 /// Merge an existing inbox with one ordered delivery. Rows hold timestamp,
 /// two decimal identity words and flags (outgoing, prior unread, has title).
@@ -2150,6 +2281,23 @@ mod dialog_tests {
     }
 
     #[test]
+    fn bridge_batches_count_encoded_rows_separators_and_envelope() {
+        assert_eq!(bridge_batches(&[100, 200, 300], 3, 326), Some(0b110));
+        assert_eq!(bridge_batches(&[100, 200, 300], 3, 325), Some(0b111));
+        assert_eq!(bridge_batches(&[100, 200, 300], 2, 627), Some(0b110));
+        assert_eq!(bridge_batches(&[100, 200, 300], 3, 627), Some(0b100));
+        assert_eq!(bridge_batches(&[1, u32::MAX, 1], 3, u32::MAX), Some(0b111));
+        assert_eq!(bridge_batches(&[1; 50], 1, 25), Some((1_i64 << 50) - 1));
+        assert_eq!(bridge_batches(&[1; 50], 50, 124), Some(1_i64 << 49));
+        assert_eq!(bridge_batches(&[1; 51], 50, 999), None);
+        assert_eq!(bridge_batches(&[], 50, 999), None);
+        assert_eq!(bridge_batches(&[1, 0], 50, 999), None);
+        assert_eq!(bridge_batches(&[1], 51, 999), None);
+        assert_eq!(bridge_batches(&[1], 0, 999), None);
+        assert_eq!(bridge_batches(&[1], 50, 0), None);
+    }
+
+    #[test]
     fn bridged_batches_keep_identity_chronology_unread_and_title_source() {
         let r = |id, flags| [0, 10_000_000_000, id, flags];
         let rows = [r(4, 1), r(2, 0), r(2, 0), r(3, 0), r(5, 4), r(6, 1)];
@@ -2779,6 +2927,83 @@ mod tests {
         assert_eq!(ids[out[0] as usize], 25);
         assert!(directory(0, 0, &ids, &mut out).is_none());
         assert!(directory(200, 0, &ids, &mut []).is_none());
+    }
+
+    #[test]
+    fn live_history_distinguishes_end_from_unusable_pages() {
+        let mut out = [0; MAX_ROWS];
+        let end = HistoryPage {
+            window: Selection {
+                count: 0,
+                more: false,
+            },
+            valid: true,
+        };
+        assert_eq!(history_page(&[], 0, 1, false, &mut out), Some(end));
+        let repeated = [8, 10, 8];
+        assert_eq!(
+            history_page(&repeated, 2, 2, false, &mut out)
+                .unwrap()
+                .window
+                .count,
+            0
+        );
+        assert!(history_page(&repeated, 2, 1, false, &mut out).is_none());
+        assert!(history_page(&repeated, 3, 10, false, &mut out).is_none());
+        assert!(history_page(&repeated, 4, 10, false, &mut out).is_none());
+        assert!(history_page(&repeated, 0, 2, false, &mut out).is_none());
+        assert!(history_page(&repeated, 2, 101, false, &mut out).is_none());
+        assert!(history_page(&repeated, 2, 0, false, &mut out).is_none());
+        assert!(history_page(&repeated, 2, 10, false, &mut out[..2]).is_none());
+        assert!(history_page(&[8, 10], 2, 10, true, &mut out).is_none());
+        for malformed in [[0, 8], [8, 8], [10, 8], [8, 0], [8, MAX_USER + 1]] {
+            assert!(
+                history_page(&[8, 10, malformed[0], malformed[1]], 2, 2, false, &mut out).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn live_history_preserves_anchors_and_salvages_only_unseen_overlap() {
+        let mut out = [0; MAX_ROWS];
+        for (page, valid, refresh, positions) in [
+            (&[8, 7, 5][..], true, false, &[4, 3, 0, 1][..]),
+            (&[7, 5], true, false, &[3, 2, 0, 1]),
+            (&[10, 8], true, true, &[3, 2]),
+            (&[10, 10, 8], false, true, &[4, 3]),
+            (&[0, 8, 4], false, false, &[4, 0, 1]),
+            (&[8, 10, 9, 9, 0, 7], false, false, &[7, 0, 5, 1]),
+            (&[7, 4, 5, 7], false, false, &[3, 4, 5, 0, 1]),
+            (&[MAX_USER + 1, 7], false, true, &[3, 0, 1]),
+        ] {
+            let mut ids = vec![8, 10];
+            ids.extend_from_slice(page);
+            let plan = history_page(&ids, 2, 50, refresh, &mut out).unwrap();
+            assert_eq!(plan.valid, valid, "{ids:?}");
+            assert!(!plan.window.more);
+            assert_eq!(&out[..plan.window.count], positions, "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn inclusive_history_retains_the_nearest_predecessors_at_capacity() {
+        let mut out = [0; MAX_ROWS];
+        for cached in 1..=HISTORY_WINDOW {
+            let mut ids = (100..100 + cached as i64).collect::<Vec<_>>();
+            ids.extend((1..=100).rev());
+            let plan = history_page(&ids, cached, 100, false, &mut out).unwrap();
+            let keep = (HISTORY_WINDOW - cached).min(99);
+            assert!(plan.valid);
+            assert_eq!(plan.window.count, cached + keep);
+            assert_eq!(plan.window.more, keep < 99);
+            assert!(
+                out[..plan.window.count]
+                    .iter()
+                    .map(|&i| ids[i as usize])
+                    .eq(100 - keep as i64..100 + cached as i64)
+            );
+            assert_eq!(out[keep], 0);
+        }
     }
 
     #[test]

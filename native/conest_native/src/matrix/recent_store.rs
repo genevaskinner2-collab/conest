@@ -1,5 +1,5 @@
 use super::{
-    ACTIVE_STORE, ClientScope, membership,
+    ACTIVE_STORE, ClientScope, display, membership,
     recent::{Batch, Window},
     room, text,
 };
@@ -83,7 +83,7 @@ pub(super) async fn load(scope: ClientScope, request: &Value) -> Result<Value> {
         scope.require()?;
         let (cache, _keep_alive) = Box::pin(room.event_cache()).await?;
         let events = Box::pin(cache.events()).await?;
-        let rows = window(&room, &binding).read(
+        let mut rows = window(&room, &binding).read(
             &saved,
             events.iter().rev().map(|event| event.raw().json().get()),
         );
@@ -96,6 +96,7 @@ pub(super) async fn load(scope: ClientScope, request: &Value) -> Result<Value> {
             saved == current && membership(&room).await? == binding,
             "Matrix membership changed"
         );
+        display::Mode::for_request(request).apply(&mut rows);
         result["events"] = Value::Array(rows);
     }
     scope.require()?;

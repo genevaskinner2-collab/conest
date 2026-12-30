@@ -27,6 +27,7 @@ import 'vault_cipher.dart';
 import 'vault_envelope.dart';
 import 'sync/saved_recovery.dart';
 import 'sync/quota.dart' show SyncQuota;
+import 'sync/accounting.dart' show AccountingRecovery, NativeAccounting;
 import 'sync/history_service.dart' show HistoryService;
 
 part 'saved_deletion_store.dart';
@@ -360,7 +361,7 @@ class VaultStore {
       _AppendRows.native != null;
 
   VaultStore({
-    this.enableSyncAccountingTrial = false,
+    this.enableSyncAccountingTrial = true,
     this.enableSavedDeletionTrial = false,
     this.enrollFreshSavedProfiles = false,
     this.requiredSavedReceipt,
@@ -380,6 +381,12 @@ class VaultStore {
   final VaultKeyProvider _keyProvider;
   final bool enableSyncAccountingTrial;
   final _SyncAccounting _syncAccounting = _SyncAccounting();
+
+  /// The same accounting owner authorizes both booking and final handoff.
+  SyncQuota openSyncQuota(String owner, Object? saved) => enableSyncAccountingTrial
+      ? _syncAccounting.open(owner, saved)
+      : SyncQuota(owner, saved);
+
   final bool enableSavedDeletionTrial;
   final bool enrollFreshSavedProfiles;
   final bool enableProviderReservationTrial;
@@ -735,15 +742,10 @@ class VaultStore {
       }
       // Never publish the omission of a Saved row before its local marker.
       if (index != null) await _commitSavedIndex(index, snapshot.identity!);
-      if (enableSyncAccountingTrial && snapshot.identity != null) {
-        final vault = await _vaultFile();
-        final key = await _readOrCreateVaultKey();
-        await _syncAccounting.prepare(vault, key, snapshot.identity!, snapshotJson);
-        _requireCurrent(current);
-      }
       final saved = await _saveSnapshotJson(
         snapshotJson,
         current: current,
+        accountingOwner: enableSyncAccountingTrial ? snapshot.identity : null,
         appendOwner: appendOwner,
         previous: previous,
       );
@@ -772,6 +774,7 @@ class VaultStore {
   Future<_PublishedRows?> _saveSnapshotJson(
     Map<String, dynamic> snapshotJson, {
     bool Function()? current,
+    IdentityRecord? accountingOwner,
     IdentityRecord? appendOwner,
     _PublishedRows? previous,
   }) async {
@@ -797,6 +800,13 @@ class VaultStore {
     }
     await file.parent.create(recursive: true);
     final key = await _readOrCreateVaultKey();
+    if (accountingOwner != null) {
+      // Use this publication's path and key once, including hardware-backed
+      // storage. An unrelated protected-restore refusal must precede any debit.
+      _requireCurrent(current);
+      await _syncAccounting.prepare(file, key, accountingOwner, snapshotJson);
+      _requireCurrent(current);
+    }
     final selected = appendOwner == null
         ? null
         : _AppendRows.select(appendOwner, snapshotJson, previous);
@@ -1039,6 +1049,7 @@ class VaultStore {
     ]);
     final file = await _vaultFile();
     await _deleteTree(Directory('${file.path}.sync-usage'));
+    await _deleteTree(Directory('${file.path}.sync-bound'));
     _syncAccounting.reset();
     await _deleteTree(Directory('${file.path}.groups'));
     await _deleteTree(Directory('${file.path}.ratchet'));

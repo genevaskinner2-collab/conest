@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import '../../storage.dart' show ProviderClaim, ProviderReservations;
@@ -8,7 +9,7 @@ import 'provider_coordinator.dart';
 import 'provider_digest.dart';
 import 'xmpp_slot_owner.dart';
 
-/// Mock-only. No redirects, retries or credential forwarding. After any wait,
+/// No redirects, retries or credential forwarding. After any wait,
 /// call authorize exactly once immediately before sending, without yielding.
 /// Abort on cancellation or denial. Complete normally only on acceptance.
 typedef SlotPut =
@@ -20,7 +21,7 @@ typedef SlotPut =
       bool Function() authorize,
     );
 
-/// Disabled XEP-0363 negotiation for one sealed piece. Supply the current
+/// XEP-0363 negotiation for one sealed piece. Supply the current
 /// XmppSession.request and the service and limit from account discovery.
 /// The owner supplies the authenticated digest of the sealed piece and
 /// checks both origins against local policy. No chat message is sent.
@@ -45,23 +46,26 @@ final class XmppSlotRequest {
     required XmppSlotOwner owner,
     required int Function() nowMs,
     required bool Function(String origin) allowsOrigin,
+    String? transferScope,
   }) {
     bool current() =>
         owner.current && reservations.currentXmpp(owner.jid, owner.resource);
     return XmppSlotRequest(
-      service: owner.service,
-      advertisedLimit: owner.limit,
-      descriptor: descriptor,
-      nowMs: nowMs,
-      request: owner.request,
-      allowed: (object) =>
-          current() &&
-          access.recipientId == object.recipientId &&
-          access.authenticates(object) &&
-          access.allowsRetention(object) &&
-          current(),
-      allowsOrigin: allowsOrigin,
-    ).._reservations = reservations;
+        service: owner.service,
+        advertisedLimit: owner.limit,
+        descriptor: descriptor,
+        nowMs: nowMs,
+        request: owner.request,
+        allowed: (object) =>
+            current() &&
+            access.recipientId == object.recipientId &&
+            access.authenticates(object) &&
+            access.allowsRetention(object) &&
+            current(),
+        allowsOrigin: allowsOrigin,
+      )
+      .._reservations = reservations
+      .._scope = transferScope;
   }
 
   final String service;
@@ -76,6 +80,7 @@ final class XmppSlotRequest {
   final bool Function(String origin) allowsOrigin;
   bool _started = false;
   ProviderReservations? _reservations;
+  String? _scope;
   final _stop = Completer<void>();
   bool _uncertain = false;
 
@@ -94,6 +99,56 @@ final class XmppSlotRequest {
       allowed(descriptor) &&
       nowMs() < descriptor.expiresAtMs &&
       !_cancelled;
+
+  /// Only a live, vault-bound account may submit a retained copy. Use a
+  /// dedicated HTTPS client so no chat cookies or headers reach the slot.
+  /// The sealed block is already in memory. Never stage another file.
+  Future<Uri?> submit(Uint8List sealed) {
+    if (_reservations == null) return Future.value();
+    return upload(sealed, _put);
+  }
+
+  static Future<void> _put(
+    Uri url,
+    Map<String, String> headers,
+    Uint8List bytes,
+    Future<void> cancelled,
+    bool Function() authorize,
+  ) async {
+    final client = HttpClient();
+    var closed = false;
+    void stop() {
+      if (closed) return;
+      closed = true;
+      client.close(force: true);
+    }
+
+    unawaited(cancelled.then((_) => stop()));
+    try {
+      client.autoUncompress = false;
+      final request = await client.putUrl(url);
+      if (closed) return;
+      request
+        ..followRedirects = false
+        ..persistentConnection = false
+        ..contentLength = bytes.length;
+      headers.forEach(request.headers.set);
+      request.headers.contentType = ContentType.binary;
+      if (closed || !authorize()) return;
+      request.add(bytes);
+      final response = await request.close();
+      if (closed ||
+          (response.statusCode != HttpStatus.created &&
+              response.statusCode != HttpStatus.ok &&
+              response.statusCode != HttpStatus.noContent)) {
+        throw const HttpException('File service did not accept the piece.');
+      }
+      // The response body conveys no authority. Close it even if the
+      // service attempts to stream an unbounded or compressed reply.
+    } finally {
+      stop();
+    }
+  }
 
   /// Use the account's non-redirecting PUT bound to the verified piece.
   /// Only the GET URL may leave this operation. No automatic retry.
@@ -136,6 +191,7 @@ final class XmppSlotRequest {
             descriptor,
             _stop.future,
             permitted: () => _active,
+            scope: _scope,
           ),
           _stop.future.then((_) => null),
         ]);

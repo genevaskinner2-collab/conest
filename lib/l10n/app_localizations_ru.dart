@@ -7687,4 +7687,30 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get matrixCopyConfirm => 'Проверить и скачать';
+
+  @override
+  String get groupMembershipConflict =>
+      'Изменения состава группы противоречат друг другу. Одобрение устройств приостановлено.';
+
+  @override
+  String get xmppCopyUpload => 'Предложить копию через XMPP';
+
+  @override
+  String get xmppCopyDownload => 'Скачать через XMPP';
+
+  @override
+  String get xmppCopyUploadInfo =>
+      'Загрузить зашифрованную копию на этот сервис XMPP и отправить получателю приватную ссылку. Сервис может сохранить копию. Conest не сможет удалить её.';
+
+  @override
+  String get xmppCopyDownloadInfo =>
+      'Скачать эту зашифрованную копию с файлового сервиса XMPP. Сервис увидит ваше подключение. Conest проверит файл перед сохранением.';
+
+  @override
+  String get xmppCopyUnavailable =>
+      'Не удалось подтвердить копию XMPP. Обычная передача по-прежнему доступна.';
+
+  @override
+  String get devicesSyncHistoryAccounting =>
+      'Для автоматической синхронизации истории нужно подтвердить доступный лимит трафика. Можно использовать сеть без тарификации.';
 }

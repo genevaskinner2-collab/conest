@@ -31,6 +31,47 @@ Future<void> _recordHeartbeats(Future<void> Function(List<_Heartbeat>) run) {
 }
 
 void main() {
+  for (final duringPause in [false, true]) {
+    test(
+      'retirement during producer ${duringPause ? "pause" : "listen"} '
+      'waits for cleanup and never starts a heartbeat',
+      () => _recordHeartbeats((timers) async {
+        late StreamSubscription<int> subscriber;
+        final stopped = Completer<void>();
+        final release = Completer<void>();
+        final cleanup = Completer<void>();
+        var cancellations = 0;
+        void retire() => stopped.complete(subscriber.cancel());
+        final source = StreamController<int>(
+          onListen: duringPause ? null : retire,
+          onPause: duringPause ? retire : null,
+          onCancel: () {
+            cancellations++;
+            cleanup.complete();
+            return release.future;
+          },
+        );
+        subscriber = relaySubscription<int>(
+          open: (_) async => source.stream,
+          heartbeat: const Duration(seconds: 30),
+          pulse: -1,
+        ).listen((_) => fail('Retired subscription emitted a batch'));
+        if (duringPause) subscriber.pause();
+        var finished = false;
+        final done = stopped.future.then((_) => finished = true);
+        await cleanup.future.timeout(const Duration(seconds: 1));
+        await Future<void>.delayed(Duration.zero);
+        expect(finished, isFalse);
+        expect(timers, isEmpty);
+        expect(source.hasListener, isFalse);
+        release.complete();
+        await done;
+        expect(cancellations, 1);
+        await source.close();
+      }),
+    );
+  }
+
   for (final outcome in ['stream', 'failed', 'session', 'proof']) {
     test(
       'cancel during $outcome setup leaves no subscriber or heartbeat',

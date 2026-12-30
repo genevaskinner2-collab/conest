@@ -298,6 +298,10 @@ class NativeMatrixClient implements MatrixProfileApi, MatrixAccountApi {
     final id = _id();
     final json = jsonEncode({
       ...parameters,
+      // Only request the fields consumed by MatrixTimeline. Older native
+      // clients ignore this opt-in and keep returning full room events.
+      if (op == 'start_sync' || op == 'messages' || op == 'recent_history')
+        'displayEvents': 1,
       'op': op,
       'requestId': id,
       'clientScope': epoch,

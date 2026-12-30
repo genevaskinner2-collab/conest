@@ -42,7 +42,8 @@ enum SyncLimit {
   lowBattery('Battery is low.'),
   batterySaver('Battery saver is on.'),
   fastUnconfirmed('Fast sync was not confirmed.'),
-  fastMetered('Fast sync gives way on a metered network.');
+  fastMetered('Fast sync gives way on a metered network.'),
+  historyAccounting('Automatic history sync needs a verified data allowance.');
 
   const SyncLimit(this.description);
   final String description;

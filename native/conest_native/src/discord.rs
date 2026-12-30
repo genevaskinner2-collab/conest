@@ -234,7 +234,7 @@ fn project(data: &Value) -> Option<Value> {
     match data["kind"].as_str()? {
         "capabilities" => Some(json!({
             "version":1,
-            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp","localExport","oauthRecovery","completeSignIn","membershipStatus","memberAvatar","memberChecks","serverInvite","nativePictures"]
+            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp","localExport","oauthRecovery","completeSignIn","membershipStatus","memberAvatar","memberChecks","serverInvite","nativePictures","channelPosting"]
         })),
         "inviteLink" => Some(json!({"code":discord::invite_code(data["raw"].as_str()?)?})),
         "serverInvite" => server_invite(data["code"].as_str()?, &data["invite"]),
@@ -247,16 +247,18 @@ fn project(data: &Value) -> Option<Value> {
         "oauthIssue" => Some(json!({
             "issue": discord::oauth_issue(data["code"].as_str()?,data["exchange"].as_bool()?)
         })),
-        "browser" => {
+        kind @ ("browser" | "channelBrowser") => {
             let application = data["application"].as_str()?;
             let challenge = data["challenge"].as_str()?;
             let state = data["state"].as_str()?;
-            let scope = discord::sign_in(
-                application,
-                challenge,
-                state,
-                data["connections"].as_bool()?,
-            )?;
+            let connections = data["connections"].as_bool()?;
+            let scope = match kind {
+                "browser" => discord::sign_in(application, challenge, state, connections)?,
+                _ if !connections => {
+                    discord::channel_sign_in(application, challenge, state)?.into()
+                }
+                _ => return None,
+            };
             Some(json!({
               "client_id":application,"response_type":"code","prompt":"consent",
               "scope":scope,"state":state,"code_challenge":challenge,"code_challenge_method":"S256"
@@ -834,9 +836,30 @@ mod tests {
             "memberChecks",
             "serverInvite",
             "nativePictures",
+            "channelPosting",
         ] {
             assert!(features.iter().any(|entry| entry == kind));
         }
+    }
+
+    #[test]
+    fn channel_browser_uses_a_separate_minimal_code_grant() {
+        let mut data = json!({
+            "kind":"channelBrowser", "application":"100000000000000001",
+            "state":"s".repeat(43), "challenge":"c".repeat(43), "connections":false
+        });
+        let params = project(&data).unwrap();
+        assert_eq!(params["scope"], "identify webhook.incoming");
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(params["response_type"], "code");
+        assert_eq!(params["prompt"], "consent");
+        data["connections"] = json!(true);
+        assert!(project(&data).is_none());
+        data["kind"] = json!("browser");
+        assert_eq!(
+            project(&data).unwrap()["scope"],
+            "identify guilds guilds.members.read connections"
+        );
     }
 
     #[test]

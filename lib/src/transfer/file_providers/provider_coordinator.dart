@@ -19,6 +19,17 @@ enum RelayResume { stop, put, query, reuse }
 
 enum RelayRegistrationStep { skip, start, join, busy }
 
+enum RelayReadWindow {
+  withdraw,
+  ready,
+  wait,
+  drain,
+  drainAndWait;
+
+  bool get draining => this == drain || this == drainAndWait;
+  bool get recheck => this == wait || this == drainAndWait;
+}
+
 /// Append only. A provider handoff never supplies a recipient receipt.
 enum ProviderClaimAction {
   blocked,
@@ -42,6 +53,7 @@ abstract final class ProviderCoordinator {
   static bool get nativeSharedPair => _native?.sharedPair != null;
   static bool get nativeResume => _native?.resume != null;
   static bool get nativeRegistration => _native?.registration != null;
+  static bool get nativeRead => _native?.read != null;
   static bool get nativeMutation => _native?.mutation != null;
   static bool get nativeRecovery => _native?.recovery != null;
   static bool get nativeDestinations => _native?.destinations != null;
@@ -57,6 +69,7 @@ abstract final class ProviderCoordinator {
     _Step? sharedPair,
     _Dispatch? resume,
     _Step? registration,
+    _Step? read,
     _Destination? mutation,
     _Step? recovery,
     _Destination? destinations,
@@ -72,6 +85,7 @@ abstract final class ProviderCoordinator {
     const sharedPairName = 'conest_provider_pair_v2';
     const resumeName = 'conest_provider_resume_v1';
     const registrationName = 'conest_provider_registration_v1';
+    const readName = 'conest_provider_read_v1';
     const mutationName = 'conest_provider_mutation_us_v1';
     const recoveryName = 'conest_provider_recovery_v1';
     const destinationsName = 'conest_provider_destinations_v1';
@@ -238,6 +252,18 @@ abstract final class ProviderCoordinator {
               registration(16, 0, 0) != -1)) {
         throw StateError('Relay registration ABI mismatch');
       }
+      final read = library.providesSymbol(readName)
+          ? library.lookupFunction<_Native, _Step>(readName, isLeaf: true)
+          : null;
+      if (read != null &&
+          (read(1, 0, 0) != RelayReadWindow.ready.index ||
+              read(1, 0, 1) != RelayReadWindow.wait.index ||
+              read(7, 1, 1) != RelayReadWindow.drain.index ||
+              read(7, 2, 1) != RelayReadWindow.drainAndWait.index ||
+              read(6, 2, 1) != RelayReadWindow.withdraw.index ||
+              read(7, 0, 0) != RelayReadWindow.withdraw.index)) {
+        throw StateError('Relay read window ABI mismatch');
+      }
       return (
         plan: plan,
         retry: retry,
@@ -248,6 +274,7 @@ abstract final class ProviderCoordinator {
         sharedPair: sharedPair,
         resume: resume,
         registration: registration,
+        read: read,
         mutation: mutation,
         recovery: recovery,
         destinations: destinations,
@@ -255,6 +282,40 @@ abstract final class ProviderCoordinator {
       );
     }
     return null;
+  }
+
+  /// Never issue a new GET while the server is paused. Existing authorized
+  /// leases can finish. No wakeup can extend an expired grant.
+  static RelayReadWindow readWindow({
+    required bool authorized,
+    required bool pending,
+    required int? remainingMs,
+    required Duration? pause,
+  }) {
+    final us = pause?.inMicroseconds ?? 0;
+    final read = _native?.read;
+    if (read != null) {
+      final action = read(
+        (authorized ? 1 : 0) |
+            (pending ? 2 : 0) |
+            (remainingMs != null ? 4 : 0),
+        remainingMs ?? 0,
+        us,
+      );
+      if (action < 0 || action >= RelayReadWindow.values.length) {
+        throw StateError('Invalid relay read window');
+      }
+      return RelayReadWindow.values[action];
+    }
+    if (!authorized || us < 0 || (remainingMs != null && remainingMs <= 0)) {
+      return RelayReadWindow.withdraw;
+    }
+    if (us == 0) return RelayReadWindow.ready;
+    final recheck = remainingMs == null || (us - 1) ~/ 1000 + 1 < remainingMs;
+    if (pending) {
+      return recheck ? RelayReadWindow.drainAndWait : RelayReadWindow.drain;
+    }
+    return recheck ? RelayReadWindow.wait : RelayReadWindow.withdraw;
   }
 
   /// A missing or expired observation takes the ordinary PUT path. Only a

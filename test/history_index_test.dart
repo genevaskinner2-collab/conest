@@ -26,6 +26,52 @@ class _Rows extends ListBase<String> {
 }
 
 void main() {
+  test('batch lookup uses one snapshot and never resolves ambiguous IDs', () {
+    for (final length in [30, 4096, 131073]) {
+      final ids = HistoryIndex<String>((row) => row);
+      final rows = _Rows(length, overrides: {10: 'dup', 12: 'dup'});
+      const wanted = ['id-20', 'id-2', 'missing'];
+      final slots = ids.uniqueOrdinals(rows, wanted, immutable: true);
+      expect(slots, {'id-20': 20, 'id-2': 2, 'missing': -1});
+      expect(slots!.keys, wanted);
+      expect(rows.reads, length);
+      expect(ids.uniqueOrdinals(rows, ['dup'], immutable: true), isNull);
+      expect(ids.uniqueOrdinals(rows, wanted, immutable: false), isNull);
+    }
+  });
+
+  test(
+    'batch delivery totals inspect only changes and reject stale patches',
+    () {
+      var probes = 0;
+      final totals = HistoryDeliveryCounts<int>(
+        pending: (flags) {
+          probes++;
+          return flags & 1 != 0;
+        },
+        awaiting: (flags) => flags & 2 != 0,
+      );
+      final before = List<int>.filled(10000, 3);
+      final next = List<int>.of(before)
+        ..[127] = 2
+        ..[128] = 0
+        ..[129] = 1;
+      expect(totals.forRows(before, immutable: true).pending, 10000);
+      probes = 0;
+      totals.replacedMany(before, next, {127: 2, 128: 0, 129: 1});
+      expect(totals.forRows(next, immutable: true), (
+        pending: 9998,
+        awaiting: 9998,
+      ));
+      expect(totals.forRows(before, immutable: true).awaiting, 10000);
+      expect(probes, 6);
+      final stale = List<int>.of(next)..[127] = 0;
+      totals.replacedMany(before, stale, {127: 2});
+      expect(totals.forRows(stale, immutable: true).awaiting, 9997);
+      expect(probes, 10006);
+    },
+  );
+
   test(
     'large histories warm incrementally and preserve the first duplicate',
     () {

@@ -161,19 +161,39 @@ class _ForwardFixture {
     );
   }
 
+  RelayEnvelope replyEnvelope(
+    String id, {
+    String sender = target,
+    String account = 'acc-remote',
+  }) => RelayEnvelope(
+    kind: 'direct_message',
+    messageId: id,
+    conversationId: 'c',
+    senderAccountId: account,
+    senderDeviceId: sender,
+    recipientDeviceId: client.identity!.deviceId,
+    createdAt: now,
+    nonceBase64: base64Encode(Uint8List(12)),
+    ciphertextBase64: base64Encode(Uint8List(4)),
+    macBase64: base64Encode(Uint8List(16)),
+  );
+
+  PendingForward savedReply(
+    String id, {
+    String sender = target,
+    String account = 'acc-remote',
+  }) => PendingForward(
+    fromDeviceId: 'iroh:$endpoint',
+    toDeviceId: client.identity!.deviceId,
+    envelope: replyEnvelope(id, sender: sender, account: account),
+    hints: const {},
+    receivedAt: now,
+    lastAttemptAt: now,
+    attempts: 1,
+  );
+
   Future<void> reply(String id) async {
-    final inner = RelayEnvelope(
-      kind: 'direct_message',
-      messageId: id,
-      conversationId: 'c',
-      senderAccountId: 'acc-remote',
-      senderDeviceId: target,
-      recipientDeviceId: client.identity!.deviceId,
-      createdAt: now,
-      nonceBase64: base64Encode(Uint8List(12)),
-      ciphertextBase64: base64Encode(Uint8List(4)),
-      macBase64: base64Encode(Uint8List(16)),
-    );
+    final inner = replyEnvelope(id);
     final bridge = network.bridges[holder.identity!.irohEndpointId!]!;
     bridge._inbound.add(
       IrohBridgeInbound(
@@ -2021,6 +2041,106 @@ void registerForwardBrokerCases() {
       expect(f.holder.pendingForwardsForTesting, isEmpty);
       expect(f.attempts, isEmpty);
     });
+
+    test(
+      'M45 revocation removes queued replies from the retired destination',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(vault: vault, sibling: true);
+        f.unblock();
+        await f.holder.flushPendingChanges();
+        final retired = f.savedReply('retired');
+        final kept = f.savedReply('kept', sender: 'dev-independent');
+        vault._snapshot = vault._snapshot.copyWith(
+          pendingForwards: [retired, kept],
+        );
+        await f.holder.initialize(requireUnlock: true);
+        expect(f.holder.pendingForwardsForTesting, [same(retired), same(kept)]);
+        await f.holder.revokeAccountDevice(_ForwardFixture.target);
+        await f.holder.flushPendingChanges();
+        expect(
+          f.holder.accountDevices!.revoked,
+          contains(_ForwardFixture.target),
+        );
+        expect(f.holder.pendingForwardsForTesting, [same(kept)]);
+        expect(vault._snapshot.pendingForwards, [same(kept)]);
+      },
+    );
+
+    test(
+      'M45 restored replies recheck the remote party before retry',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(vault: vault);
+        f.unblock();
+        await f.holder.flushPendingChanges();
+        final retired = f.savedReply('retired');
+        final kept = f.savedReply('kept', sender: 'dev-independent');
+        vault._snapshot = vault._snapshot.copyWith(
+          pendingForwards: [retired, kept],
+          contactRemovalTombstones: {
+            _ForwardFixture.target: ContactRemovalTombstone(
+              deviceId: _ForwardFixture.target,
+              removedAt: f.now,
+            ),
+          },
+        );
+        await f.holder.initialize(requireUnlock: true);
+        await f.holder.pollNow();
+        expect(f.holder.pendingForwardsForTesting, [same(retired), same(kept)]);
+        f.now = f.now.add(const Duration(seconds: 30));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(
+          () => !f.holder.pendingForwardsForTesting.contains(kept),
+        );
+        await f.holder.flushPendingChanges();
+        expect(f.holder.pendingForwardsForTesting, [same(retired)]);
+        expect(vault._snapshot.pendingForwards, [same(retired)]);
+      },
+    );
+
+    test(
+      'M45 a known reply sender must still belong to the same account',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(vault: vault);
+        f.unblock();
+        final remote = await _createController(
+          relayClient: f.relay,
+          displayName: 'Remote',
+          nowProvider: () => f.now,
+          transportRegistryFactory: f.network.registry,
+        );
+        addTearDown(remote.dispose);
+        await _pairControllers(f.holder, remote);
+        await f.holder.flushPendingChanges();
+        final sender = remote.identity!.deviceId;
+        final stale = f.savedReply('stale', sender: sender);
+        final current = f.savedReply(
+          'current',
+          sender: sender,
+          account: remote.identity!.accountId,
+        );
+        vault._snapshot = vault._snapshot.copyWith(
+          pendingForwards: [stale, current],
+        );
+        await f.holder.initialize(requireUnlock: true);
+        await f.holder.pollNow();
+        f.now = f.now.add(const Duration(seconds: 30));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(
+          () => !f.holder.pendingForwardsForTesting.contains(current),
+        );
+        expect(f.holder.pendingForwardsForTesting, [same(stale)]);
+        await f.holder.removeContact(sender, notifyPeer: false);
+        await f.holder.flushPendingChanges();
+        expect(f.holder.pendingForwardsForTesting, isEmpty);
+        expect(vault._snapshot.pendingForwards, isEmpty);
+      },
+    );
 
     test('an expired request cannot continue to a second store', () async {
       final f = _ForwardFixture();

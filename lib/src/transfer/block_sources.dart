@@ -111,6 +111,7 @@ class BlockSourceSet {
   final RouteStriper<BlockSource> striper;
 
   final List<BlockSource> _sources = [];
+  Set<BlockSource>? _draining;
   final Set<BlockSource> _dropped = {};
   final Map<int, List<_Request>> _requests = {};
   final Map<BlockSource, int> _delivered = {};
@@ -242,9 +243,18 @@ class BlockSourceSet {
   /// Suspend temporary policy and network exclusions without recording
   /// a failed read. A corrupt provider remains dropped even after a later
   /// network change. A surviving peer hedge still owns its shared index.
-  List<int> updateRelayAvailability(String route, {required bool allowed}) {
+  List<int> updateRelayAvailability(
+    String route, {
+    required bool allowed,
+    bool draining = false,
+  }) {
     final source = BlockSource.relayBlob(route);
     if (allowed) {
+      if (draining) {
+        if (contains(source) && (_draining ??= {}).add(source)) _revision++;
+        return const [];
+      }
+      if (_draining?.remove(source) == true) _revision++;
       add(source);
       return const [];
     }
@@ -271,6 +281,7 @@ class BlockSourceSet {
   /// released, and the indices that no other source was asked for are
   /// returned (to be asked again).
   List<int> drop(BlockSource source) {
+    _draining?.remove(source);
     final released = _release(source);
     if (_sources.remove(source) && _dropped.length < _maxDropped) {
       _dropped.add(source);
@@ -281,6 +292,7 @@ class BlockSourceSet {
   /// Takes [source] out because it is gone for now (not blamed): it may be
   /// added again. Returns the indices to be asked again, as [drop].
   List<int> remove(BlockSource source) {
+    _draining?.remove(source);
     final released = _release(source);
     _sources.remove(source);
     return released;
@@ -325,6 +337,7 @@ class BlockSourceSet {
   /// Existing work can drain after a downgrade. Never start a new peer
   /// while the live set already fills the path budget.
   bool allowsPath(BlockSource source, PeerPathLimit? paths) {
+    if (_draining?.contains(source) == true) return false;
     // A selected, verified local copy needs no competing network requests.
     // Existing requests can drain. Removal immediately restores other paths.
     final local = _localCache;
@@ -363,7 +376,9 @@ class BlockSourceSet {
   }) {
     // The compact refill format has no exclusion mask. Use live choices
     // when a device cannot be charged in this particular window.
-    if (held != null || _retainedSlots != null) {
+    if (held != null ||
+        _retainedSlots != null ||
+        _draining?.isNotEmpty == true) {
       return (index) => choose(index, paths: paths, held: held);
     }
     final count = _sources.length;

@@ -101,7 +101,8 @@ abstract final class MeshOwner {
   static bool get isBytesNative => _native?.bytes != null;
   static bool get isLayoutNative => _native?.layout != null;
   static bool get isBindingsNative => _native?.bindings != null;
-  static bool get isExtendedBindingsNative => _native?.extendedBindings == true;
+  static bool get isExtendedBindingsNative => (_native?.bindingSlots ?? 0) >= 6;
+  static bool get isBotBindingsNative => _native?.bindingSlots == 8;
   static bool get isForwardNative => _native?.forward != null;
   static bool get isWithdrawalNative => _native?.withdraw != null;
   static bool get isIngressNative => _native?.ingress != null;
@@ -118,7 +119,7 @@ abstract final class MeshOwner {
     _Bytes? bytes,
     _Budget? layout,
     _Budget? bindings,
-    bool extendedBindings,
+    int bindingSlots,
     _Forward? forward,
     _Owner? withdraw,
     _Budget? ingress,
@@ -266,21 +267,26 @@ abstract final class MeshOwner {
           calloc.free(slots);
         }
       }
+      const botName = 'conest_mesh_bindings_v3';
       const extendedName = 'conest_mesh_bindings_v2';
-      final extendedBindings = library.providesSymbol(extendedName);
-      final bindingsName = extendedBindings
-          ? extendedName
-          : 'conest_mesh_bindings_v1';
-      final bindings = library.providesSymbol(bindingsName)
+      const originalName = 'conest_mesh_bindings_v1';
+      final (bindingsName, bindingSlots) = library.providesSymbol(botName)
+          ? (botName, 8)
+          : library.providesSymbol(extendedName)
+          ? (extendedName, 6)
+          : (originalName, library.providesSymbol(originalName) ? 4 : 0);
+      final bindings = bindingSlots != 0
           ? library.lookupFunction<_NativeBudget, _Budget>(
               bindingsName,
               isLeaf: true,
             )
           : null;
       if (bindings != null &&
-          (bindings(0, 0, 0, 0, 3, 8) != (extendedBindings ? 192 : 48) ||
-              bindings(0, 1, 0, 8, 3, 8) != (extendedBindings ? 137 : 41) ||
-              bindings(16, 0, 0, 32, 3, 8) != (extendedBindings ? 240 : -1) ||
+          (bindings(0, 0, 0, 0, 3, 8) != (3 << bindingSlots) ||
+              bindings(0, 1, 0, 8, 3, 8) != (2 << bindingSlots | 9) ||
+              bindings(16, 0, 0, 32, 3, 8) !=
+                  (bindingSlots >= 6 ? (3 << bindingSlots | 48) : -1) ||
+              bindings(0, 64, 128, 0, 3, 8) != (bindingSlots == 8 ? 960 : -1) ||
               bindings(0, 257, 0, 8, 3, 8) != -1)) {
         throw StateError('Carrier binding ABI mismatch');
       }
@@ -342,7 +348,7 @@ abstract final class MeshOwner {
         bytes: bytes,
         layout: layout,
         bindings: bindings,
-        extendedBindings: extendedBindings,
+        bindingSlots: bindingSlots,
         forward: forward,
         withdraw: withdraw,
         ingress: ingress,
@@ -604,6 +610,7 @@ abstract final class MeshOwner {
   }
 
   /// Bits in order are MeshCore, Meshtastic, Reticulum, Nostr, Bluetooth and Tor.
+  /// With [includeBots], Telegram and Discord occupy the next two bits.
   /// Only local comparison results cross the boundary.
   static ({int retire, int preferences}) localBindings({
     required int presence,
@@ -612,31 +619,34 @@ abstract final class MeshOwner {
     required int network,
     required int preferences,
     required int cursor,
+    bool includeBots = false,
   }) {
-    final plan = _native?.bindings;
-    final extended = isExtendedBindingsNative;
-    // Keep using older libraries whenever only their four slots changed.
-    if (plan != null && (extended || (presence | principal | network) < 16)) {
-      final result = plan(
-        presence,
-        principal,
-        endpoint,
-        network,
-        preferences,
-        cursor,
-      );
-      final shift = extended ? 6 : 4;
-      if (result < 0 || result >> shift > 3) {
-        throw StateError('Invalid carrier binding mask');
-      }
-      return (retire: result & ((1 << shift) - 1), preferences: result >> shift);
-    }
-    if ((presence | principal) & ~63 != 0 ||
-        endpoint & ~7 != 0 ||
+    if ((presence | principal) & ~(includeBots ? 255 : 63) != 0 ||
+        endpoint & ~(includeBots ? 199 : 7) != 0 ||
         network & ~44 != 0 ||
         preferences & ~3 != 0 ||
         cursor & ~8 != 0) {
       throw StateError('Invalid carrier binding mask');
+    }
+    final plan = _native?.bindings;
+    if (plan != null) {
+      final shift = _native!.bindingSlots;
+      final known = (1 << shift) - 1;
+      final result = plan(
+        presence & known,
+        principal & known,
+        endpoint & known,
+        network & known,
+        preferences,
+        cursor,
+      );
+      if (result < 0 || result >> shift > 3) {
+        throw StateError('Invalid carrier binding mask');
+      }
+      // Older libraries still select their own sessions and both radio
+      // preferences. Only changed slots beyond their range retire locally.
+      final extra = (presence | principal | endpoint | network) & ~known;
+      return (retire: (result & known) | extra, preferences: result >> shift);
     }
     final retire = presence | principal | endpoint | network;
     return (retire: retire, preferences: preferences & ~retire);

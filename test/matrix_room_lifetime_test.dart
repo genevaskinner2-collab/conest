@@ -50,6 +50,9 @@ class _Native extends FakeMatrixNative {
   bool privateRooms = false;
   bool reviewedLeave = false;
   bool roomMembers = false;
+  bool roomPins = false;
+  final pinRequests = <Map<String, Object?>>[];
+  List<String> pinIds = [];
   bool inviteMember = false;
   bool openDirect = false;
   final invitations = <Map<String, Object?>>[];
@@ -95,6 +98,7 @@ class _Native extends FakeMatrixNative {
             recentHistory ||
             roomAlerts ||
             shareTyping ||
+            roomPins ||
             roomMembers)) {
       ops.add(op);
       return {
@@ -104,6 +108,7 @@ class _Native extends FakeMatrixNative {
         if (localDrafts) 'localDrafts': 1,
         if (reviewedLeave) 'reviewedLeave': 1,
         if (roomMembers) 'roomMembers': 1,
+        if (roomPins) 'roomPins': 1,
         if (recentHistory) 'recentHistory': 1,
         if (roomAlerts) 'notifications': 1,
         if (roomAlerts) 'roomAlerts': 1,
@@ -219,10 +224,20 @@ class _Native extends FakeMatrixNative {
       commands.add(parameters);
     }
     if (op == 'join_address') joins.add(parameters['address'] as String);
+    if (op == 'room_pins') pinRequests.add(parameters);
     final held = _held.remove(op);
     if (held != null) {
       ops.add(op);
       return held.future;
+    }
+    if (op == 'room_pins') {
+      ops.add(op);
+      return {
+        'owner': '@alice:fake.test',
+        'roomId': parameters['roomId'],
+        'membership': r'$join',
+        'ids': pinIds,
+      };
     }
     return super.request(op, parameters, timeout);
   }
@@ -268,6 +283,110 @@ Future<void> _show(
 }
 
 void main() {
+  Future<(_Native, MatrixClientService)> showReply(WidgetTester tester) async {
+    final native = _Native();
+    final client = await _client(native);
+    final timeline = client.timeline(_roomId);
+    timeline.prependPage([_message]);
+    timeline.appendAll([
+      for (var index = 0; index < 120; index++)
+        {
+          ..._message,
+          'event_id': 'filler-$index',
+          'content': {'msgtype': 'm.text', 'body': 'Earlier $index'},
+        },
+      {
+        ..._message,
+        'event_id': 'answer',
+        'content': {
+          'msgtype': 'm.text',
+          'body': 'My reply',
+          'm.relates_to': {
+            'm.in_reply_to': {'event_id': 'original'},
+          },
+        },
+      },
+    ]);
+    await _show(tester, client);
+    native.cursors.clear();
+    native.reads.clear();
+    return (native, client);
+  }
+
+  final quote = find.byKey(const ValueKey(('matrix-quote', 'answer')));
+  Finder target(String id) =>
+      find.byKey(ValueKey(('matrix-history-target', id)));
+  final backToReply = find.byKey(const ValueKey('matrix-history-to-reply'));
+  final latest = find.byKey(const ValueKey('matrix-history-latest'));
+
+  testWidgets(
+    'a Matrix quote jumps both ways without reading or loading history',
+    (tester) async {
+      final (native, _) = await showReply(tester);
+      await tester.tap(quote);
+      await tester.pumpAndSettle();
+      expect(target('original'), findsOneWidget);
+      expect(backToReply, findsOneWidget);
+      native.emit({
+        'type': 'timeline',
+        'roomId': _roomId,
+        'events': [
+          {..._message, 'event_id': 'new'},
+        ],
+      });
+      await tester.pumpAndSettle();
+      final oldBack = tester.widget<TextButton>(backToReply).onPressed!;
+      await tester.tap(backToReply);
+      await tester.pumpAndSettle();
+      expect(target('answer'), findsOneWidget);
+      expect(backToReply, findsNothing);
+      expect(native.reads, isEmpty);
+      expect(native.cursors, isEmpty);
+      await tester.tap(latest);
+      await tester.pumpAndSettle();
+      oldBack();
+      await tester.pumpAndSettle();
+      expect(latest, findsNothing);
+      expect(native.reads, [(_roomId, 'new')]);
+    },
+  );
+
+  for (final change in ['redaction', 'timeline reset', 'sign out']) {
+    testWidgets('a retained Matrix quote tap is retired by $change', (
+      tester,
+    ) async {
+      final (native, client) = await showReply(tester);
+      final tap = tester.widget<InkWell>(quote).onTap!;
+      switch (change) {
+        case 'redaction':
+          native.emit({
+            'type': 'timeline',
+            'roomId': _roomId,
+            'events': [
+              {
+                'event_id': 'gone',
+                'type': 'm.room.redaction',
+                'redacts': 'original',
+                'origin_server_ts': 300,
+                'sender': '@bob:test',
+                'content': <String, dynamic>{},
+              },
+            ],
+          });
+        case 'timeline reset':
+          client.resetTimelines();
+        case 'sign out':
+          await client.signOut();
+      }
+      await tester.pumpAndSettle();
+      tap();
+      await tester.pumpAndSettle();
+      expect(target('original'), findsNothing);
+      expect(latest, findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   for (final replace in [false, true]) {
     testWidgets('busy sync refreshes rooms with replacement=$replace', (
       tester,
@@ -909,6 +1028,190 @@ void main() {
       expect(tester.widget<TextField>(field).controller!.text, isEmpty);
     });
   }
+
+  testWidgets('Matrix pins use synced state and only loaded messages', (
+    tester,
+  ) async {
+    final native = _Native()
+      ..roomPins = true
+      ..pinIds = [r'$visible', r'$missing'];
+    final client = await _client(native);
+    client.timeline(_roomId).appendAll([
+      {..._message, 'event_id': r'$visible'},
+      {..._message, 'event_id': r'$other'},
+    ]);
+    await _show(tester, client);
+    native.cursors.clear();
+    native.reads.clear();
+    Finder key(String value) => find.byKey(ValueKey(value));
+    Finder hit(String id) => find.byKey(ValueKey(('matrix-history-hit', id)));
+    await tester.tap(key('matrix-room-search'));
+    await tester.pumpAndSettle();
+    expect(native.pinRequests, isEmpty);
+    await tester.tap(key('matrix-history-pinned'));
+    await tester.pumpAndSettle();
+    expect(hit(r'$visible'), findsOneWidget);
+    expect(hit(r'$other'), findsNothing);
+    expect(native.pinRequests.single, {
+      'roomId': _roomId,
+      'owner': '@alice:fake.test',
+    });
+    await tester.enterText(key('matrix-history-query'), 'hello');
+    await tester.pump(const Duration(milliseconds: 180));
+    await tester.pumpAndSettle();
+    await tester.tap(hit(r'$visible'));
+    await tester.pumpAndSettle();
+    final oldReply = tester
+        .widget<TextButton>(key('matrix-history-reply'))
+        .onPressed!;
+    native.emit({
+      'type': 'sync',
+      'roomPinsChanged': [_otherId],
+    });
+    await tester.pump();
+    expect(find.text('Message context'), findsOneWidget);
+    expect(native.pinRequests, hasLength(1));
+    native.pinIds = [r'$other'];
+    native.emit({
+      'type': 'sync',
+      'roomPinsChanged': [_roomId],
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    await tester.pumpAndSettle();
+    oldReply();
+    await tester.pumpAndSettle();
+    expect(hit(r'$visible'), findsNothing);
+    expect(hit(r'$other'), findsOneWidget);
+    expect(native.pinRequests, hasLength(2));
+    expect(native.pinRequests.last['membership'], r'$join');
+    expect(find.text('Message context'), findsNothing);
+    expect(find.textContaining('Reply to'), findsNothing);
+    expect(native.cursors, isEmpty);
+    expect(native.reads, isEmpty);
+    expect(native.ops, isNot(contains('download')));
+    await tester.pump(const Duration(milliseconds: 320));
+    await tester.pumpAndSettle();
+  });
+
+  test(
+    'Matrix pins reject a stale membership and stale async responses',
+    () async {
+      final native = _Native()..roomPins = true;
+      final client = await _client(native);
+      final view = client.openRoomPins(_roomId);
+      addTearDown(view.close);
+      final delayed = native.hold('room_pins');
+      final stale = expectLater(view.read(), throwsStateError);
+      native.emit({
+        'type': 'sync',
+        'roomPinsChanged': [_roomId],
+      });
+      await Future<void>.delayed(Duration.zero);
+      native.pinIds = [r'$live', r'$live'];
+      expect(await view.read(), {r'$live'});
+      delayed.complete({
+        'owner': '@alice:fake.test',
+        'roomId': _roomId,
+        'membership': r'$join',
+        'ids': [r'$late'],
+      });
+      await stale;
+      expect(await view.read(), {r'$live'});
+      expect(native.pinRequests, hasLength(2));
+      native.emit({
+        'type': 'sync',
+        'roomPinsChanged': [_roomId],
+      });
+      await Future<void>.delayed(Duration.zero);
+      for (final mismatch in [
+        {'roomId': _otherId},
+        {'owner': '@other:test'},
+        {'membership': r'$rejoin'},
+        {
+          'ids': ['bad'],
+        },
+        {'ids': List.filled(1025, r'$live')},
+      ]) {
+        final response = native.hold('room_pins');
+        final invalid = expectLater(view.read(), throwsStateError);
+        response.complete({
+          'owner': '@alice:fake.test',
+          'roomId': _roomId,
+          'membership': r'$join',
+          'ids': [r'$late'],
+          ...mismatch,
+        });
+        await invalid;
+      }
+      final pending = native.hold('room_pins');
+      final retired = expectLater(view.read(), throwsStateError);
+      await client.signOut();
+      pending.complete({
+        'owner': '@alice:fake.test',
+        'roomId': _roomId,
+        'membership': r'$join',
+        'ids': [r'$late'],
+      });
+      await retired;
+      expect(view.current, isFalse);
+      await expectLater(view.read(), throwsStateError);
+    },
+  );
+
+  testWidgets('Matrix room attachment filters never fetch or mark media read', (
+    tester,
+  ) async {
+    final native = _Native();
+    final client = await _client(native);
+    client.timeline(_roomId).appendAll([
+      _message,
+      for (final kind in ['file', 'video', 'audio'])
+        {
+          ..._message,
+          'event_id': kind,
+          'content': {
+            'msgtype': 'm.$kind',
+            'body': 'Shared item',
+            'filename': 'Evening.$kind',
+            'url': 'mxc://test/$kind',
+          },
+        },
+    ]);
+    await _show(tester, client);
+    native.cursors.clear();
+    native.reads.clear();
+    Finder key(String value) => find.byKey(ValueKey(value));
+    Finder hit(String id) => find.byKey(ValueKey(('matrix-history-hit', id)));
+    await tester.tap(key('matrix-room-search'));
+    await tester.pumpAndSettle();
+    expect(key('matrix-history-pinned'), findsNothing);
+    await tester.tap(key('matrix-history-files'));
+    await tester.pumpAndSettle();
+    expect(hit('file'), findsOneWidget);
+    expect(hit('video'), findsNothing);
+    await tester.enterText(key('matrix-history-query'), 'Evening');
+    await tester.pump(const Duration(milliseconds: 180));
+    await tester.pumpAndSettle();
+    expect(hit('file'), findsOneWidget);
+    final oldFile = tester.widget<ListTile>(hit('file')).onTap!;
+    await tester.tap(key('matrix-history-videos'));
+    await tester.pumpAndSettle();
+    expect(hit('file'), findsNothing);
+    expect(hit('video'), findsOneWidget);
+    oldFile();
+    await tester.pumpAndSettle();
+    expect(find.text('Message context'), findsNothing);
+    await tester.tap(key('matrix-history-videos'));
+    await tester.pumpAndSettle();
+    expect(hit('file'), findsOneWidget);
+    expect(hit('video'), findsOneWidget);
+    expect(hit('audio'), findsOneWidget);
+    expect(hit('original'), findsNothing);
+    expect(native.ops, isNot(contains('download')));
+    expect(native.cursors, isEmpty);
+    expect(native.reads, isEmpty);
+  });
 
   for (final outcome in ['reply', 'redaction', 'sign out']) {
     testWidgets('Matrix local history search handles $outcome', (tester) async {

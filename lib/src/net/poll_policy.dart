@@ -3,9 +3,12 @@ import 'dart:ffi';
 import '../native_library.dart' show conestNativeLibraryCandidates;
 
 typedef _Plan = int Function(int, int);
-({_Plan cadence, _Plan timing})? _open() {
+typedef _Retry = int Function(int, int, int);
+
+({_Plan cadence, _Plan timing, _Retry? retry})? _open() {
   const cadence = 'conest_poll_cadence_v1';
   const timing = 'conest_relay_timing_v1';
+  const retryName = 'conest_relay_retry_v1';
   for (final path in conestNativeLibraryCandidates()) {
     final DynamicLibrary library;
     try {
@@ -16,6 +19,21 @@ typedef _Plan = int Function(int, int);
     if (!library.providesSymbol(cadence) || !library.providesSymbol(timing)) {
       return null;
     }
+    final retry = library.providesSymbol(retryName)
+        ? library.lookupFunction<Int32 Function(Uint32, Uint32, Int64), _Retry>(
+            retryName,
+            isLeaf: true,
+          )
+        : null;
+    if (retry != null &&
+        (retry(0, 0, 0) != 0x101 ||
+            retry(0, 4, 1000000) != 0 ||
+            retry(1, 6, 0) != 0x3c06 ||
+            retry(2, 4, 0) != 4 ||
+            retry(3, 4, 0) != 0 ||
+            retry(4, 0, 0) != -1)) {
+      throw StateError('Relay retry ABI mismatch');
+    }
     return (
       cadence: library.lookupFunction<Int64 Function(Uint32, Uint32), _Plan>(
         cadence,
@@ -25,6 +43,7 @@ typedef _Plan = int Function(int, int);
         timing,
         isLeaf: true,
       ),
+      retry: retry,
     );
   }
   return null;
@@ -32,6 +51,7 @@ typedef _Plan = int Function(int, int);
 
 final _core = _open();
 bool get nativePollPolicyAvailable => _core != null;
+bool get nativeRelayRetryAvailable => _core?.retry != null;
 
 enum PollTraffic { quiet, pushed, relayed }
 
@@ -101,5 +121,70 @@ final class RelayTiming {
     }
     final delay = (3 * old).clamp(4000000, 15000000);
     return sample == -2 || old < delay ? delay : old;
+  }
+}
+
+/// Wire order for the optional retained-lease and long-poll retry policy.
+enum RelayFeedback { empty, slowConsumer, outstandingLease, acknowledged }
+
+({int streak, Duration wait}) relayRetry(
+  RelayFeedback feedback,
+  int previous, {
+  int elapsedUs = 0,
+}) {
+  assert(previous >= 0 && previous <= 6);
+  assert(elapsedUs >= 0 && (feedback == RelayFeedback.empty || elapsedUs == 0));
+  final packed = _core?.retry?.call(feedback.index, previous, elapsedUs);
+  if (packed != null) {
+    if (packed < 0 || (packed & 255) > 6 || (packed >> 8) > 60) {
+      throw StateError('Invalid relay retry decision');
+    }
+    return (streak: packed & 255, wait: Duration(seconds: packed >> 8));
+  }
+  // Compatibility with deployments that only expose cadence and timing.
+  switch (feedback) {
+    case RelayFeedback.outstandingLease:
+      return (streak: previous, wait: Duration.zero);
+    case RelayFeedback.acknowledged:
+    case RelayFeedback.empty when elapsedUs >= 1000000:
+      return (streak: 0, wait: Duration.zero);
+    case RelayFeedback.empty:
+      final step = previous.clamp(0, 4);
+      return (
+        streak: step + 1,
+        wait: Duration(seconds: (1 << step).clamp(1, 10)),
+      );
+    case RelayFeedback.slowConsumer:
+      final step = previous.clamp(0, 5);
+      return (
+        streak: step + 1,
+        wait: Duration(seconds: (2 << step).clamp(2, 60)),
+      );
+  }
+}
+
+/// A streak belongs to one selected endpoint. Replacement endpoints must
+/// not inherit the previous relay's rapid empty answers.
+final class RelayPollBackoff {
+  Object? _owner;
+  int _streak = 0;
+
+  static Duration waitForCount(int count) =>
+      relayRetry(RelayFeedback.empty, count.clamp(1, 5) - 1).wait;
+
+  Duration empty(Object owner, Duration elapsed) {
+    final decision = relayRetry(
+      RelayFeedback.empty,
+      identical(_owner, owner) ? _streak : 0,
+      elapsedUs: elapsed.inMicroseconds,
+    );
+    _owner = decision.streak == 0 ? null : owner;
+    _streak = decision.streak;
+    return decision.wait;
+  }
+
+  void reset() {
+    _owner = null;
+    _streak = 0;
   }
 }

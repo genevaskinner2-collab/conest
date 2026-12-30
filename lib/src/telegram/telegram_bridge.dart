@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:ffi';
 
 import 'package:ffi/ffi.dart';
@@ -375,6 +376,12 @@ class TelegramBridgeInbox {
   }
 }
 
+typedef _BridgeItem = ({
+  Map<String, Object?> event,
+  bool Function() allowed,
+  int bytes,
+});
+
 /// Gathers relayed messages and sends them to the other devices in batches:
 /// one sync envelope for a burst, not one per message. A batch is sent
 /// after [delay], or at once when it reaches [maxItems] or [maxChars].
@@ -389,24 +396,91 @@ class TelegramBridgeBatcher {
     this.maxItems = 20,
     this.maxChars = 32 * 1024,
     Timer Function(Duration, void Function())? timer,
-  }) : _timer = timer ?? Timer.new;
+  }) : _timer = timer ?? Timer.new {
+    if (maxItems <= 0) throw RangeError.value(maxItems, 'maxItems');
+    if (maxChars <= 0) throw RangeError.value(maxChars, 'maxChars');
+  }
 
   /// Takes one `tgx` event with an `items` list.
   final void Function(Map<String, Object?> batch) send;
   final Duration delay;
   final int maxItems;
+
+  /// Retain the original option name, counting the encoded UTF-8 bytes
+  /// including the envelope and JSON escapes, not just displayed text.
   final int maxChars;
 
   /// Most items taken from one received batch.
   static const int maxReceivedItems = 50;
   final Timer Function(Duration, void Function()) _timer;
 
-  final _items =
-      Queue<({Map<String, Object?> event, bool Function() allowed})>();
-  int _chars = 0;
+  static final _encoder = JsonUtf8Encoder();
+
+  // Measure the exact string escaping used by Dart's JSON encoder without
+  // allocating a second copy of every relayed message. A lone UTF-16
+  // surrogate (for example at a text cap) is a six-byte JSON escape.
+  static int _stringBytes(String value) {
+    var bytes = value.length + 2;
+    for (var i = 0; i < value.length; i++) {
+      final unit = value.codeUnitAt(i);
+      if (unit >= 32 && unit < 128) {
+        if (unit == 34 || unit == 92) bytes++;
+      } else if (unit < 32) {
+        bytes += switch (unit) {
+          8 || 9 || 10 || 12 || 13 => 1,
+          _ => 5,
+        };
+      } else if (unit < 0x800) {
+        bytes++;
+      } else if (unit < 0xd800 || unit > 0xdfff) {
+        bytes += 2;
+      } else if (unit < 0xdc00 &&
+          i + 1 < value.length &&
+          value.codeUnitAt(i + 1) & 0xfc00 == 0xdc00) {
+        bytes += 2;
+        i++;
+      } else {
+        bytes += 5;
+      }
+    }
+    return bytes;
+  }
+
+  static int _eventBytes(Map<String, Object?> event) {
+    // Two braces, one colon per entry and commas between entries.
+    var bytes = event.isEmpty ? 2 : 1;
+    for (final entry in event.entries) {
+      bytes += _stringBytes(entry.key) + 2;
+      bytes += switch (entry.value) {
+        String text => _stringBytes(text),
+        true => 4,
+        false => 5,
+        final value => _encoder.convert(value).length,
+      };
+    }
+    return bytes;
+  }
+
+  final _items = Queue<_BridgeItem>();
+  int _bytes = 0;
+  int _revision = 0;
+  bool _flushing = false;
   Timer? _scheduled;
 
   int get pending => _items.length;
+  int get _limit => maxItems.clamp(1, maxReceivedItems);
+  bool get _due =>
+      pending >= _limit ||
+      _bytes + TelegramBridgePolicy._shell + pending - 1 >= maxChars;
+
+  void _schedule() {
+    if (_items.isEmpty || _scheduled != null || _flushing) return;
+    late final Timer timer;
+    timer = _timer(_due ? Duration.zero : delay, () {
+      if (identical(timer, _scheduled)) flush();
+    });
+    _scheduled = timer;
+  }
 
   /// Withdraw an edited or permanently deleted row before handoff.
   void withdraw(int chatId, int messageId) =>
@@ -420,7 +494,8 @@ class TelegramBridgeBatcher {
       if (event['chat'] != chat || (id != null && event['id'] != id)) {
         return false;
       }
-      _chars -= (event['text'] as String? ?? '').length + 300;
+      _bytes -= item.bytes;
+      _revision++;
       return true;
     });
     if (_items.isEmpty) {
@@ -436,47 +511,61 @@ class TelegramBridgeBatcher {
   }) {
     final choice = settings?._pendingChoice(event);
     if (settings != null && choice == null) return;
-    final size = (event['text'] as String? ?? '').length + 300;
-    // The production event has scalar fields. Freeze the selected chat,
-    // message and text with the grant until the next handoff.
+    // The wire fields are scalars. Measure the same immutable event that
+    // will be handed off, once, even if a later withdrawal splits the burst.
+    final frozen = Map<String, Object?>.unmodifiable(event);
+    final size = _eventBytes(frozen);
     _items.add((
-      event: settings == null ? event : Map.unmodifiable(event),
+      event: frozen,
       allowed: () => (ownerCurrent?.call() ?? true) && (choice?.call() ?? true),
+      bytes: size,
     ));
-    _chars += size;
-    if (_items.length >= maxItems || _chars >= maxChars) {
+    _bytes += size;
+    _revision++;
+    if (_due) {
       flush();
     } else {
-      _scheduled ??= _timer(delay, flush);
+      _schedule();
     }
   }
 
   void flush() {
+    if (_flushing || _items.isEmpty) return;
     _scheduled?.cancel();
     _scheduled = null;
-    while (_items.isNotEmpty) {
-      final batch = <Map<String, Object?>>[];
-      var chars = 0;
-      var taken = 0;
-      while (_items.isNotEmpty &&
-          taken < maxItems &&
-          (taken == 0 ||
-              chars + _items.first.event.toString().length < maxChars)) {
-        final item = _items.removeFirst();
-        // Keep the original batch boundaries and ordering even on opt-out.
-        taken++;
-        chars += item.event.toString().length;
-        if (item.allowed()) batch.add(item.event);
+    _flushing = true;
+    try {
+      final revision = _revision;
+      final ends = TelegramBridgePolicy._batches(_items, _limit, maxChars);
+      var count = 0;
+      for (var mask = ends; mask != 0; mask >>= 1) {
+        count++;
+        if (mask.isEven) continue;
+        final batch = <Map<String, Object?>>[];
+        for (final item in _items.take(count)) {
+          if (item.allowed()) batch.add(item.event);
+          if (revision != _revision) return;
+        }
+        for (var i = 0; i < count; i++) {
+          _bytes -= _items.removeFirst().bytes;
+        }
+        if (batch.isNotEmpty) send({'type': 'tgx', 'items': batch});
+        // A synchronous handoff can revoke, replace or append work. Never
+        // apply an old plan to that queue or recursively drain a new burst.
+        if (revision != _revision) break;
+        count = 0;
       }
-      if (batch.isNotEmpty) send({'type': 'tgx', 'items': batch});
+    } finally {
+      _flushing = false;
+      _schedule();
     }
-    _chars = 0;
   }
 
   void dispose() {
     _scheduled?.cancel();
     _scheduled = null;
     _items.clear();
-    _chars = 0;
+    _bytes = 0;
+    _revision++;
   }
 }

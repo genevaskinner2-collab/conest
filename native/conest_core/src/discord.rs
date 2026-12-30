@@ -1,7 +1,7 @@
-//! Personal Discord directory and access policy. Credentials and the bot
+//! Discord directory, consent and channel posting policy. Credentials and the bot
 //! carrier never enter this module.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const MAX_GUILDS: usize = 200;
 pub const MAX_SESSIONS: usize = 64;
@@ -205,6 +205,11 @@ fn nonce(value: &str) -> bool {
 }
 
 pub fn sign_in(application: &str, challenge: &str, state: &str, links: bool) -> Option<String> {
+    valid_browser(application, challenge, state)?;
+    Some(requested_scopes(links).join(" "))
+}
+
+fn valid_browser(application: &str, challenge: &str, state: &str) -> Option<()> {
     if application.len() < 15
         || snowflake(application).is_none()
         || !nonce(challenge)
@@ -213,7 +218,122 @@ pub fn sign_in(application: &str, challenge: &str, state: &str, links: bool) -> 
     {
         return None;
     }
-    Some(requested_scopes(links).join(" "))
+    Some(())
+}
+
+/// This consent never replaces or widens the directory login. Discord
+/// chooses the destination interactively and supplies an incoming webhook.
+pub fn channel_sign_in(application: &str, challenge: &str, state: &str) -> Option<&'static str> {
+    valid_browser(application, challenge, state)?;
+    Some("identify webhook.incoming")
+}
+
+/// Require a separate, application-bound incoming webhook object even
+/// when the issuer lists only bearer scopes and omits the passthrough
+/// scope. The access token is used once to verify the authorizing person.
+pub fn channel_consent(
+    application: &str,
+    token_type: &str,
+    scopes: &str,
+    lifetime: u64,
+    hook_type: u64,
+    hook_application: &str,
+) -> Option<()> {
+    if application != hook_application
+        || application.len() < 15
+        || snowflake(application).is_none()
+        || hook_type != 1
+        || !token_type.eq_ignore_ascii_case("bearer")
+        || !(1..=31_536_000).contains(&lifetime)
+        || scopes.len() > 256
+    {
+        return None;
+    }
+    let mut identify = false;
+    let mut webhook = false;
+    for scope in scopes.split_ascii_whitespace() {
+        match scope {
+            "identify" if !identify => identify = true,
+            "webhook.incoming" if !webhook => webhook = true,
+            _ => return None,
+        }
+    }
+    identify.then_some(())
+}
+
+/// Apply the same conservative UTF-16 limit as the composer. Preserve
+/// spaces and line breaks in quoted or preformatted messages.
+pub fn valid_channel_text(text: &str) -> bool {
+    text.len() <= 8000
+        && !text.trim().is_empty()
+        && text.encode_utf16().count() <= 2000
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+}
+
+/// One incoming webhook, one signed-in session. Only posts acknowledged by
+/// Discord in this session can be reviewed or changed. A new revision also
+/// invalidates old controls when an edit restores the exact original text.
+#[derive(Default)]
+pub struct ChannelPosts {
+    revision: u64,
+    entries: VecDeque<ChannelPost>,
+}
+
+struct ChannelPost {
+    id: String,
+    revision: u64,
+    text: String,
+    edited: Option<String>,
+}
+
+impl ChannelPosts {
+    const LIMIT: usize = 20;
+
+    /// Returns the new revision and any receipt that left the window.
+    pub fn confirm(
+        &mut self,
+        id: &str,
+        text: &str,
+        edited: Option<&str>,
+    ) -> Option<(u64, Option<String>)> {
+        snowflake(id)?;
+        if !valid_channel_text(text)
+            || edited.is_some_and(|stamp| {
+                !(1..=64).contains(&stamp.len()) || !stamp.bytes().all(|c| c.is_ascii_graphic())
+            })
+        {
+            return None;
+        }
+        self.revision = self.revision.checked_add(1)?;
+        self.entries.retain(|entry| entry.id != id);
+        let expired = if self.entries.len() == Self::LIMIT {
+            self.entries.pop_front().map(|old| old.id)
+        } else {
+            None
+        };
+        self.entries.push_back(ChannelPost {
+            id: id.into(),
+            revision: self.revision,
+            text: text.into(),
+            edited: edited.map(str::to_owned),
+        });
+        Some((self.revision, expired))
+    }
+
+    pub fn reviewed(&self, id: &str, revision: u64) -> Option<(&str, Option<&str>)> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.id == id && entry.revision == revision)?;
+        Some((&entry.text, entry.edited.as_deref()))
+    }
+
+    pub fn retire(&mut self, id: &str, revision: u64) {
+        self.entries
+            .retain(|entry| entry.id != id || entry.revision != revision);
+    }
 }
 
 pub struct Redirect<'a> {
@@ -1081,6 +1201,83 @@ pub fn connections<'a>(expected: &str, rows: &[Connection<'a>]) -> Option<Vec<Li
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_consent_is_distinct_from_directory_and_requires_identification() {
+        let app = "100000000000000001";
+        let challenge = "v".repeat(43);
+        let state = "s".repeat(43);
+        assert!(channel_sign_in(app, &state, &state).is_none());
+        let request = channel_sign_in(app, &challenge, &state).unwrap();
+        assert_eq!(request, "identify webhook.incoming");
+        assert!(grant(false, "Bearer", request, 120).is_none());
+        for scopes in [request, "webhook.incoming identify", "identify"] {
+            assert!(channel_consent(app, "Bearer", scopes, 120, 1, app).is_some());
+        }
+        for scopes in [
+            "webhook.incoming",
+            "identify webhook.incoming bot",
+            "identify identify",
+            "identify webhook.incoming webhook.incoming",
+            "identify messages.read",
+            "identify guilds guilds.members.read",
+        ] {
+            assert!(channel_consent(app, "Bearer", scopes, 120, 1, app).is_none());
+        }
+        assert!(channel_consent(app, "Bot", request, 120, 1, app).is_none());
+        assert!(channel_consent(app, "Bearer", request, 0, 1, app).is_none());
+        assert!(channel_consent(app, "Bearer", request, 120, 2, app).is_none());
+        assert!(channel_consent(app, "Bearer", request, 120, 1, "other").is_none());
+    }
+
+    #[test]
+    fn channel_text_is_bounded_before_issuing_any_request() {
+        assert!(valid_channel_text(&"🗺".repeat(1000)));
+        assert!(valid_channel_text("  hello\n\t世界 @everyone  "));
+        assert!(!valid_channel_text(&"🗺".repeat(1001)));
+        assert!(!valid_channel_text(" \r\n\t "));
+        assert!(!valid_channel_text("nul\0"));
+    }
+
+    #[test]
+    fn channel_receipts_are_scoped_bounded_and_revision_specific() {
+        let mut posts = ChannelPosts::default();
+        let original = posts.confirm("1", "one", None).unwrap().0;
+        assert_eq!(posts.reviewed("1", original), Some(("one", None)));
+        assert_eq!(ChannelPosts::default().reviewed("1", original), None);
+        assert_eq!(posts.reviewed("2", original), None);
+        let edit = posts.confirm("1", "two", Some("stamp")).unwrap().0;
+        assert_eq!(posts.reviewed("1", edit), Some(("two", Some("stamp"))));
+        let restored = posts.confirm("1", "one", Some("newer")).unwrap().0;
+        posts.retire("1", original);
+        assert_eq!(posts.reviewed("1", original), None);
+        assert_eq!(posts.reviewed("1", edit), None);
+        assert_eq!(posts.reviewed("1", restored), Some(("one", Some("newer"))));
+        for id in 2..=20 {
+            assert!(
+                posts
+                    .confirm(&id.to_string(), "message", None)
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+        }
+        let (last, expired) = posts.confirm("21", "new", None).unwrap();
+        assert_eq!(expired.as_deref(), Some("1"));
+        assert_eq!(posts.reviewed("1", restored), None);
+        posts.retire("21", last);
+        assert_eq!(posts.reviewed("21", last), None);
+    }
+
+    #[test]
+    fn malformed_acknowledgements_never_replace_a_valid_receipt() {
+        let mut posts = ChannelPosts::default();
+        let saved = posts.confirm("42", "kept", None).unwrap().0;
+        assert_eq!(posts.confirm("../42", "other", None), None);
+        assert_eq!(posts.confirm("42", " ", None), None);
+        assert_eq!(posts.confirm("42", "other", Some(&"x".repeat(65))), None);
+        assert_eq!(posts.reviewed("42", saved), Some(("kept", None)));
+    }
 
     #[test]
     fn user_operations_require_an_authorized_target_before_renewal() {

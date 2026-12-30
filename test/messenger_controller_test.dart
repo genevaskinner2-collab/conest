@@ -204,6 +204,8 @@ import 'package:conest/src/transfer/file_providers/provider_session.dart';
 
 part 'forward_broker_cases.dart';
 part 'm45_local_session_cases.dart';
+part 'conversation_cache_controller_cases.dart';
+part 'conversation_delivery_controller_cases.dart';
 part 'g9_nostr_receipt_cases.dart';
 part 'g9_receipt_recovery_cases.dart';
 part 'g9_nostr_timeout_cases.dart';

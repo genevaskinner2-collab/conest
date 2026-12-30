@@ -131,6 +131,77 @@ pub extern "C" fn conest_group_delivery_v1(states: i32) -> i32 {
         })
 }
 
+/// Return the accepted device count, zero for an unresolved fork or -1
+/// for malformed evidence. Only a complete plan overwrites the scratch rows.
+///
+/// # Safety
+/// Caller lends exclusive access to len initialized, aligned i64 values
+/// until this call returns. No reference is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_group_merge_devices_v1(input: *mut i64, len: usize) -> i64 {
+    use conest_core::authority::{DEVICE_MERGE_WORDS, merge_devices};
+    if input.is_null() || !input.is_aligned() || !(2..=DEVICE_MERGE_WORDS).contains(&len) {
+        return -1;
+    }
+    // SAFETY: the caller provides exclusive access to the bounded input.
+    let words = unsafe { std::slice::from_raw_parts_mut(input, len) };
+    merge_devices(words).map_or(-1, |count| count as i64)
+}
+
+#[test]
+fn device_merge_ffi_refuses_oversized_scratch_and_writes_only_complete_plans() {
+    let owner = 4 | (4 << 10) | (4 << 13);
+    let promoted = 1 | (1 << 10) | (3 << 13);
+    let mut input = [2, owner, promoted | (1 << 8)];
+    let before = input;
+    // SAFETY: invalid pointer/length pairs are rejected before dereference.
+    unsafe {
+        assert_eq!(conest_group_merge_devices_v1(std::ptr::null_mut(), 2), -1);
+        assert_eq!(conest_group_merge_devices_v1(input.as_mut_ptr(), 258), -1);
+        assert_eq!(conest_group_merge_devices_v1(input.as_mut_ptr(), 1), -1);
+        assert_eq!(conest_group_merge_devices_v1(input.as_mut_ptr(), 3), 0);
+        assert_eq!(input, before);
+        input[2] = promoted;
+        assert_eq!(conest_group_merge_devices_v1(input.as_mut_ptr(), 3), 2);
+        assert_eq!(input, [2, 4, 3]);
+    }
+}
+
+/// Plan one owner merge from verified membership heads. Return zero for
+/// an unresolved conflict, -1 for malformed input and a positive plan
+/// otherwise. Only ordinals, versions and masks cross the boundary.
+///
+/// # Safety
+/// Caller provides a shared borrow of len initialized, aligned i64 values
+/// until this call returns. No reference is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_group_merge_account_v1(input: *const i64, len: usize) -> i64 {
+    use conest_core::authority::{ACCOUNT_MERGE_WORDS, merge_account};
+    if input.is_null() || !input.is_aligned() || !(4..=ACCOUNT_MERGE_WORDS).contains(&len) {
+        return -1;
+    }
+    // SAFETY: required by caller above, checked length is at most 49.
+    let words = unsafe { std::slice::from_raw_parts(input, len) };
+    merge_account(words).unwrap_or(-1)
+}
+
+#[test]
+fn account_merge_ffi_rejects_bad_lengths_and_holds_conflicts() {
+    let input = [16, 16, 0x10003, 0, 33, 0x10003, 0];
+    // SAFETY: the invalid inputs are refused before reading any words.
+    unsafe {
+        assert_eq!(conest_group_merge_account_v1(std::ptr::null(), 4), -1);
+        assert_eq!(conest_group_merge_account_v1(input.as_ptr(), 50), -1);
+        assert_eq!(conest_group_merge_account_v1(input.as_ptr(), 5), -1);
+        assert_eq!(conest_group_merge_account_v1(input.as_ptr(), 7), 0);
+        let valid = [0, 16, 0x10003, 0, 33, 0x10003, 0];
+        assert_eq!(
+            conest_group_merge_account_v1(valid.as_ptr(), 7),
+            34 | (3 << 24)
+        );
+    }
+}
+
 /// Select the latest authorized mutations per kind or actor and emoji.
 /// A mask includes bits 0..31, with -1 reserved for invalid input.
 ///

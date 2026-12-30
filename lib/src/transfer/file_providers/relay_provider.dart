@@ -992,20 +992,30 @@ extension _RelayProvider on MessengerController {
     final peer = _relayContact(state.peerDeviceId);
     Duration? earliest;
     for (final route in state.blobRelays.keys) {
-      var allowed = _relayReadAllowed(state, route, peer);
-      if (allowed) {
-        final pause = _relayFilePause(state.blobRelays[route]!.pin);
-        // Let requests that already reached the server finish. A paused
-        // provider can rejoin without creating a second per-block timer.
-        if (pause != null &&
-            state.sources.inFlightOn(BlockSource.relayBlob(route)) == 0) {
-          allowed = false;
-          if (earliest == null || pause < earliest) earliest = pause;
-        }
+      final source = BlockSource.relayBlob(route);
+      if (state.sources.wasDropped(source)) continue;
+      final allowed = _relayReadAllowed(state, route, peer);
+      final pause = allowed
+          ? _relayFilePause(state.blobRelays[route]!.pin)
+          : null;
+      final expiry = state.blobs?.relayExpiryMs[route];
+      final plan = ProviderCoordinator.readWindow(
+        authorized: allowed,
+        pending: pause != null && state.sources.inFlightOn(source) > 0,
+        remainingMs: expiry == null
+            ? null
+            : expiry - _now().millisecondsSinceEpoch,
+        pause: pause,
+      );
+      if (plan.recheck &&
+          pause != null &&
+          (earliest == null || pause < earliest)) {
+        earliest = pause;
       }
       final released = state.sources.updateRelayAvailability(
         route,
-        allowed: allowed,
+        allowed: allowed && (plan == RelayReadWindow.ready || plan.draining),
+        draining: plan.draining,
       );
       if (released.isNotEmpty) state.requestedInFlight.removeAll(released);
     }

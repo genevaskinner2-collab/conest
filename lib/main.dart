@@ -129,6 +129,7 @@ import 'src/windows_firewall.dart';
 import 'src/ui/reticulum_carrier_panel.dart';
 import 'src/ui/matrix_room_screen.dart';
 import 'src/ui/matrix_copy_review.dart';
+import 'src/ui/retained_xmpp_review.dart';
 import 'src/ui/network_chat_sources.dart';
 import 'src/ui/matrix_verification_requests.dart';
 import 'src/relay_client.dart';
@@ -433,9 +434,6 @@ Future<void> _runConestWithProfile(
   required SavedRecoverySession savedRecovery,
 }) async {
   final vaultStore = VaultStore(
-    enableSyncAccountingTrial: const bool.fromEnvironment(
-      'CONEST_M33_ACCOUNTING_TRIAL',
-    ),
     savedRecovery: savedRecovery,
     enrollFreshSavedProfiles: const bool.fromEnvironment('CONEST_RAW_CANARY'),
     requiredSavedReceipt: requiredSavedReceipt,
@@ -23234,6 +23232,12 @@ class _TransferManagerTile extends StatelessWidget {
                   ),
                   icon: const Icon(Icons.offline_pin_outlined),
                   label: Text(l10nOf(context).matrixCopyAction),
+                ),
+              if (controller.canReviewXmppCopy(snapshot.id))
+                RetainedXmppCopyButton(
+                  controller: controller,
+                  attachmentId: snapshot.id,
+                  outbound: snapshot.direction == TransferDirection.outbound,
                 ),
               if ((snapshot.error ?? '').trim().isNotEmpty) ...[
                 const SizedBox(height: 4),

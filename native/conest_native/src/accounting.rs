@@ -62,6 +62,39 @@ pub unsafe extern "C" fn conest_sync_accounting_merge_v1(
     result.len() as isize
 }
 
+/// Authentication and key access stay in the vault adapter. Compare the
+/// complete authenticated generations before accepting automatic spending.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_accounting_recover_v1(
+    primary: i64,
+    primary_day: i64,
+    checkpoint: i64,
+    checkpoint_day: i64,
+    receipt: i64,
+    receipt_day: i64,
+    matches: i64,
+) -> i64 {
+    accounting::recover(
+        (primary, primary_day),
+        (checkpoint, checkpoint_day),
+        (receipt, receipt_day),
+        matches,
+    ) as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_quota_settle_v1(
+    flags: i64,
+    ticket: i64,
+    generation: i64,
+    spent: i64,
+    covered: i64,
+    durable: i64,
+    bytes: i64,
+) -> i64 {
+    accounting::settle(flags, ticket, generation, spent, covered, durable, bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +136,18 @@ mod tests {
             );
             assert_eq!(output, [-777; 3]);
         }
+    }
+
+    #[test]
+    fn metered_recovery_and_reservation_abi() {
+        use conest_sync_accounting_recover_v1 as recover;
+        use conest_sync_quota_settle_v1 as settle;
+        assert_eq!(recover(0, -1, 0, -1, 0, -1, 0), 0);
+        assert_eq!(recover(0, -1, 3, 7, 3, 7, 12), 1);
+        assert_eq!(recover(2, 7, 3, 7, 3, 7, 13), 2);
+        assert_eq!(recover(3, 7, 3, 7, 3, 8, 15), 3);
+        assert_eq!(settle(4, 1, 1, 3, 7, 1, 2), 1 << 32 | 1);
+        assert_eq!(settle(5, 1, 1, 1, 7, 1, 2), -1);
+        assert_eq!(settle(4, 1, 1, 1, 7, 1, 2), -2);
     }
 }

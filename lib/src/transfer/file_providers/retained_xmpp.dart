@@ -1,0 +1,579 @@
+part of '../../messenger_controller.dart';
+
+/// One confirmation for one already active direct file. A later discovery,
+/// account change or pause requires a new review. Never expose a slot URL.
+final class RetainedXmppReview implements RetainedSubmission {
+  RetainedXmppReview._({
+    required this.outbound,
+    required this.fileName,
+    required this.account,
+    required this.service,
+    required bool Function() current,
+    required Future<bool> Function() submit,
+    required void Function() release,
+  }) : _current = current,
+       _submit = submit,
+       _release = release;
+
+  final bool outbound;
+  final String fileName;
+  final String account;
+  final String service;
+  final bool Function() _current;
+  final Future<bool> Function() _submit;
+  final void Function() _release;
+  final _stop = Completer<void>();
+  bool _started = false;
+  XmppSlotRequest? _request;
+  HolderTurn? _turn;
+  void Function()? _withdraw;
+
+  bool get available => !_started && !_stop.isCompleted && _current();
+
+  @override
+  void cancel() {
+    if (_stop.isCompleted) return;
+    _stop.complete();
+    _request?.cancel();
+    _turn?.cancel();
+    _withdraw?.call();
+    _withdraw = null;
+    _release();
+  }
+
+  Future<bool> confirm() async {
+    if (!available) return false;
+    _started = true;
+    try {
+      return await Future.any([_submit(), _stop.future.then((_) => false)]);
+    } catch (_) {
+      // Transport failures can contain slot credentials or account details.
+      return false;
+    } finally {
+      cancel();
+    }
+  }
+}
+
+/// A descriptor pinned by the file owner. The download owner is minted
+/// only after the pairwise attachment envelope has been authenticated.
+final class _XmppCopyAccess implements ProviderAccess {
+  _XmppCopyAccess(this._descriptor, this._current);
+  final ProviderDescriptor _descriptor;
+  final bool Function() _current;
+
+  @override
+  String get recipientId => _descriptor.recipientId;
+
+  @override
+  bool authenticates(ProviderDescriptor descriptor) =>
+      identical(_descriptor, descriptor) && _current();
+
+  @override
+  bool allowsRetention(ProviderDescriptor descriptor) =>
+      authenticates(descriptor);
+
+  @override
+  bool isMember(String groupId, String membershipId, String recipientId) =>
+      false;
+}
+
+/// An unaccepted GET reference. The transfer journal never holds the URL.
+final class _XmppCopyNotice {
+  _XmppCopyNotice(this.state, this.source, this.descriptor, this.current);
+  final _InboundAttachmentState state;
+  final RetainedProviderSource source;
+  final ProviderDescriptor descriptor;
+  final bool Function() current;
+  late final Timer expires;
+
+  bool get available =>
+      state.awaitingAcceptance &&
+      !state.accepted &&
+      state.retainedProvider == null &&
+      current();
+}
+
+extension RetainedXmppCopies on MessengerController {
+  static const _kind = TransportKind.xmpp;
+  static const _lifetime = Duration(minutes: 15);
+  static const _object = 'block0';
+  static final _reviews = Expando<RetainedXmppReview>();
+  static final _notices = Expando<Map<String, _XmppCopyNotice>>();
+  static final _attempted = Expando<bool>();
+
+  /// Both directions use the already selected chat resource. The carrier
+  /// instance owns the shared account budget. A separate chat login is
+  /// never silently enrolled for transfers.
+  bool _xmppCopyAccount(XmppSlotOwner owner) {
+    final chat = _xmppChatClient;
+    final channel = _xmppChannel;
+    return _vaultStore.enableProviderReservationTrial &&
+        !_disposed &&
+        _contactApprovalOwner != null &&
+        !_historyClosing &&
+        _blobUploadAllowed &&
+        _xmppChatsAllowed &&
+        _carrierAllowed(_kind) &&
+        channel != null &&
+        channel.state == XmppCarrierState.connected &&
+        channel.config.jid == owner.jid &&
+        _carrierSessionCurrent(channel) &&
+        chat != null &&
+        owner.ownedBy(chat);
+  }
+
+  bool _xmppCopyFile(AttachmentDescriptor file, XmppSlotOwner owner) {
+    if (file.protocolVersion != 2 ||
+        file.chunkCount != 1 ||
+        file.chunkHashes.isNotEmpty) {
+      return false;
+    }
+    final length = AttachmentPolicy.retainedPieceBytes(
+      file.sizeBytes,
+      file.chunkSize,
+      file.chunkCount,
+      0,
+    );
+    return length > 0 && length <= owner.limit;
+  }
+
+  /// The notice, review and submission have separate lifetimes. Detaching
+  /// a mailbox or Matrix client does not retire this account's command.
+  void _reviewXmppCopies({
+    bool retire = false,
+    _InboundAttachmentState? paused,
+  }) {
+    final notices = _notices[this];
+    notices?.removeWhere((_, notice) {
+      if (!retire && !identical(paused, notice.state) && notice.available) {
+        return false;
+      }
+      notice.expires.cancel();
+      return true;
+    });
+    final review = _reviews[this];
+    if (review != null && (retire || !review._current())) review.cancel();
+  }
+
+  XmppSlotOwner? _xmppCopyOwner() {
+    final chat = _xmppChatClient;
+    if (chat == null) return null;
+    final owner = XmppSlotOwner.pin(chat);
+    if (owner == null || owner.origin == null || !_xmppCopyAccount(owner)) {
+      return null;
+    }
+    return owner;
+  }
+
+  bool _canOfferXmpp(
+    _OutboundAttachmentState state,
+    XmppSlotOwner owner, {
+    RetainedXmppReview? review,
+  }) {
+    final file = state.descriptor;
+    final peer = _contactByDeviceId(state.peerDeviceId);
+    final message = _messageById(state.peerDeviceId, state.messageId);
+    return identical(state, _outboundAttachments[file.id]) &&
+        (review != null || _attempted[state] != true) &&
+        identical(state.retainedSubmission, review) &&
+        state.retainedTrial == null &&
+        !state.paused &&
+        !state.peerVerifying &&
+        !state.servesOwnDevice &&
+        !state.lanOnly &&
+        !state.requiresLan &&
+        !state.relayCopyAnnounced &&
+        !_outboundDebugAttachmentTests.containsKey(file.id) &&
+        _isActiveOutbound(state.peerDeviceId, file.id) &&
+        _xmppCopyFile(file, owner) &&
+        peer != null &&
+        !peer.ownDevice &&
+        _retainedContactAllowed(peer) &&
+        _attachmentRecipientCurrent(state.recipient) &&
+        _retainedPolicyAllows(peer, _kind, file.sizeBytes) &&
+        message != null &&
+        message.outbound &&
+        !message.deleted &&
+        !message.untrusted &&
+        message.attachment?.id == file.id &&
+        (message.state == DeliveryState.relayed ||
+            message.state == DeliveryState.local);
+  }
+
+  bool canReviewXmppCopy(String id) {
+    if (!_vaultStore.enableProviderReservationTrial || _reviews[this] != null) {
+      return false;
+    }
+    final notice = _notices[this]?[id];
+    if (notice != null) return notice.available;
+    final state = _outboundAttachments[id];
+    if (state == null || _attempted[state] == true) return false;
+    final owner = _xmppCopyOwner();
+    return owner != null && _canOfferXmpp(state, owner);
+  }
+
+  RetainedXmppReview? reviewXmppCopy(String id) {
+    if (!canReviewXmppCopy(id)) return null;
+    final owner = _xmppCopyOwner();
+    if (owner == null) return null;
+    final notice = _notices[this]?[id];
+    final outbound = notice == null ? _outboundAttachments[id] : null;
+    if (notice == null && outbound == null) return null;
+    final profile = _contactApprovalGeneration;
+    final network = _blockNetwork;
+    final channel = _xmppChannel;
+    final pauseTurn = outbound?.pauseTurn;
+    final peerPauseTurn = outbound?.peerPauseTurn;
+    late final RetainedXmppReview review;
+    bool current() =>
+        identical(review, _reviews[this]) &&
+        !review._stop.isCompleted &&
+        identical(profile, _contactApprovalGeneration) &&
+        identical(network, _blockNetwork) &&
+        identical(channel, _xmppChannel) &&
+        _xmppCopyAccount(owner) &&
+        (notice != null
+            ? review._withdraw != null
+                  ? notice.current()
+                  : identical(notice, _notices[this]?[id]) && notice.available
+            : outbound!.pauseTurn == pauseTurn &&
+                  outbound.peerPauseTurn == peerPauseTurn &&
+                  _canOfferXmpp(outbound, owner, review: review));
+    review = RetainedXmppReview._(
+      outbound: notice == null,
+      fileName: (notice?.state.descriptor ?? outbound!.descriptor).fileName,
+      account: owner.jid,
+      service: owner.service,
+      current: current,
+      submit: () => notice == null
+          ? _submitXmppCopy(outbound!, owner, review, current)
+          : _acceptXmppCopy(notice, review, current),
+      release: () {
+        if (identical(_reviews[this], review)) _reviews[this] = null;
+        if (outbound != null &&
+            identical(outbound.retainedSubmission, review)) {
+          outbound.retainedSubmission = null;
+        }
+        _scheduleTransferVisualUpdate();
+      },
+    );
+    _reviews[this] = review;
+    outbound?.retainedSubmission = review;
+    return review;
+  }
+
+  Future<bool> _submitXmppCopy(
+    _OutboundAttachmentState state,
+    XmppSlotOwner owner,
+    RetainedXmppReview review,
+    bool Function() current,
+  ) async {
+    final me = identity;
+    if (me == null || !current()) return false;
+    final file = state.descriptor;
+    final claims = _vaultStore.xmppProviderReservationsFor(
+      me,
+      owner.jid,
+      owner.resource,
+    );
+    final window = ProviderCoordinator.plan(
+      sealedBytes: file.sizeBytes + 16,
+      remainingMs: _lifetime.inMilliseconds,
+    );
+    if (claims == null || window == null) return false;
+    final deadline = Timer(
+      Duration(milliseconds: window.timeoutMs),
+      review.cancel,
+    );
+    unawaited(review._stop.future.then((_) => deadline.cancel()));
+    final block = await _readOutboundAttachmentBlock(state, 0);
+    if (!current() ||
+        base64Encode(block.hash) != file.fileHashBase64 ||
+        block.ciphertext.length != file.sizeBytes + 16) {
+      return false;
+    }
+    final digest = await PieceAttempt.digest(block.ciphertext);
+    if (!current()) return false;
+    final descriptor = ProviderDescriptor(
+      providerId: 'xmpp',
+      transferId: file.id,
+      objectId: _object,
+      recipientId: state.peerDeviceId,
+      length: block.ciphertext.length,
+      digest: digest,
+      expiresAtMs: _now().add(_lifetime).millisecondsSinceEpoch,
+    );
+    final bound = _retainedDirect(state.messageId, descriptor, _kind);
+    if (bound == null ||
+        bound.mailbox != owner.jid ||
+        (!identical(bound.message.attachment, file) &&
+            jsonEncode(bound.message.attachment!.toJson()) !=
+                jsonEncode(file.toJson()))) {
+      return false;
+    }
+    bool permitted() =>
+        current() &&
+        claims.currentXmpp(owner.jid, owner.resource) &&
+        _retainedDirect(state.messageId, descriptor, _kind)?.scope ==
+            bound.scope;
+
+    if (!permitted()) return false;
+    var status = await claims.inspect(descriptor, scope: bound.scope);
+    if (!permitted()) return false;
+    if (status == null) {
+      // Enrollment is restricted to the first open of a fresh trial profile.
+      // Never recreate missing evidence on an existing account or restore.
+      if (!await _vaultStore.initializeProviderReservations() || !permitted()) {
+        return false;
+      }
+      status = await claims.inspect(descriptor, scope: bound.scope);
+    }
+    if (!permitted() || status == null) return false;
+    if (status != ProviderClaimState.available) {
+      // Reopening reconstructs the file state. Once the durable read has
+      // confirmed an earlier attempt, do not offer repeated dead commands.
+      _attempted[state] = true;
+      return false;
+    }
+    final turn = review._turn = _privateCarrierTurn(_kind, permitted);
+    if (turn == null) return false;
+    final origin = owner.origin!;
+    final request = review._request = XmppSlotRequest.vault(
+      descriptor: descriptor,
+      reservations: claims,
+      owner: owner,
+      transferScope: bound.scope,
+      access: _XmppCopyAccess(descriptor, () => turn.current),
+      nowMs: () => _now().millisecondsSinceEpoch,
+      allowsOrigin: (candidate) => origin == candidate,
+    );
+    final slot = await turn.withAccountTurn((check) {
+      check();
+      _attempted[state] = true;
+      return request.submit(block.ciphertext);
+    });
+    if (slot == null || !permitted()) return false;
+    return _announceXmppCopy(state, descriptor, slot, permitted);
+  }
+
+  Future<bool> _announceXmppCopy(
+    _OutboundAttachmentState state,
+    ProviderDescriptor descriptor,
+    Uri slot,
+    bool Function() permitted,
+  ) async {
+    final me = _requireIdentity();
+    final peer = _contactByDeviceId(state.peerDeviceId);
+    if (peer == null || !permitted()) return false;
+    // Keep the entire private reference inside the existing authenticated
+    // attachment control channel. There is deliberately no top-level
+    // attachmentId or relay grant for an older reader to interpret.
+    final envelope = await _crypto.encryptPayloadEnvelope(
+      kind: 'attachment_blobs',
+      messageId: _randomId('ablob'),
+      conversationId: _crypto.conversationIdFor(peer.deviceId),
+      senderAccountId: me.accountId,
+      senderDeviceId: me.deviceId,
+      recipientDeviceId: peer.deviceId,
+      contact: peer,
+      plaintext: jsonEncode({
+        'retainedXmppV1': {
+          'transfer': descriptor.transferId,
+          'object': descriptor.objectId,
+          'message': state.messageId,
+          'recipient': descriptor.recipientId,
+          'length': descriptor.length,
+          'digest': descriptor.digest,
+          'expiresAtMs': descriptor.expiresAtMs,
+          'url': slot.toString(),
+        },
+      }),
+    );
+    if (!permitted()) return false;
+    await _deliverToContact(
+      contact: peer,
+      recipientDeviceId: peer.deviceId,
+      envelope: envelope,
+      beforeHandoff: () {
+        if (!permitted()) {
+          throw const TransportSendCancelled('File copy retired.');
+        }
+      },
+    );
+    return permitted();
+  }
+
+  /// Only called from the authenticated attachment dispatcher. Neither a
+  /// persisted message nor an untrusted public URL can create a notice.
+  void _stageRetainedXmpp(ContactRecord sender, Map<String, dynamic> data) {
+    if (data.length != 8 ||
+        data['object'] != _object ||
+        data['transfer'] is! String ||
+        data['message'] is! String ||
+        data['recipient'] is! String ||
+        data['length'] is! int ||
+        data['digest'] is! String ||
+        data['expiresAtMs'] is! int ||
+        data['url'] is! String) {
+      return;
+    }
+    final id = data['transfer'] as String;
+    final state = _inboundAttachments[id];
+    final owner = _xmppCopyOwner();
+    final url = data['url'] as String;
+    final currentPeer = _contactByDeviceId(sender.deviceId);
+    if (state == null ||
+        owner == null ||
+        sender.ownDevice ||
+        !_retainedContactAllowed(sender) ||
+        currentPeer == null ||
+        !sender.sameRecipientAs(currentPeer) ||
+        data['message'] != state.messageId ||
+        data['recipient'] != identity?.deviceId ||
+        state.peerDeviceId != sender.deviceId ||
+        state.fromOwnDevice ||
+        state.automaticAdmission ||
+        state.debugTest != null ||
+        !_xmppCopyFile(state.descriptor, owner) ||
+        data['length'] != state.descriptor.sizeBytes + 16 ||
+        url.length > 8192 ||
+        url.contains(RegExp(r'[\x00-\x20\x7f]'))) {
+      return;
+    }
+    final slot = Uri.tryParse(url);
+    if (slot == null ||
+        slot.scheme != 'https' ||
+        slot.host.isEmpty ||
+        slot.hasFragment ||
+        slot.userInfo.isNotEmpty ||
+        slot.origin != owner.origin ||
+        slot.toString() != url) {
+      return;
+    }
+    final ProviderDescriptor descriptor;
+    try {
+      descriptor = ProviderDescriptor(
+        providerId: 'xmpp',
+        transferId: id,
+        objectId: _object,
+        recipientId: data['recipient'] as String,
+        length: data['length'] as int,
+        digest: data['digest'] as String,
+        expiresAtMs: data['expiresAtMs'] as int,
+      );
+    } on FormatException {
+      return;
+    }
+    final remaining = descriptor.expiresAtMs - _now().millisecondsSinceEpoch;
+    if (remaining <= 0 || remaining > _lifetime.inMilliseconds) return;
+    final profile = _contactApprovalGeneration;
+    final channel = _xmppChannel;
+    final network = _blockNetwork;
+    final pairing = _transferRecipientBinding(currentPeer);
+    final message = _messageById(sender.deviceId, state.messageId);
+    if (message == null ||
+        message.deleted ||
+        message.untrusted ||
+        message.outbound ||
+        message.state != DeliveryState.pending ||
+        message.recipientDeviceId != descriptor.recipientId ||
+        message.senderDeviceId != sender.deviceId ||
+        message.attachment?.id != id) {
+      return;
+    }
+    bool current() {
+      final peer = _contactByDeviceId(sender.deviceId);
+      return identical(profile, _contactApprovalGeneration) &&
+          identical(channel, _xmppChannel) &&
+          identical(network, _blockNetwork) &&
+          identical(state, _inboundAttachments[id]) &&
+          identical(message, _messageById(sender.deviceId, state.messageId)) &&
+          identity?.deviceId == descriptor.recipientId &&
+          !state.paused &&
+          !state.finalizing &&
+          !state.isComplete &&
+          state.blobs == null &&
+          descriptor.expiresAtMs > _now().millisecondsSinceEpoch &&
+          _xmppCopyAccount(owner) &&
+          peer != null &&
+          _retainedContactAllowed(peer) &&
+          (identical(peer, currentPeer) ||
+              _transferRecipientBinding(peer) == pairing) &&
+          _retainedPolicyAllows(peer, _kind, state.descriptor.sizeBytes);
+    }
+
+    final source = RetainedProviderSource.xmpp(
+      owner: owner,
+      slot: slot,
+      authenticatesSlot: (url, object) =>
+          identical(url, slot) && identical(object, descriptor) && current(),
+      newClient: HttpClient.new,
+      pace: (issue, cancelled) async {
+        final turn = _privateCarrierTurn(_kind, current);
+        if (turn == null) return null;
+        unawaited(cancelled.then((_) => turn.cancel()));
+        return turn.withAccountTurn((check) {
+          check();
+          return issue();
+        });
+      },
+    );
+    final notice = _XmppCopyNotice(state, source, descriptor, current);
+    _reviewXmppCopies();
+    final notices = _notices[this] ??= {};
+    if (!notice.available ||
+        notices.length >= 16 ||
+        notices.containsKey(id) ||
+        _acceptingIncomingAttachmentIds.contains(id)) {
+      return;
+    }
+    notices[id] = notice;
+    notice.expires = Timer(Duration(milliseconds: remaining), () {
+      if (identical(notices[id], notice)) {
+        notices.remove(id);
+        _reviewXmppCopies();
+        if (!_disposed) notifyListeners();
+      }
+    });
+    notifyListeners();
+  }
+
+  Future<bool> _acceptXmppCopy(
+    _XmppCopyNotice notice,
+    RetainedXmppReview review,
+    bool Function() current,
+  ) async {
+    final state = notice.state;
+    final id = state.descriptor.id;
+    if (!current() || _acceptingIncomingAttachmentIds.contains(id)) {
+      return false;
+    }
+    final revoke = offerRetainedProvider(
+      senderDeviceId: state.peerDeviceId,
+      messageId: state.messageId,
+      descriptor: notice.descriptor,
+      source: notice.source,
+      access: _XmppCopyAccess(notice.descriptor, notice.current),
+    );
+    if (revoke == null) return false;
+    review._withdraw = revoke;
+    _notices[this]?.remove(id);
+    notice.expires.cancel();
+    // Dismissal during space allocation must release this grant. Once
+    // accepted, ordinary controls own cancellation and peer fallback.
+    try {
+      await acceptIncomingAttachment(id);
+      if (state.accepted &&
+          !state.awaitingAcceptance &&
+          !review._stop.isCompleted) {
+        review._withdraw = null;
+        return true;
+      }
+    } finally {
+      review._withdraw?.call();
+      review._withdraw = null;
+    }
+    return false;
+  }
+}

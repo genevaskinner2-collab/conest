@@ -64,7 +64,14 @@ extension _DeliveryController on MessengerController {
     final previousPause = initialText ? _irohPauses[contact.deviceId] : null;
     final returns = _fileReturns;
     returns?.handingOff(envelope.messageId);
-    final receiptFailure = _receiptFailedAt[recipientDeviceId];
+    // History pulls and receipt traffic can run automatically in response
+    // to an incoming message. They must not spend that peer's one early
+    // retry. Only a new primary message handoff can supply this proof.
+    final primaryMessage = !extraCopy &&
+        (envelope.kind == 'direct_message' || envelope.kind == 'group_message');
+    final receiptFailure = primaryMessage
+        ? _receiptFailedAt[recipientDeviceId]
+        : null;
     final freshReceiptRecovery =
         receiptFailure != null && _now().isAfter(receiptFailure.failedAt);
     // Defense in depth: the crypto layer already can't derive a shared
@@ -607,9 +614,7 @@ extension _DeliveryController on MessengerController {
     if (!currentOwner() || (textSend != null && !textSend.current)) {
       return result;
     }
-    if (!extraCopy &&
-        (envelope.kind == 'direct_message' ||
-            envelope.kind == 'group_message')) {
+    if (primaryMessage) {
       _noteHandedOff(contact.deviceId, envelope.messageId, result);
     }
     // A cold contact took it by a storing route: it was not awake for the

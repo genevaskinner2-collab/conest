@@ -223,6 +223,14 @@ void main() {
   });
 
   test('M29 loads the requested authority backend', () {
+    final devices = Platform.environment['CONEST_GROUP_MERGE_DEVICES_NATIVE'];
+    if (devices != null) {
+      expect(GroupAuthorityCore.isDeviceMergeNative, devices == '1');
+    }
+    final merge = Platform.environment['CONEST_GROUP_MERGE_ACCOUNT_NATIVE'];
+    if (merge != null) {
+      expect(GroupAuthorityCore.isAccountMergeNative, merge == '1');
+    }
     final delivery = Platform.environment['CONEST_GROUP_DELIVERY_NATIVE'];
     if (delivery != null) {
       expect(GroupAuthorityCore.isDeliveryNative, delivery == '1');

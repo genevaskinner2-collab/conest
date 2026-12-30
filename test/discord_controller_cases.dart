@@ -170,6 +170,198 @@ void _discordControllerTests() {
       expect(hub.calls.length, before);
     });
 
+    for (final change in ['disable', 'offline and back', 'reset']) {
+      test(
+        'Discord bot setup is retired by $change during validation',
+        () async {
+          final hub = FakeDiscord();
+          final bot = hub.addBot('alice-bot');
+          final room = hub.addChannel(members: [bot]);
+          final alice = await person(hub, _FakeRelayClient(), 'Alice');
+          final entered = Completer<void>();
+          final release = Completer<void>();
+          hub.hold = (method, path) async {
+            if (path == '/users/@me') {
+              entered.complete();
+              await release.future;
+            }
+          };
+          final retired = expectLater(
+            alice.enableDiscordCarrier(bot.token, room),
+            throwsStateError,
+          );
+          try {
+            await entered.future.timeout(const Duration(seconds: 5));
+            switch (change) {
+              case 'disable':
+                await alice.disableDiscordCarrier();
+              case 'offline and back':
+                final prefs = alice.identity!.connectivity;
+                await alice.updateGlobalConnectivity(
+                  prefs.copyWith(onlineEnabled: false),
+                );
+                await alice.updateGlobalConnectivity(prefs);
+              case 'reset':
+                await alice.resetIdentity();
+            }
+          } finally {
+            release.complete();
+          }
+          await retired;
+          expect(hub.calls, ['bot GET /users/@me']);
+          expect(alice.discordBotConfig, isNull);
+          expect(alice.discordChannel, isNull);
+          expect(alice.carrierTransport(TransportKind.discord), isNull);
+        },
+      );
+    }
+
+    test('a late Discord validation cannot replace a newer bot', () async {
+      final hub = FakeDiscord();
+      final old = hub.addBot('old');
+      final next = hub.addBot('next');
+      final oldRoom = hub.addChannel(members: [old]);
+      final newRoom = hub.addChannel(members: [next]);
+      final alice = await person(hub, _FakeRelayClient(), 'Alice');
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      hub.hold = (method, path) async {
+        if (path == '/users/@me' && !entered.isCompleted) {
+          entered.complete();
+          await release.future;
+        }
+      };
+      final retired = expectLater(
+        alice.enableDiscordCarrier(old.token, oldRoom),
+        throwsStateError,
+      );
+      try {
+        await entered.future.timeout(const Duration(seconds: 5));
+        expect(
+          await alice.enableDiscordCarrier(next.token, newRoom),
+          '${next.id}|$newRoom',
+        );
+        await connected(alice);
+      } finally {
+        release.complete();
+      }
+      await retired;
+      expect(hub.calls.where((line) => line.contains(oldRoom)), isEmpty);
+      expect(alice.discordBotConfig?.botId, next.id);
+      expect(alice.discordChannel?.config.botId, next.id);
+      expect(
+        alice.carrierTransport(TransportKind.discord)?.channel,
+        same(alice.discordChannel),
+      );
+    });
+
+    test(
+      'a failed Discord vault save cannot publish bot credentials',
+      () async {
+        final hub = FakeDiscord();
+        final bot = hub.addBot('alice-bot');
+        final room = hub.addChannel(members: [bot]);
+        final store = _MemoryVaultStore();
+        final alice = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          discordNetwork: hub.network,
+          vaultStore: store,
+        );
+        addTearDown(alice.dispose);
+        store.failSaves = true;
+        try {
+          await expectLater(
+            alice.enableDiscordCarrier(bot.token, room),
+            throwsA(isA<FileSystemException>()),
+          );
+        } finally {
+          store.failSaves = false;
+        }
+        expect(alice.discordBotConfig, isNull);
+        expect(alice.discordChannel, isNull);
+        expect(
+          (await store.load()).carrierAccounts,
+          isNot(contains('discord')),
+        );
+      },
+    );
+
+    test(
+      'disable during a staged Discord save keeps the login retired',
+      () async {
+        final hub = FakeDiscord();
+        final bot = hub.addBot('alice-bot');
+        final room = hub.addChannel(members: [bot]);
+        final store = _DelayedVaultStore();
+        final alice = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          discordNetwork: hub.network,
+          vaultStore: store,
+        );
+        addTearDown(alice.dispose);
+        await alice.flushPendingChanges();
+        final released = store.releaseWrite = Completer<void>();
+        final entered = store.writeStarted = Completer<void>();
+        final retired = expectLater(
+          alice.enableDiscordCarrier(bot.token, room),
+          throwsStateError,
+        );
+        try {
+          await entered.future.timeout(const Duration(seconds: 5));
+          expect(alice.discordBotConfig, isNull);
+          await alice.disableDiscordCarrier();
+        } finally {
+          released.complete();
+        }
+        await retired;
+        expect(alice.discordBotConfig, isNull);
+        expect(alice.discordChannel, isNull);
+        expect(
+          (await store.load()).carrierAccounts,
+          isNot(contains('discord')),
+        );
+      },
+    );
+
+    test(
+      'a failed replacement keeps the previously saved Discord bot',
+      () async {
+        final hub = FakeDiscord();
+        final original = hub.addBot('original');
+        final replacement = hub.addBot('replacement');
+        final room = hub.addChannel(members: [original, replacement]);
+        final store = _MemoryVaultStore();
+        final alice = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          discordNetwork: hub.network,
+          vaultStore: store,
+        );
+        addTearDown(alice.dispose);
+        await alice.enableDiscordCarrier(original.token, room);
+        await connected(alice);
+        final channel = alice.discordChannel;
+        store.failSaves = true;
+        try {
+          await expectLater(
+            alice.enableDiscordCarrier(replacement.token, room),
+            throwsA(isA<FileSystemException>()),
+          );
+        } finally {
+          store.failSaves = false;
+        }
+        expect(alice.discordBotConfig?.botId, original.id);
+        expect(alice.discordChannel, same(channel));
+        expect(channel?.state, DiscordCarrierState.connected);
+        expect(
+          (await store.load()).carrierAccounts['discord']?['botId'],
+          original.id,
+        );
+      },
+    );
+
     test('a wrong or revoked bot token is refused at setup', () async {
       final hub = FakeDiscord();
       final aliceBot = hub.addBot('alice-bot');

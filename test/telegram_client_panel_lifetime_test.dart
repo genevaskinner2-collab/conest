@@ -436,9 +436,11 @@ void main() {
     'M30 panel retires pending sign-in and typed values on profile change',
     (tester) async {
       final engine = _Engine();
-      final owner = _Owner([engine]);
+      final replacement = _Engine();
+      final owner = _Owner([engine, replacement]);
       final pending = engine.hold('setAuthenticationPhoneNumber');
       await _show(tester, owner);
+      final stale = tester.widget<FilledButton>(submitPhone).onPressed!;
       await tester.enterText(phone, engine.phone);
       await tester.tap(submitPhone);
       await tester.pump();
@@ -446,11 +448,121 @@ void main() {
       owner.profile = Object();
       owner.telegram.client!.refresh();
       await tester.pumpAndSettle();
+      expect(phone, findsNothing);
+      expect(submitPhone, findsNothing);
+      await tester.tap(control('account-resume'));
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.microtask(() {}));
+      await tester.pumpAndSettle();
+      expect(owner.telegram.client?.engine, same(replacement));
       expect(empty(tester, phone), isTrue);
       expect(enabled(tester, submitPhone), isTrue);
+      await tester.enterText(phone, replacement.phone);
+      stale();
       pending.completeError(StateError('previous profile'));
       await tester.pumpAndSettle();
+      expect(empty(tester, phone), isFalse);
+      expect(
+        replacement.calls,
+        isNot(contains('setAuthenticationPhoneNumber')),
+      );
       expect(find.textContaining('previous profile'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'M30 retired QR cannot expose a prior profile or accept a phone',
+    (tester) async {
+      final engine = _Engine();
+      final owner = _Owner([engine]);
+      await _show(tester, owner);
+      final client = owner.telegram.client!;
+      await tester.tap(control('qr-login'));
+      await tester.pumpAndSettle();
+      expect(control('qr'), findsOneWidget);
+      owner.profile = Object();
+      client.refresh();
+      await tester.pumpAndSettle();
+      expect(control('qr'), findsNothing);
+      expect(control('account-resume'), findsOneWidget);
+      await expectLater(client.submitPhone(engine.phone), throwsStateError);
+      expect(engine.calls, isNot(contains('setAuthenticationPhoneNumber')));
+    },
+  );
+
+  testWidgets(
+    'M30 one current sign-in step owns TDLib until the prompt changes',
+    (tester) async {
+      final engine = _Engine();
+      final owner = _Owner([engine]);
+      await _show(tester, owner);
+      final client = owner.telegram.client!;
+      final pending = engine.hold('setAuthenticationPhoneNumber');
+      final sending = client.submitPhone(engine.phone);
+      try {
+        await expectLater(client.submitPhone(engine.phone), throwsStateError);
+        await expectLater(client.requestQrLogin(), throwsStateError);
+      } finally {
+        pending.complete();
+        await sending;
+      }
+      expect(
+        engine.calls.where((op) => op == 'setAuthenticationPhoneNumber'),
+        hasLength(1),
+      );
+      await expectLater(client.submitCode(engine.code), throwsStateError);
+      await expectLater(client.submitPassword('unused'), throwsStateError);
+      expect(engine.calls, isNot(contains('checkAuthenticationCode')));
+      expect(engine.calls, isNot(contains('checkAuthenticationPassword')));
+      await client.submitPhone(engine.phone);
+      await tester.pumpAndSettle();
+      expect(code, findsOneWidget);
+      final revision = client.challengeRevision!;
+      engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateWaitCode'},
+      });
+      await tester.pumpAndSettle();
+      await expectLater(
+        client.submitCode(engine.code, revision: revision),
+        throwsStateError,
+      );
+      expect(engine.calls, isNot(contains('checkAuthenticationCode')));
+      await client.submitCode(engine.code, revision: client.challengeRevision);
+      await tester.pumpAndSettle();
+      expect(client.bridgeLogin, isNotNull);
+      await expectLater(client.submitPhone(engine.phone), throwsStateError);
+      await expectLater(client.requestQrLogin(), throwsStateError);
+    },
+  );
+
+  testWidgets(
+    'M30 only a complete Telegram login link can be shown as a QR code',
+    (tester) async {
+      final engine = _Engine();
+      final owner = _Owner([engine]);
+      await _show(tester, owner);
+      for (final link in [
+        'https://example.invalid/',
+        'tg://login?token=',
+        'tg://login?token=one&token=two',
+        'tg://login?token=${'x' * 513}',
+      ]) {
+        engine.emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {
+            '@type': 'authorizationStateWaitOtherDeviceConfirmation',
+            'link': link,
+          },
+        });
+        await tester.pumpAndSettle();
+        expect(owner.telegram.client!.qrLink, isNull);
+        expect(control('qr'), findsNothing);
+        expect(phone, findsOneWidget);
+      }
+      await tester.tap(control('qr-login'));
+      await tester.pumpAndSettle();
+      expect(control('qr'), findsOneWidget);
     },
   );
 

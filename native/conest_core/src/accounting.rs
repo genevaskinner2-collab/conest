@@ -184,6 +184,107 @@ pub fn merge(kind: u8, a: &[i64], b: &[i64]) -> Option<Vec<i64>> {
     }
 }
 
+/// A generation of zero denotes an old, unmarked image. A negative one
+/// means the adapter could not authenticate the record in this scope.
+/// The active carrier is the single own-device history budget across routes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i64)]
+pub enum Recovery {
+    Legacy = 0,
+    Matched = 1,
+    Advanced = 2,
+    HoldMetered = 3,
+}
+
+const MAX_GENERATION: i64 = 0x1f_ffff_ffff_ffff;
+const SAME_LINEAGE: i64 = 1;
+const SAME_DIGEST: i64 = 2;
+const RECEIPT_LINEAGE: i64 = 4;
+const RECEIPT_DIGEST: i64 = 8;
+
+/// Compare authenticated records only. Scope, carrier and content digests
+/// are authenticated by the vault adapter. A generation may advance before
+/// the primary file does. Its matching independent receipt then supersedes
+/// a stale backup, including a refund already committed by the owner.
+pub fn recover(
+    primary: (i64, i64),
+    checkpoint: (i64, i64),
+    receipt: (i64, i64),
+    matches: i64,
+) -> Recovery {
+    use Recovery::*;
+    if !(0..=15).contains(&matches) {
+        return HoldMetered;
+    }
+    for (generation, day) in [primary, checkpoint, receipt] {
+        if !(0..=MAX_GENERATION).contains(&generation)
+            || (generation == 0 && day != -1)
+            || (generation > 0 && !(0..=100_000_000).contains(&day))
+        {
+            return HoldMetered;
+        }
+    }
+    if primary.0 == 0 && checkpoint.0 == 0 && receipt.0 == 0 {
+        return Legacy;
+    }
+    let required = RECEIPT_LINEAGE | RECEIPT_DIGEST;
+    if checkpoint.0 == 0 || checkpoint != receipt || matches & required != required {
+        return HoldMetered;
+    }
+    if primary.0 == 0 {
+        // Old writers drop optional fields. Both independently authenticated
+        // records still have to agree even when the primary has no marker.
+        return Matched;
+    }
+    if matches & SAME_LINEAGE == 0 || primary.0 > checkpoint.0 {
+        return HoldMetered;
+    }
+    if primary.0 < checkpoint.0 {
+        return Advanced;
+    }
+    if primary.1 == checkpoint.1 && matches & SAME_DIGEST != 0 {
+        Matched
+    } else {
+        HoldMetered
+    }
+}
+
+const SETTLED: i64 = 1;
+const RETIRED: i64 = 2;
+const REFUND: i64 = 4;
+
+/// Keep committed bytes and every outstanding reservation in spent. Only
+/// a live, unused ticket can return bytes. A confirmed grant remains reusable
+/// until a clean flush. Results pack the new spent and covered byte counts.
+pub fn settle(
+    flags: i64,
+    ticket: i64,
+    generation: i64,
+    spent: i64,
+    covered: i64,
+    durable: i64,
+    bytes: i64,
+) -> i64 {
+    if !(0..=7).contains(&flags) || ticket < 0 || generation < 0 {
+        return -2;
+    }
+    if flags & (SETTLED | RETIRED) != 0 || ticket != generation {
+        return -1;
+    }
+    if !(1..=1 << 30).contains(&covered)
+        || !(0..=covered).contains(&durable)
+        || !(1..=covered).contains(&spent)
+        || !(1..=spent).contains(&bytes)
+    {
+        return -2;
+    }
+    if flags & REFUND == 0 {
+        return (spent << 32) | covered;
+    }
+    let remaining = spent - bytes;
+    (remaining << 32) | remaining.max(durable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,5 +343,77 @@ mod tests {
         }
         assert_eq!(merge(1, &all, &all), Some(all.clone()));
         assert!(merge(1, &all, &[1, 1, 32, 1, 11]).is_none());
+    }
+
+    #[test]
+    fn only_a_matching_receipt_can_recover_an_enrolled_budget() {
+        use Recovery::*;
+        let missing = (0, -1);
+        let invalid = (-1, -1);
+        let old = (7, 50);
+        let current = (8, 50);
+        assert_eq!(recover(missing, missing, missing, 0), Legacy);
+        assert_eq!(recover(missing, current, current, 12), Matched);
+        assert_eq!(recover(current, current, current, 15), Matched);
+        assert_eq!(recover(old, current, current, 13), Advanced);
+        assert_eq!(recover(old, (8, 49), (8, 49), 13), Advanced);
+        for (primary, ledger, receipt, bits) in [
+            (missing, current, old, 15),
+            (current, old, old, 15),
+            (current, current, (8, 49), 15),
+            ((8, 49), current, current, 15),
+            (current, current, current, 14),
+            (current, current, current, 13),
+            (old, current, current, 12),
+            (current, current, current, 11),
+            (current, current, current, 7),
+            (current, current, current, 16),
+            (current, missing, missing, 0),
+            (missing, missing, current, 0),
+            (missing, current, missing, 0),
+            (invalid, current, current, 15),
+            (old, invalid, current, 15),
+            (old, current, invalid, 15),
+            (missing, invalid, missing, 0),
+            ((0, 3), missing, missing, 0),
+            (missing, (1, -1), (1, -1), 12),
+            (missing, (1, 100_000_001), (1, 100_000_001), 12),
+            (missing, (i64::MAX, 1), (i64::MAX, 1), 12),
+        ] {
+            assert_eq!(recover(primary, ledger, receipt, bits), HoldMetered);
+        }
+    }
+
+    #[test]
+    fn settlement_cannot_return_charged_or_outstanding_bytes_twice() {
+        let spent = 7 << 20;
+        let ceiling = 8 << 20;
+        assert_eq!(
+            settle(0, 2, 2, spent, ceiling, ceiling, 1),
+            (spent << 32) | ceiling
+        );
+        assert_eq!(
+            settle(REFUND, 2, 2, spent + 1, ceiling, ceiling, 1),
+            (spent << 32) | ceiling
+        );
+        assert_eq!(
+            settle(REFUND, 2, 2, spent + 1, ceiling, 0, 1),
+            (spent << 32) | spent
+        );
+        assert_eq!(settle(REFUND, 2, 2, 1, 1, 0, 1), 0);
+        for flags in [SETTLED, RETIRED, SETTLED | REFUND, RETIRED | REFUND] {
+            assert_eq!(settle(flags, 2, 2, 0, 0, 0, 1), -1);
+        }
+        assert_eq!(settle(REFUND, 2, 3, 0, 0, 0, 1), -1);
+        for args in [
+            (8, 1, 1, 0, 1),
+            (REFUND, 1, 1, 0, 2),
+            (REFUND, 1, 1, 2, 1),
+            (REFUND, 2, 1, 0, 1),
+            (REFUND, 0, 0, 0, 0),
+            (REFUND, 1, i64::MAX, 0, 1),
+        ] {
+            assert_eq!(settle(args.0, 2, 2, args.1, args.2, args.3, args.4), -2);
+        }
     }
 }

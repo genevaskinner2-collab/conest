@@ -484,7 +484,12 @@ abstract final class DiscordBrowserPolicy {
     required String state,
     required String challenge,
     required bool connections,
+    bool channelPosting = false,
   }) {
+    if (channelPosting &&
+        (!DiscordDirectory.features.channelPosting || connections)) {
+      throw const FormatException();
+    }
     if (!DiscordDirectory.features.browser) {
       return {
         'client_id': application,
@@ -497,7 +502,7 @@ abstract final class DiscordBrowserPolicy {
       };
     }
     return _projection({
-      'kind': 'browser',
+      'kind': channelPosting ? 'channelBrowser' : 'browser',
       'application': application,
       'state': state,
       'challenge': challenge,

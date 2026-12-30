@@ -89,6 +89,16 @@ void main() {
     expect(find.text('Member · Devices in group: 1'), findsNWidgets(3));
     expect(find.text('Some devices could not be verified.'), findsOneWidget);
     expect(find.textContaining('secret-'), findsNothing);
+    const warning = 'Membership updates conflict. Device approvals are paused.';
+    expect(find.text(warning), findsNothing);
+    final split = status.withMembershipConflict(true);
+    await show(split);
+    expect(find.text(warning), findsOneWidget);
+    expect(find.text('Conflicting device lists'), findsOneWidget);
+    expect(find.text('Linked devices join automatically.'), findsNothing);
+    await show(split.withMembershipConflict(false));
+    expect(find.text(warning), findsNothing);
+    expect(find.text('Linked devices join automatically.'), findsOneWidget);
     for (final stale in [
       null,
       GroupResolution(

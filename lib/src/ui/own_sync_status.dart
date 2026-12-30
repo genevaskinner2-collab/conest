@@ -146,6 +146,7 @@ Widget _snapshot(
     SyncLimit.cold => strings.devicesSyncCold,
     SyncLimit.lowBattery => strings.devicesSyncLowBattery,
     SyncLimit.batterySaver => strings.devicesSyncSaver,
+    SyncLimit.historyAccounting => strings.devicesSyncHistoryAccounting,
     SyncLimit.fastUnconfirmed when !metered => strings.devicesSyncConfirmAgain,
     _ => null,
   };

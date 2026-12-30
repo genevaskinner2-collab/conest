@@ -1,6 +1,7 @@
 part of 'messenger_controller_test.dart';
 
 void registerMessengerControllerShard03() {
+  _registerConversationDeliveryControllerTests();
   group('nothing in incoming processing waits for a carrier', () {
     test(
       'a group membership update is acknowledged after processing',

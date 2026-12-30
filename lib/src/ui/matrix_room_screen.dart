@@ -372,6 +372,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   final _newestKey = GlobalKey();
   MatrixTimelineRows? _rows;
   MatrixHistoryMatch? _historyAnchor;
+  MatrixHistoryMatch? _replyOrigin;
   MatrixTimelineItem? _renderedNewest;
   int? _renderedRevision;
   bool _readScheduled = false;
@@ -452,6 +453,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _lastRead = null;
     _rows = null;
     _historyAnchor = null;
+    _replyOrigin = null;
     _renderedNewest = null;
     _renderedRevision = null;
     _partnerState = null;
@@ -1389,7 +1391,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       if (!selection.reply) {
         // Stay in history even if an edit or sync gap invalidated the
         // destination while the search route was closing.
-        setState(() => _historyAnchor = match);
+        setState(() {
+          _replyOrigin = null;
+          _historyAnchor = match;
+        });
         return;
       }
       final timeline = client.loadedTimeline(roomId);
@@ -1578,6 +1583,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     );
     _rows = rows;
     final anchor = _historyAnchor;
+    final origin = _replyOrigin;
+    bool historyCurrent() =>
+        _canAct(generation) &&
+        _roomDialog == null &&
+        identical(anchor, _historyAnchor) &&
+        identical(timeline, _client.loadedTimeline(widget.roomId));
     _renderedNewest = rows.length == 0 ? null : rows[rows.length - 1];
     _renderedRevision = _renderedNewest?.contentRevision;
     final editor = _typing;
@@ -1679,10 +1690,25 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                 timeline: timeline,
                 rows: rows,
                 anchor: anchor,
+                backToReply: origin == null || !origin.current(timeline)
+                    ? null
+                    : () {
+                        if (!historyCurrent() ||
+                            !identical(origin, _replyOrigin) ||
+                            !origin.current(timeline)) {
+                          return;
+                        }
+                        setState(() {
+                          _replyOrigin = null;
+                          _historyAnchor = origin;
+                        });
+                      },
                 latest: () {
-                  if (_canAct(generation) &&
-                      identical(_historyAnchor, anchor)) {
-                    setState(() => _historyAnchor = null);
+                  if (historyCurrent()) {
+                    setState(() {
+                      _replyOrigin = null;
+                      _historyAnchor = null;
+                    });
                   }
                 },
                 itemBuilder: (context, index) {
@@ -1726,6 +1752,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                   }
                   final revision = item.contentRevision;
                   final root = item.threadRoot ?? item.eventId;
+                  final quoted = item.replyToEventId == null
+                      ? null
+                      : timeline[item.replyToEventId!];
+                  final destination = quoted == null || identical(item, quoted)
+                      ? null
+                      : MatrixHistoryMatch.loaded(timeline, quoted);
                   final thread = item.threadRoot != null || item.canStartThread
                       ? timeline.thread(root)
                       : null;
@@ -1735,9 +1767,27 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                     roomId: widget.roomId,
                     item: item,
                     mine: item.sender == _client.userId,
-                    quoted: item.replyToEventId == null
+                    quoted: quoted,
+                    onQuote: destination == null
                         ? null
-                        : timeline[item.replyToEventId!],
+                        : () {
+                            if (!historyCurrent() ||
+                                item.contentRevision != revision ||
+                                item.replyToEventId !=
+                                    destination.item.eventId ||
+                                !destination.current(timeline)) {
+                              return;
+                            }
+                            final from = MatrixHistoryMatch.loaded(
+                              timeline,
+                              item,
+                            );
+                            if (from == null) return;
+                            setState(() {
+                              _replyOrigin = from;
+                              _historyAnchor = destination;
+                            });
+                          },
                     client: _client,
                     palette: palette,
                     buildFile: _fileRow,
@@ -2030,6 +2080,7 @@ class _RoomHistory extends StatelessWidget {
     required this.timeline,
     required this.rows,
     required this.anchor,
+    required this.backToReply,
     required this.latest,
     required this.itemBuilder,
   });
@@ -2038,6 +2089,7 @@ class _RoomHistory extends StatelessWidget {
   final MatrixTimeline timeline;
   final MatrixTimelineRows rows;
   final MatrixHistoryMatch? anchor;
+  final VoidCallback? backToReply;
   final VoidCallback latest;
   final IndexedWidgetBuilder itemBuilder;
 
@@ -2103,11 +2155,23 @@ class _RoomHistory extends StatelessWidget {
                   ],
                 ),
         ),
-        TextButton.icon(
-          key: const ValueKey('matrix-history-latest'),
-          onPressed: latest,
-          icon: const Icon(Icons.arrow_downward),
-          label: const Text('Latest messages'),
+        Wrap(
+          alignment: WrapAlignment.center,
+          children: [
+            if (backToReply != null)
+              TextButton.icon(
+                key: const ValueKey('matrix-history-to-reply'),
+                onPressed: backToReply,
+                icon: const Icon(Icons.reply),
+                label: const Text('Back to reply'),
+              ),
+            TextButton.icon(
+              key: const ValueKey('matrix-history-latest'),
+              onPressed: latest,
+              icon: const Icon(Icons.arrow_downward),
+              label: const Text('Latest messages'),
+            ),
+          ],
         ),
       ],
     );
@@ -2122,6 +2186,7 @@ class _MatrixBubble extends StatelessWidget {
     required this.previousTime,
     required this.mine,
     required this.quoted,
+    required this.onQuote,
     required this.client,
     required this.palette,
     required this.buildFile,
@@ -2137,6 +2202,7 @@ class _MatrixBubble extends StatelessWidget {
   final DateTime? previousTime;
   final bool mine;
   final MatrixTimelineItem? quoted;
+  final VoidCallback? onQuote;
   final MatrixClientService client;
   final ConestPalette palette;
   final Widget Function(MatrixTimelineItem item, Color color) buildFile;
@@ -2169,19 +2235,31 @@ class _MatrixBubble extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (quoted != null)
-            Container(
-              margin: const EdgeInsets.only(top: 4, bottom: 4),
-              padding: const EdgeInsetsDirectional.only(start: 8),
-              decoration: BoxDecoration(
-                border: BorderDirectional(
-                  start: BorderSide(color: palette.primary, width: 3),
+            Semantics(
+              button: onQuote != null,
+              label: onQuote == null ? null : 'Show quoted message',
+              child: InkWell(
+                key: ValueKey(('matrix-quote', item.eventId)),
+                onTap: onQuote,
+                child: Container(
+                  constraints: onQuote == null
+                      ? null
+                      : const BoxConstraints(minHeight: 40),
+                  margin: const EdgeInsets.symmetric(vertical: 4),
+                  padding: const EdgeInsetsDirectional.only(start: 8),
+                  alignment: AlignmentDirectional.centerStart,
+                  decoration: BoxDecoration(
+                    border: BorderDirectional(
+                      start: BorderSide(color: palette.primary, width: 3),
+                    ),
+                  ),
+                  child: Text(
+                    "${(_shortName(quoted!.sender))}: ${(_preview(quoted!))}",
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, color: meta),
+                  ),
                 ),
-              ),
-              child: Text(
-                "${(_shortName(quoted!.sender))}: ${(_preview(quoted!))}",
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 12, color: meta),
               ),
             ),
           _content(context, foreground, meta),
