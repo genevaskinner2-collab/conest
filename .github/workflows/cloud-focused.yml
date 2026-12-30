@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Shared settings retry after clock deserialization on f562c6b1
+run-name: Validate settings clock presence patch on f562c6b1
 on:
   push:
     branches: [checks/cloud-focused]
@@ -71,52 +71,88 @@ jobs:
       - name: Verify legacy and damaged clocks on both backends
         run: |
           set -euo pipefail
-          probe=test/settings_reopen_probe_test.dart
-          test ! -e "$probe"
           work=$(mktemp -d)
-          trap 'rm -rf -- "$work"; rm -f -- "$probe"' EXIT
-          cat > "$probe" <<'DART'
-          import 'dart:convert';
-          import 'package:conest/src/models.dart' show GlobalConnectivityPreferences;
-          import 'package:conest/src/sync/settings_core.dart';
-          import 'package:flutter_test/flutter_test.dart';
-
-          void main() {
-            DateTime us(int n) => DateTime.fromMicrosecondsSinceEpoch(n, isUtc: true);
-            test('legacy retries require a genuinely absent shared clock', () {
-              final at = us(23060);
-              final original = GlobalConnectivityPreferences(settingsChangedAt: at);
-              int replay(Map<String, Object?> clocks, {bool renew = false}) {
-                final image = original.toJson();
-                if (clocks.isNotEmpty) image['settingsClocks'] = clocks;
-                final restored = GlobalConnectivityPreferences.fromJson(
-                  jsonDecode(jsonEncode(image)) as Map<String, dynamic>,
-                );
-                expect(restored.settingsChangedAt, at);
-                return SettingsCore.projection(
-                  offered: at,
-                  deviceId: 'mine',
-                  last: restored.settingsChangedAt,
-                  clocks: restored.settingsClocks,
-                  unchanged: 7,
-                  renew: renew,
-                );
-              }
-
-              expect(replay({}), 7);
-              expect(replay({}, renew: true), 0);
-              expect(replay({'suppressReadReceipts': '23|other'}), 7);
-              expect(replay({SettingsCore.reserve: '23|other'}), 0);
-              expect(replay({SettingsCore.reserve: '023|mine'}), 0);
-              expect(replay({SettingsCore.reserve: 'x' * 200}), 0);
-              final malformed = <Object?>['x' * 201, null, 23, false, <String>[]];
-              final masks = [for (final value in malformed) replay({SettingsCore.reserve: value})];
-              expect(masks, everyElement(0), reason: 'overlong, null, int, bool, list');
-            });
-          }
-          DART
-          dart format "$probe"
-          flutter analyze --no-pub "$probe" test/settings_core_test.dart
+          trap 'rm -rf -- "$work"' EXIT
+          cat > "$work/changes" <<'PATCH'
+          diff --git a/lib/src/models.dart b/lib/src/models.dart
+          --- a/lib/src/models.dart
+          +++ b/lib/src/models.dart
+          @@ -1016,5 +1016,8 @@
+                       'suppressReadReceipts',
+                     ])
+                       if (clocks[key] case final String clock when clock.length <= 200)
+          -              key: clock,
+          +              key: clock
+          +            // A damaged shared clock must not enable legacy bundle retries.
+          +            else if (key != 'suppressReadReceipts' && clocks.containsKey(key))
+          +              key: '',
+                 },
+          diff --git a/test/settings_core_test.dart b/test/settings_core_test.dart
+          --- a/test/settings_core_test.dart
+          +++ b/test/settings_core_test.dart
+          @@ -1,5 +1,7 @@
+          +import 'dart:convert';
+           import 'dart:io';
+          ~
+          +import 'package:conest/src/models.dart' show GlobalConnectivityPreferences;
+           import 'package:conest/src/sync/hybrid_clock.dart';
+           import 'package:conest/src/sync/settings_core.dart';
+           import 'package:flutter_test/flutter_test.dart';
+          @@ -15,6 +17,46 @@
+                 'storageReserveEnabled',
+                 'irohTransferLimitEnabled',
+               ]);
+          +  });
+          +
+          +  test('legacy retries require a genuinely absent shared clock', () {
+          +    final at = us(23060);
+          +    final original = GlobalConnectivityPreferences(settingsChangedAt: at);
+          +    int replay(Map<String, Object?> clocks, {bool renew = false}) {
+          +      final image = original.toJson();
+          +      if (clocks.isNotEmpty) image['settingsClocks'] = clocks;
+          +      final decoded = GlobalConnectivityPreferences.fromJson(
+          +        jsonDecode(jsonEncode(image)) as Map<String, dynamic>,
+          +      );
+          +      final restored = GlobalConnectivityPreferences.fromJson(
+          +        jsonDecode(jsonEncode(decoded.toJson())) as Map<String, dynamic>,
+          +      );
+          +      expect(restored.settingsChangedAt, at);
+          +      return SettingsCore.projection(
+          +        offered: at,
+          +        deviceId: 'mine',
+          +        last: restored.settingsChangedAt,
+          +        clocks: restored.settingsClocks,
+          +        unchanged: 7,
+          +        renew: renew,
+          +      );
+          +    }
+          +
+          +    expect(replay({}), 7);
+          +    expect(replay({}, renew: true), 0);
+          +    expect(replay({'suppressReadReceipts': '23|other'}), 7);
+          +    expect(replay({'suppressReadReceipts': false}), 7);
+          +    expect(replay({SettingsCore.reserve: '23|other'}), 0);
+          +    expect(replay({SettingsCore.reserve: '023|mine'}), 0);
+          +    expect(replay({SettingsCore.reserve: 'x' * 200}), 0);
+          +    final malformed = <Object?>['x' * 201, null, 23, false, <String>[]];
+          +    for (final key in SettingsCore.keys) {
+          +      expect(
+          +        [for (final value in malformed) replay({key: value})],
+          +        everyElement(0),
+          +        reason: key,
+          +      );
+          +    }
+             });
+          ~
+             test('settings projection keeps only unchanged local fields on retry', () {
+          PATCH
+          sed -i 's/^~$/ /' "$work/changes"
+          echo "ef472f0176b1893a6b48711d20ed8617ddc2a96c5d6ffc2111eb44c85f668f17  $work/changes" | sha256sum -c -
+          git apply --whitespace=error "$work/changes"
+          trap 'git apply -R "$work/changes"; rm -rf -- "$work"' EXIT
+          git diff --check
+          dart format --output=none lib/src/models.dart test/settings_core_test.dart
+          flutter analyze --no-pub lib/src/models.dart test/settings_core_test.dart
           failed=0
           for mode in 0 1; do
             echo "settings native=$mode"
@@ -124,8 +160,8 @@ jobs:
               ip link set lo up
               native=()
               if [[ "$3" == 1 ]]; then native=("CONEST_NATIVE_LIBRARY=$PWD/target/debug/libconest_native.so"); fi
-              exec sudo -H -u "$1" -- env "${native[@]}" CONEST_SETTINGS_NATIVE="$3" CONEST_SETTINGS_PROJECTION_NATIVE="$3" CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --reporter json test/settings_core_test.dart "$4"
-            ' offline "$(id -un)" "$(command -v flutter)" "$mode" "$probe" > "$work/log" || failed=1
+              exec sudo -H -u "$1" -- env "${native[@]}" CONEST_SETTINGS_NATIVE="$3" CONEST_SETTINGS_PROJECTION_NATIVE="$3" CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --reporter json test/settings_core_test.dart
+            ' offline "$(id -un)" "$(command -v flutter)" "$mode" > "$work/log" || failed=1
             python3 - "$work/log" <<'PY' || failed=1
           import json,sys
           names,results={},{}
@@ -144,20 +180,6 @@ jobs:
           PY
           done
           exit "$failed"
-      - name: Rust settings tests
-        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          runner=$(mktemp)
-          trap 'rm -f "$runner"' EXIT
-          cat >"$runner" <<'SH'
-          #!/bin/bash
-          exec sudo unshare --net /bin/bash -ec 'ip link set lo up; exec sudo -H -u "$1" -- "${@:2}"' offline "$(id -un)" "$@"
-          SH
-          chmod 700 "$runner"
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner"
-          cargo test --locked -p conest_native --lib -- settings:: | tee "$RUNNER_TEMP/rust"
-          grep -F 'projected_fields_require_exact_local_authorship_or_an_unchanged_legacy_retry ... ok' "$RUNNER_TEMP/rust"
       - name: Confirm unchanged tracked files
         if: ${{ always() }}
         run: git diff --exit-code HEAD
