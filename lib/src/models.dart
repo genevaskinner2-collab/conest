@@ -1016,7 +1016,10 @@ class GlobalConnectivityPreferences {
             'suppressReadReceipts',
           ])
             if (clocks[key] case final String clock when clock.length <= 200)
-              key: clock,
+              key: clock
+            // A damaged shared clock must not enable legacy bundle retries.
+            else if (key != 'suppressReadReceipts' && clocks.containsKey(key))
+              key: '',
       },
       syncSpeed: SyncSpeed.values.firstWhere(
         (value) => value.name == json['syncSpeed'],
