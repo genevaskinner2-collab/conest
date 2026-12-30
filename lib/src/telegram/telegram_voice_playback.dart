@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import '../voice_message_service.dart';
 import 'telegram_audio.dart';
@@ -51,10 +52,22 @@ final class TelegramVoicePlayback {
     _busy = true;
     _changed();
     try {
-      final local = music
-          ? await TelegramAudio.localPath(root, path)
-          : await TelegramDownload.localPath(root, path);
-      if (_turn != turn || !current()) return;
+      String? local;
+      try {
+        local = music
+            ? await TelegramAudio.localPath(root, path)
+            : await TelegramDownload.localPath(root, path);
+      } on FileSystemException {
+        // The music file can disappear between validation and header I/O.
+        if (!pausing) rethrow;
+      }
+      if (_turn != turn) return;
+      if (!current() || (pausing && local == null)) {
+        // A player can keep an evicted file open. Stop only our own item.
+        stop();
+        _changed();
+        return;
+      }
       if (local == null) throw StateError('Attachment unavailable.');
       final player = _player = service();
       if (player.isRecording) return;
